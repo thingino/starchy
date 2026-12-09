@@ -3,15 +3,22 @@
 Text to speech on an Ingenic camera, on the camera. A small neural voice
 ([micro-voca](https://huggingface.co/oddadmix/micro-voca-english), 2.3M parameters, 4-bit
 weights), a phonemizer that reads numbers, dates, times, money, IP addresses and unknown words,
-and one static C binary that streams 16 kHz PCM to the speaker as it speaks.
+and one small C binary that streams 16 kHz PCM to the speaker as it speaks.
 
 ```sh
 starchy "Motion detected at the front door at 3:45 PM." | play -s -r 16000
 ```
 
 Runs about six times faster than real time on a T31 while the camera streams video, and needs
-about 2.5 MB of flash (model 1.18 MB, phonemizer data 1.12 MB, binary 0.25 MB, xz) and 8-11 MB
-of RAM while speaking.
+about 2.5 MB of flash and 8-11 MB of RAM while speaking:
+
+| File | Size | On flash (squashfs, xz) |
+|---|---|---|
+| `starchy` (T31 build, dynamic, needs only `libc.so.0`) | 593 KB | 184 KB |
+| `starchy.tvq` (micro-voca, news female, 4-bit) | 1,435 KB | 1,185 KB |
+| `phonemizer.bin` (dictionary + unknown-word model) | 2,038 KB | 1,124 KB |
+
+All C, no C++ runtime. A static build (`STATIC=1`) is 726 KB (246 KB on flash).
 
 ## Usage
 

@@ -2,8 +2,11 @@
 # Builds the starchy command (C: starchy.c, dizione_c, the engine).
 #
 #   starchy/build.sh host OUT          x86 and the like: gcc, engine/tv_kernels_t31.c in plain C
-#   TC=/path/to/toolchain/bin starchy/build.sh t31 OUT      Ingenic T31: static, MXU2 kernels, stripped
-#   TC=/path/to/toolchain/bin starchy/build.sh mips OUT     any Ingenic (T21/T23 have no MXU2): static, plain C
+#   TC=/path/to/toolchain/bin starchy/build.sh t31 OUT      Ingenic T31: MXU2 kernels, stripped
+#   TC=/path/to/toolchain/bin starchy/build.sh mips OUT     any Ingenic (T21/T23 have no MXU2): plain C
+#
+# Camera builds link dynamically against the system uClibc (libc.so.0 only: uClibc has libm and
+# pthreads in libc); STATIC=1 links statically.
 #
 # OPT (default -O2) is the optimization of the phonemizer and the command; the engine is
 # always -O2. The phonemizer and starchy.c are built with -ffp-contract=off: their float
@@ -15,10 +18,11 @@ target=$1 out=$2
 OPT=${OPT:--O2}
 case $target in
 host) cc=${CC:-gcc}; engine_flags=""; link="" ;;
-t31) cc=$TC/mipsel-linux-gcc; engine_flags="-mmxu2 -DTV_MXU2"; link="-static" ;;
-mips) cc=$TC/mipsel-linux-gcc; engine_flags="-funroll-loops"; link="-static" ;;   # -10% on a T23, same output (-fno-math-errno is not: sqrt.s != uClibc sqrtf)
+t31) cc=$TC/mipsel-linux-gcc; engine_flags="-mmxu2 -DTV_MXU2"; link="" ;;
+mips) cc=$TC/mipsel-linux-gcc; engine_flags="-funroll-loops"; link="" ;;   # -10% on a T23, same output (-fno-math-errno is not: sqrt.s != uClibc sqrtf)
 *) echo "unknown target $target"; exit 2 ;;
 esac
+[ -n "$STATIC" ] && link="-static"
 obj=$out.obj; mkdir -p "$obj"
 for f in engine/tv.c engine/tv_dsp.c engine/tv_kernels_t31.c starchy/sentences.c; do
     $cc -O2 -std=gnu11 $engine_flags -ffunction-sections -fdata-sections -Iengine -Istarchy -c $f -o "$obj/$(basename $f .c).o"

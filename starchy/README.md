@@ -14,22 +14,33 @@ tested against: both give the same PCM, byte for byte. It is not part of the cam
 ```sh
 starchy/build.sh host out/starchy                       # gcc on the build machine
 TC=/path/to/mipsel-thingino-linux-uclibc_sdk-buildroot/bin starchy/build.sh t31 out/starchy_t31
+TC=/path/to/mipsel-thingino-linux-uclibc_sdk-buildroot/bin starchy/build.sh mips out/starchy_mips
 ```
 
-The T31 build is static and stripped, with the MXU2 kernels (`-mmxu2 -DTV_MXU2` on the engine
-files). The phonemizer and `starchy.c` are compiled with `-ffp-contract=off`, see
+Camera builds are stripped and link dynamically against the system uClibc: the only library they
+need is `libc.so.0` (uClibc carries libm and pthreads in libc). `STATIC=1` links statically. The
+`t31` build has the MXU2 kernels (`-mmxu2 -DTV_MXU2` on the engine files); `mips` is plain C for
+SoCs without MXU2 (T21, T23). The phonemizer and `starchy.c` are compiled with `-ffp-contract=off`, see
 `dizione_c/README.md`. `OPT=-Os` builds those two smaller (the engine stays `-O2`).
 
 Data: `python3 tools/pack_phonemizer.py DATA_DIR phonemizer.bin --compact` (the C command reads
 only the compact file) and the model `starchy.tvq`.
 
-Sizes for the T31 (mipsel, uClibc, GCC 16.2, 2026-12-09), `xz -9e` in 256 KB blocks:
+Sizes (mipsel, uClibc, GCC 16.2, 2026-12-09), bytes, stripped; on flash = xz in 256 KB blocks
+as squashfs stores it:
 
-| Build | Stripped | xz |
-|---|---|---|
-| C++ (`tests/reference/starchy.cpp`, `tests/reference/dizione_cpp`) | 1,518,984 | 441,212 |
-| C (`starchy/build.sh t31`) | 725,640 | 225,284 |
-| C, `OPT=-Os` | 660,364 | 210,876 |
+| Build | Linking | Stripped | On flash |
+|---|---|---|---|
+| `t31` (MXU2) | dynamic (default) | 592,984 | 183,520 |
+| `t31` (MXU2) | static | 725,644 | 246,124 |
+| `mips` (plain C) | dynamic (default) | 592,992 | 191,532 |
+| `mips` (plain C) | static | 725,652 | 254,436 |
+| earlier C++ version, static | static | 1,518,984 | ~441,000 |
+
+Where the bytes go (dynamic `t31`): the phonemizer about 450 KB of it (Unicode tables 171 KB,
+number/date reading 68 KB, word tables 40 KB, normalizer 36 KB, pattern matcher 32 KB), the
+engine about 88 KB, the command 16 KB. `OPT=-Os` makes the phonemizer and command about 65 KB
+smaller.
 
 ## Tests
 
