@@ -38,6 +38,8 @@ typedef struct {
     int8_t *w;
     float *scale;       // [N4] in_scale * ws[n]
     int run;            // 16-byte steps an int16 lane can accumulate without overflow, 0 = none
+    int nib;            // plain C: all weights in [-7, 7], stored + 8 (see mm_mix)
+    int32_t *wsum;      // plain C, nib: sum of each output's weights [N4]
 } t31_linear;
 
 int tv_linear_prepare(tv_linear *L) {
@@ -53,6 +55,8 @@ int tv_linear_prepare(tv_linear *L) {
     for (int n = 0; n < N4; n++) B->scale[n] = n < L->N ? L->in_scale * L->ws[n] : 0.0f;
     B->w = w;
     B->run = 0;
+    B->nib = 0;
+    B->wsum = NULL;
 #ifdef TV_MXU2
     // dadds_h adds x[2j] * w[2j] + x[2j+1] * w[2j+1] into int16 lane j. With |x| <= 128 a lane stays
     // exact over `run` steps when 128 * (sum of the |w| it sees) fits int16, for every row and lane.
@@ -78,9 +82,20 @@ int tv_linear_prepare(tv_linear *L) {
 #else
     if (K > 1024) return -1;        // the float sums below are exact only up to K = 1024
     // plain C: 4 rows interleaved per k, [N4/4][K][4], so the 4x4 kernel reads one stream
+    B->nib = K % 16 == 0;
+    for (size_t i = 0; i < (size_t)N4 * K && B->nib; i++) B->nib = w[i] >= -7 && w[i] <= 7;
+    B->wsum = NULL;
+    if (B->nib) {
+        B->wsum = tv_alloc((size_t)N4 * sizeof(int32_t));
+        for (int n = 0; n < N4; n++) {
+            int32_t sw = 0;
+            for (int k = 0; k < K; k++) sw += w[(size_t)n * K + k];
+            B->wsum[n] = sw;
+        }
+    }
     int8_t *wi = tv_alloc((size_t)N4 * K);
     for (int n = 0; n < N4; n++)
-        for (int k = 0; k < K; k++) wi[(size_t)(n / 4) * 4 * K + (size_t)k * 4 + n % 4] = w[(size_t)n * K + k];
+        for (int k = 0; k < K; k++) wi[(size_t)(n / 4) * 4 * K + (size_t)k * 4 + n % 4] = (int8_t)(w[(size_t)n * K + k] + (B->nib ? 8 : 0));
     tv_free(w);
     B->w = wi;
 #endif
@@ -91,7 +106,11 @@ int tv_linear_prepare(tv_linear *L) {
 void tv_linear_release(tv_linear *L) {
     t31_linear *B = L->backend;
     if (!B) return;
-    tv_free(B->w); tv_free(B->scale); tv_free(B);
+    tv_free(B->w); tv_free(B->scale);
+#ifndef TV_MXU2
+    tv_free(B->wsum);
+#endif
+    tv_free(B);
     L->backend = NULL;
 }
 
@@ -480,34 +499,124 @@ static inline void mm4x4_f(const float *x0, const float *x1, const float *x2, co
     a[8] = a20; a[9] = a21; a[10] = a22; a[11] = a23; a[12] = a30; a[13] = a31; a[14] = a32; a[15] = a33;
 }
 
+// 4-bit layers (nib): the integer unit runs beside the FPU. Weights are stored as w + 8 (1..15)
+// and two rows packed as (x0 + 128) | (x1 + 128) << 16, so one 32-bit multiply gives both rows'
+// products in 16-bit halves; 16 steps fit a half (16 * 255 * 15 < 2^16) before they are added
+// out, and sum(x w) = raw - 8 sum(x) - 128 sum(w) - 1024 K exactly. mm_mix computes 4 outputs in
+// float and the next 4 packed, interleaved: 1.8 ns per multiply-add on a T23 against 2.3 float alone.
+static inline void mm_mix(const float *x0, const float *x1, const float *x2, const float *x3, const float *wf,
+                          const uint32_t *p01, const uint32_t *p23, const uint8_t *wu, int K, float *a, uint32_t *lo, uint32_t *hi) {
+    float a00 = 0, a01 = 0, a02 = 0, a03 = 0, a10 = 0, a11 = 0, a12 = 0, a13 = 0;
+    float a20 = 0, a21 = 0, a22 = 0, a23 = 0, a30 = 0, a31 = 0, a32 = 0, a33 = 0;
+    uint32_t l0 = 0, l1 = 0, l2 = 0, l3 = 0, h0 = 0, h1 = 0, h2 = 0, h3 = 0, m0 = 0, m1 = 0, m2 = 0, m3 = 0, n0 = 0, n1 = 0, n2 = 0, n3 = 0;
+    for (int k0 = 0; k0 < K; k0 += 16) {
+        uint32_t c0 = 0, c1 = 0, c2 = 0, c3 = 0, d0 = 0, d1 = 0, d2 = 0, d3 = 0;
+        for (int k = k0; k < k0 + 16; k++) {
+            const float r0 = wf[4 * k], r1 = wf[4 * k + 1], r2 = wf[4 * k + 2], r3 = wf[4 * k + 3];
+            const uint32_t p = p01[k], q = p23[k];
+            const uint32_t u0 = wu[4 * k], u1 = wu[4 * k + 1], u2 = wu[4 * k + 2], u3 = wu[4 * k + 3];
+            float f = x0[k]; a00 += f * r0; c0 += p * u0; a01 += f * r1; c1 += p * u1; a02 += f * r2; c2 += p * u2; a03 += f * r3; c3 += p * u3;
+            f = x1[k]; a10 += f * r0; d0 += q * u0; a11 += f * r1; d1 += q * u1; a12 += f * r2; d2 += q * u2; a13 += f * r3; d3 += q * u3;
+            f = x2[k]; a20 += f * r0; a21 += f * r1; a22 += f * r2; a23 += f * r3;
+            f = x3[k]; a30 += f * r0; a31 += f * r1; a32 += f * r2; a33 += f * r3;
+        }
+        l0 += c0 & 0xFFFF; h0 += c0 >> 16; l1 += c1 & 0xFFFF; h1 += c1 >> 16; l2 += c2 & 0xFFFF; h2 += c2 >> 16; l3 += c3 & 0xFFFF; h3 += c3 >> 16;
+        m0 += d0 & 0xFFFF; n0 += d0 >> 16; m1 += d1 & 0xFFFF; n1 += d1 >> 16; m2 += d2 & 0xFFFF; n2 += d2 >> 16; m3 += d3 & 0xFFFF; n3 += d3 >> 16;
+    }
+    a[0] = a00; a[1] = a01; a[2] = a02; a[3] = a03; a[4] = a10; a[5] = a11; a[6] = a12; a[7] = a13;
+    a[8] = a20; a[9] = a21; a[10] = a22; a[11] = a23; a[12] = a30; a[13] = a31; a[14] = a32; a[15] = a33;
+    lo[0] = l0; lo[1] = l1; lo[2] = l2; lo[3] = l3; hi[0] = h0; hi[1] = h1; hi[2] = h2; hi[3] = h3;
+    lo[4] = m0; lo[5] = m1; lo[6] = m2; lo[7] = m3; hi[4] = n0; hi[5] = n1; hi[6] = n2; hi[7] = n3;
+}
+
+// The epilogue of a rows x cols tile (at most 4 x 8) in one go: all values first, then one store
+// loop for the mode. Per element with the mode test, the conversion and the multiply-add each
+// waiting on the last, it cost about 1 ns per multiply-add of a 128-long layer on a T23.
+static inline void epi_tile(const tv_epilogue *e, void *out, size_t at, int N, const float *v, const float *scale,
+                            const float *bias, int rows, int cols) {
+    float y[32];
+    for (int r = 0; r < rows; r++)
+        for (int j = 0; j < cols; j++) y[r * 8 + j] = v[r * 8 + j] * scale[j] + bias[j];
+    if (e->mode == TV_EPI_STORE) {
+        for (int r = 0; r < rows; r++)
+            for (int j = 0; j < cols; j++) ((float *)out)[at + (size_t)r * N + j] = y[r * 8 + j];
+    } else if (e->mode == TV_EPI_ADD) {
+        for (int r = 0; r < rows; r++)
+            for (int j = 0; j < cols; j++) ((float *)out)[at + (size_t)r * N + j] += y[r * 8 + j];
+    } else {
+        const float inv = e->inv;
+        int8_t q[32];
+        for (int r = 0; r < rows; r++)
+            for (int j = 0; j < cols; j++) q[r * 8 + j] = tv_quant(y[r * 8 + j], inv);
+        for (int r = 0; r < rows; r++)
+            for (int j = 0; j < cols; j++) ((int8_t *)out)[at + (size_t)r * N + j] = e->lut ? e->lut[q[r * 8 + j] + 128] : q[r * 8 + j];
+    }
+}
+
 long tv_linear_run(const tv_linear *L, const int8_t *x, int T, void *out, const tv_epilogue *e) {
     const t31_linear *B = L->backend;
-    const int K = L->K, N = L->N, N4 = (N + 3) & ~3;
-    int Nb = (MM_WBLOCK / K) & ~3;
-    Nb = Nb < 4 ? 4 : Nb;
+    const int K = L->K, N = L->N, N4 = (N + 3) & ~3, nib = B->nib;
+    float v[32];
+    int Nb = (MM_WBLOCK / K) & ~7;
+    Nb = Nb < 8 ? 8 : Nb;
     const int tc = T < MM_TCHUNK ? T : MM_TCHUNK;
     float *xf = tv_alloc((size_t)tc * K * sizeof(float)), *wf = tv_alloc((size_t)Nb * K * sizeof(float)), a[16];
+    uint32_t *xp = nib ? tv_alloc((size_t)((tc + 1) / 2 + 2) * K * sizeof(uint32_t)) : NULL, lo[8], hi[8];
+    int32_t sx[MM_TCHUNK + 4];
     for (int t0 = 0; t0 < T; t0 += MM_TCHUNK) {
         const int t1 = t0 + MM_TCHUNK < T ? t0 + MM_TCHUNK : T;
         for (size_t i = 0; i < (size_t)(t1 - t0) * K; i++) xf[i] = x[(size_t)t0 * K + i];
+        if (nib) {
+            const int pairs = (t1 - t0 + 1) / 2;
+            memset(xp + (size_t)pairs * K, 0, (size_t)2 * K * sizeof(uint32_t));   // pairs past the chunk: ignored rows
+            for (int r = 0; r < t1 - t0; r++) {
+                const int8_t *xr = x + (size_t)(t0 + r) * K;
+                uint32_t *pr = xp + (size_t)(r / 2) * K;
+                int32_t s = 0;
+                if (r % 2 == 0) {
+                    for (int k = 0; k < K; k++) { pr[k] = (uint32_t)(xr[k] + 128); s += xr[k]; }
+                } else {
+                    for (int k = 0; k < K; k++) { pr[k] |= (uint32_t)(xr[k] + 128) << 16; s += xr[k]; }
+                }
+                sx[r] = s;
+            }
+            for (int r = t1 - t0; r < t1 - t0 + 4; r++) sx[r] = 0;
+        }
         for (int n0 = 0; n0 < N4; n0 += Nb) {
             const int n1 = n0 + Nb < N4 ? n0 + Nb : N4;
             const int8_t *wb = B->w + (size_t)n0 * K;
-            for (size_t i = 0; i < (size_t)(n1 - n0) * K; i++) wf[i] = wb[i];
+            if (nib) for (size_t i = 0; i < (size_t)(n1 - n0) * K; i++) wf[i] = wb[i] - 8;
+            else for (size_t i = 0; i < (size_t)(n1 - n0) * K; i++) wf[i] = wb[i];
             for (int t = t0; t < t1; t += 4) {
                 const int rows = t1 - t < 4 ? t1 - t : 4;
                 const float *xr[4];
                 for (int r = 0; r < 4; r++) xr[r] = xf + (size_t)(t - t0 + (r < rows ? r : rows - 1)) * K;
-                for (int n = n0; n < n1; n += 4) {
+                int n = n0;
+                if (nib)
+                    for (; n + 8 <= n1; n += 8) {
+                        const uint32_t *p01 = xp + (size_t)((t - t0) / 2) * K;
+                        mm_mix(xr[0], xr[1], xr[2], xr[3], wf + (size_t)(n - n0) * K, p01, p01 + K, (const uint8_t *)B->w + (size_t)(n + 4) * K, K, a, lo, hi);
+                        const int cols = N - n < 8 ? N - n : 8;
+                        for (int r = 0; r < 4; r++) {
+                            const uint32_t *raw = (r % 2 ? hi : lo) + (r / 2) * 4;
+                            const int32_t off = 8 * sx[t - t0 + r] + 1024 * K;
+                            for (int j = 0; j < 4; j++) {
+                                v[r * 8 + j] = a[r * 4 + j];
+                                v[r * 8 + 4 + j] = (float)((int32_t)raw[j] - off - 128 * B->wsum[n + 4 + j]);
+                            }
+                        }
+                        epi_tile(e, out, (size_t)t * N + n, N, v, B->scale + n, L->bias + n, rows, cols);
+                    }
+                for (; n < n1; n += 4) {
                     mm4x4_f(xr[0], xr[1], xr[2], xr[3], wf + (size_t)(n - n0) * K, K, a);
-                    for (int r = 0; r < rows; r++)
-                        for (int j = 0; j < 4 && n + j < N; j++)
-                            tv_epilogue_put(e, out, (size_t)(t + r) * N + n + j, a[r * 4 + j] * B->scale[n + j] + L->bias[n + j]);
+                    for (int r = 0; r < 4; r++)
+                        for (int j = 0; j < 4; j++) v[r * 8 + j] = a[r * 4 + j];
+                    epi_tile(e, out, (size_t)t * N + n, N, v, B->scale + n, L->bias + n, rows, N - n < 4 ? N - n : 4);
                 }
             }
         }
     }
-    tv_free(xf); tv_free(wf);
+    tv_free(xf); tv_free(wf); tv_free(xp);
     return 0;
 }
 #endif
