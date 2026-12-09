@@ -28,8 +28,8 @@ Sizes for the T31 (mipsel, uClibc, GCC 16.2, 2026-12-09), `xz -9e` in 256 KB blo
 | Build | Stripped | xz |
 |---|---|---|
 | C++ (`starchy.cpp`, `third_party/dizione`) | 1,518,984 | 441,212 |
-| C (`starchy/build.sh t31`) | 725,640 | 225,224 |
-| C, `OPT=-Os` | 660,364 | 210,744 |
+| C (`starchy/build.sh t31`) | 725,640 | 225,284 |
+| C, `OPT=-Os` | 660,364 | 210,876 |
 
 ## Tests
 
