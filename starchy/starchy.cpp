@@ -1,0 +1,218 @@
+// starchy: speak text on a camera. Each sentence is phonemized, synthesized and streamed to
+// stdout as raw PCM16 LE mono while it is generated:  starchy "text" | play -s -r 16000
+//
+// usage: starchy [-m model] [-p phonemizer] [-v voice] [-s speed] [-r 16000|24000] [text...]
+// Text comes from the arguments, or from stdin when there are none.
+// 16 kHz by default: rac on raptor plays 24 kHz PCM silently.
+#include "dizione.h"
+extern "C" {
+#include "sentences.h"
+}
+#include "tv.h"
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fcntl.h>
+#include <memory>
+#include <string>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <vector>
+
+namespace {
+
+struct Mapped {
+    const void *data = nullptr;
+    size_t size = 0;
+    bool open(const char *path) {
+        int fd = ::open(path, O_RDONLY);
+        if (fd < 0) return false;
+        struct stat st;
+        if (fstat(fd, &st) || st.st_size == 0) { close(fd); return false; }
+        void *p = mmap(nullptr, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+        close(fd);
+        if (p == MAP_FAILED) return false;
+        data = p, size = (size_t)st.st_size;
+        return true;
+    }
+};
+
+bool write_pcm(const int16_t *p, size_t n) { return fwrite(p, 2, n, stdout) == n; }
+
+int16_t to_pcm(float v) {
+    v = v > 0.99f ? 0.99f : v < -0.99f ? -0.99f : v;
+    return (int16_t)lrintf(v * 32767.0f);
+}
+
+// 24 kHz -> 16 kHz streaming: upsample by 2, windowed-sinc low-pass at 7 kHz (48 kHz rate), keep
+// every third sample. Output m is centred on input 1.5 m; the input is zero before the sentence.
+struct Resampler {
+    static constexpr int TAPS = 96, HALF = (TAPS - 1) / 2;
+    float h[TAPS];
+    std::vector<float> in;      // input from index base on
+    long base = 0, n_in = 0, n_out = 0;
+    Resampler() {
+        const double fc = 7000.0 / 48000.0;
+        double sum = 0;
+        for (int i = 0; i < TAPS; i++) {
+            double n = i - (TAPS - 1) / 2.0;
+            double sinc = n == 0 ? 2 * fc : std::sin(2 * M_PI * fc * n) / (M_PI * n);
+            double win = 0.42 - 0.5 * std::cos(2 * M_PI * i / (TAPS - 1)) + 0.08 * std::cos(4 * M_PI * i / (TAPS - 1));
+            h[i] = (float)(sinc * win);
+            sum += h[i];
+        }
+        for (float &v : h) v = (float)(v * 2.0 / sum);
+    }
+    void reset() { in.clear(); base = n_in = n_out = 0; }
+    float at(long i) const { return i < base || i >= n_in ? 0.0f : in[(size_t)(i - base)]; }
+    float output(long m) const {
+        const long c = 3 * m + HALF;
+        double acc = 0;
+        for (int k = (c & 1); k < TAPS; k += 2) acc += h[k] * at((c - k) >> 1);
+        return (float)acc;
+    }
+    // Emits every output whose inputs are all known; final: the rest, with zeros after the end.
+    void push(const float *x, int n, std::vector<int16_t> &out, bool final) {
+        in.insert(in.end(), x, x + n);
+        n_in += n;
+        const long last = final ? n_in * 2 / 3 : (2 * n_in - 1 - HALF) / 3;
+        for (; n_out < last; n_out++) out.push_back(to_pcm(output(n_out)));
+        long keep_from = (3 * n_out + HALF - TAPS) / 2 - 1;     // oldest input still needed
+        if (keep_from > base) {
+            in.erase(in.begin(), in.begin() + (keep_from - base));
+            base = keep_from;
+        }
+    }
+};
+
+struct Stream {
+    int rate;
+    Resampler rs;
+    std::vector<int16_t> pcm;
+    bool ok = true;
+};
+
+void on_audio(void *user, const float *x, int n) {
+    Stream *s = static_cast<Stream *>(user);
+    s->pcm.clear();
+    if (s->rate == 24000) for (int i = 0; i < n; i++) s->pcm.push_back(to_pcm(x[i]));
+    else s->rs.push(x, n, s->pcm, false);
+    if (!write_pcm(s->pcm.data(), s->pcm.size()) || fflush(stdout)) s->ok = false;
+}
+
+struct Speaker {
+    tv_model model;
+    std::unique_ptr<dizione::Phonemizer> phonemizer;
+    int voice = 0;
+    float speed = 1.0f;
+    Stream stream;
+
+    // One sentence; split at clauses once when it is too long for one pass.
+    bool say(char *text, int depth) {
+        std::vector<int32_t> ids, stress;
+        try {
+            dizione::Phonemized p = phonemizer->phonemize(text);
+            ids.assign(p.ids.begin(), p.ids.end());
+            stress.assign(p.stress.begin(), p.stress.end());
+        } catch (const std::exception &e) {
+            fprintf(stderr, "starchy: cannot phonemize \"%s\": %s\n", text, e.what());
+            return true;                                // skip it, keep speaking
+        }
+        tv_options opt = {};
+        opt.speed = speed;
+        opt.max_frames = 3000;
+        opt.on_audio = on_audio;
+        opt.audio_user = &stream;
+        stream.rs.reset();
+        tv_result r = {};
+        int rc = (int)ids.size() > 512 ? TV_TOO_LONG
+                                       : tv_synthesize(&model, ids.data(), stress.data(), (int)ids.size(), voice, &opt, &r);
+        if (rc == 0) {
+            free(r.durations);
+            if (stream.rate == 16000) {
+                stream.pcm.clear();
+                stream.rs.push(nullptr, 0, stream.pcm, true);
+                if (!write_pcm(stream.pcm.data(), stream.pcm.size())) stream.ok = false;
+            }
+            return stream.ok;
+        }
+        if (rc == TV_TOO_LONG && depth == 0) {
+            char *parts[64];
+            int k = tv_split_clauses(text, parts, 64);
+            if (k > 1) {
+                for (int i = 0; i < k; i++) if (!say(parts[i], 1)) return false;
+                return true;
+            }
+        }
+        fprintf(stderr, "starchy: synthesis failed (%d): %s\n", rc, text);
+        return true;
+    }
+};
+
+std::string_view blob(const tv_file &f, const char *name) {
+    const tv_entry *e = tv_file_find(&f, name);
+    return e ? std::string_view(reinterpret_cast<const char *>(f.base + e->offset), e->nbytes) : std::string_view();
+}
+
+} // namespace
+
+int main(int argc, char **argv) {
+    const char *model_path = "/usr/share/starchy/starchy.tvq", *phon_path = "/usr/share/starchy/phonemizer.bin";
+    static Speaker sp;
+    sp.stream.rate = 16000;
+    int i = 1;
+    for (; i < argc; i++) {
+        if (!strcmp(argv[i], "-m") && i + 1 < argc) model_path = argv[++i];
+        else if (!strcmp(argv[i], "-p") && i + 1 < argc) phon_path = argv[++i];
+        else if (!strcmp(argv[i], "-v") && i + 1 < argc) sp.voice = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "-s") && i + 1 < argc) sp.speed = (float)atof(argv[++i]);
+        else if (!strcmp(argv[i], "-r") && i + 1 < argc) sp.stream.rate = atoi(argv[++i]);
+        else break;
+    }
+    if (sp.stream.rate != 16000 && sp.stream.rate != 24000) { fprintf(stderr, "starchy: -r must be 16000 or 24000\n"); return 2; }
+    if (!(sp.speed >= 0.5f && sp.speed <= 2.0f)) { fprintf(stderr, "starchy: -s must be 0.5 to 2\n"); return 2; }
+    std::string text;
+    if (i < argc) {
+        for (; i < argc; i++) { if (!text.empty()) text += ' '; text += argv[i]; }
+    } else {
+        char buf[4096];
+        size_t n;
+        while ((n = fread(buf, 1, sizeof buf, stdin)) > 0) text.append(buf, n);
+    }
+
+    Mapped mf, pf;
+    if (!mf.open(model_path)) { fprintf(stderr, "starchy: cannot open %s\n", model_path); return 1; }
+    if (!pf.open(phon_path)) { fprintf(stderr, "starchy: cannot open %s\n", phon_path); return 1; }
+    if (tv_model_init(&sp.model, mf.data, mf.size)) { fprintf(stderr, "starchy: %s: %s\n", model_path, sp.model.error); return 1; }
+    if (sp.voice < 0 || sp.voice >= sp.model.n_voices) { fprintf(stderr, "starchy: voice must be 0..%d\n", sp.model.n_voices - 1); return 2; }
+    tv_file pfile;
+    if (tv_file_open(&pfile, pf.data, pf.size)) { fprintf(stderr, "starchy: %s is not a phonemizer file\n", phon_path); return 1; }
+    try {
+        dizione::Data data;
+        data.lexicon_view = blob(pfile, "lexicon.tsv");                    // stays in the mapped file
+        data.align = std::string(blob(pfile, "align.json"));
+        data.g2p = std::string(blob(pfile, "g2p.json"));
+        data.homographs = std::string(blob(pfile, "homographs.json"));
+        data.g2p_weights = dizione::parse_npz(std::string(blob(pfile, "g2p.npz")));
+        if (data.lexicon_view.empty() || data.align.empty()) { fprintf(stderr, "starchy: phonemizer data incomplete\n"); return 1; }
+        sp.phonemizer = std::make_unique<dizione::Phonemizer>(std::move(data));
+    } catch (const std::exception &e) {
+        fprintf(stderr, "starchy: phonemizer: %s\n", e.what());
+        return 1;
+    }
+
+    std::vector<char> buf(text.begin(), text.end());
+    buf.push_back('\0');
+    buf.push_back('\0');                                // room for tv_finish_text's mark
+    tv_finish_text(buf.data());
+    std::vector<char *> parts(256);
+    int k = tv_split_sentences(buf.data(), parts.data(), (int)parts.size());
+    const std::vector<int16_t> gap((size_t)sp.stream.rate / 4, 0);    // 250 ms between sentences
+    for (int s = 0; s < k; s++) {
+        if (s && !write_pcm(gap.data(), gap.size())) return 1;
+        if (!sp.say(parts[s], 0)) return 1;
+    }
+    return fflush(stdout) ? 1 : 0;
+}
