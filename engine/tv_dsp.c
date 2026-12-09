@@ -57,14 +57,19 @@ static inline void fast_sincosf(float x, float *s, float *c) {
 // back, which differs from it only in the sign of a zero that is then multiplied or shifted away.
 #define VC(x) ((v4f32){x, x, x, x})
 #define VFMA __builtin_mxu2_fmadd_w                 // a + b * c, one rounding
+// a - b * c with the product rounded first. Written as VSUB(a, VMUL(b, c)) GCC merges the two
+// into a fused fmsubw, which is not what the scalar mul.s + sub.s gives; the sign flip on the
+// product keeps them apart.
+#define VNEGS(x) ((v4f32)__builtin_mxu2_xorv((v16i8)(x), (v16i8)__builtin_mxu2_mfcpu_w(INT32_MIN)))
+#define VSUBMUL(a, b, c) VADD(a, VNEGS(VMUL(b, c)))
 typedef v4i32 v4i_ua __attribute__((aligned(1), may_alias));
-static int dsp_scalar;                              // tests: 1 = use the scalar loops only
+static int dsp_scalar;                              // tests: bits switch MXU2 loops back to scalar (1 math, 2 fft stages, 4 rfft, 8 irfft, 16 irfft scale)
 
 static inline __attribute__((always_inline)) v4f32 vexp4(v4f32 x) {
     x = __builtin_mxu2_fmin_w(__builtin_mxu2_fmax_w(x, VC(-87.0f)), VC(88.0f));
     v4i32 ni = __builtin_mxu2_vcvtsws(VMUL(x, VC(1.44269504f)));
     v4f32 n = __builtin_mxu2_vcvtssw(ni);
-    v4f32 r = VSUB(VSUB(x, VMUL(n, VC(0.693145752f))), VMUL(n, VC(1.42860677e-6f)));
+    v4f32 r = VSUBMUL(VSUBMUL(x, n, VC(0.693145752f)), n, VC(1.42860677e-6f));
     v4f32 p = VFMA(VC(0.00833333377f), r, VC(0.00138888892f));
     p = VFMA(VC(0.0416666679f), p, r);
     p = VFMA(VC(0.166666672f), p, r);
@@ -77,7 +82,7 @@ static inline __attribute__((always_inline)) v4f32 vexp4(v4f32 x) {
 static inline __attribute__((always_inline)) void vsincos4(v4f32 x, v4f32 *s, v4f32 *c) {
     v4i32 ki = __builtin_mxu2_vcvtsws(VMUL(x, VC(0.636619772f)));
     v4f32 k = __builtin_mxu2_vcvtssw(ki);
-    v4f32 r = VSUB(VSUB(VSUB(x, VMUL(k, VC(1.57079601f))), VMUL(k, VC(3.13916473e-07f))), VMUL(k, VC(5.39030253e-15f)));
+    v4f32 r = VSUBMUL(VSUBMUL(VSUBMUL(x, k, VC(1.57079601f)), k, VC(3.13916473e-07f)), k, VC(5.39030253e-15f));
     v4f32 r2 = VMUL(r, r);
     v4f32 sp = VFMA(VC(0.00833330024f), r2, VC(-0.000198409713f));
     v4f32 cp = VFMA(VC(-0.00138867637f), r2, VC(2.43904487e-05f));
@@ -139,6 +144,102 @@ static const fft_plan *plan_for(int n) {           // n = real size (256 or 512)
     return p;
 }
 
+#ifdef TV_MXU2
+#define VSHUF(a, b, c) ((v4f32)__builtin_mxu2_shufv((v16i8)(a), (v16i8)(b), c))
+#define VNEG(x) ((v4f32)__builtin_mxu2_xorv((v16i8)(x), sign))
+// shufv(a, b, c)[i] = (c[i] & 1 ? a : b)[c[i] >> 1]; lanes of the result:
+static const v16i8 F_EVEN = {1, 3, 5, 7, 17, 19, 21, 23, 0, 2, 4, 6, 16, 18, 20, 22};           // a0 a2 b0 b2
+static const v16i8 F_ODD = {9, 11, 13, 15, 25, 27, 29, 31, 8, 10, 12, 14, 24, 26, 28, 30};      // a1 a3 b1 b3
+static const v16i8 F_ILVL = {1, 3, 5, 7, 0, 2, 4, 6, 9, 11, 13, 15, 8, 10, 12, 14};             // a0 b0 a1 b1
+static const v16i8 F_ILVH = {17, 19, 21, 23, 16, 18, 20, 22, 25, 27, 29, 31, 24, 26, 28, 30};   // a2 b2 a3 b3
+static const v16i8 F_LO = {1, 3, 5, 7, 9, 11, 13, 15, 0, 2, 4, 6, 8, 10, 12, 14};               // a0 a1 b0 b1
+static const v16i8 F_HI = {17, 19, 21, 23, 25, 27, 29, 31, 16, 18, 20, 22, 24, 26, 28, 30};     // a2 a3 b2 b3
+static const v16i8 F_02 = {1, 3, 5, 7, 0, 2, 4, 6, 17, 19, 21, 23, 16, 18, 20, 22};             // a0 b0 a2 b2
+static const v16i8 F_13 = {9, 11, 13, 15, 8, 10, 12, 14, 25, 27, 29, 31, 24, 26, 28, 30};       // a1 b1 a3 b3
+
+// a3 a2 a1 a0
+static inline __attribute__((always_inline)) v4f32 vrev(v4f32 a) {
+    const v16i8 c = {25, 27, 29, 31, 17, 19, 21, 23, 9, 11, 13, 15, 1, 3, 5, 7};
+    return VSHUF(a, a, c);
+}
+
+// The scalar butterfly as GCC compiles it: tr = re_b * wr - round(im_b * wi) and
+// ti = re_b * wi + round(im_b * wr), the first product of each fused.
+#define BFLY(ar, ai, br, bi, wr, wi) do { \
+    v4f32 t_a = VMUL(bi, wr), t_b = VMUL(bi, wi); \
+    v4f32 t_i = VFMA(t_a, br, wi), t_r = VFMA(VNEG(t_b), br, wr); \
+    br = VSUB(ar, t_r); bi = VSUB(ai, t_i); ar = VADD(ar, t_r); ai = VADD(ai, t_i); \
+} while (0)
+
+// The first two stages of cfft (len 2 and 4) in one pass over 8 values. w: wr, wi of stage 1
+// in every lane, then {wr0, wr1, wr0, wr1}, {wi0, wi1, wi0, wi1} of stage 2.
+static DSP_LEAF void cfft_first2_mxu2(float *re, float *im, int m, const float *w) {
+    const v16i8 even = F_EVEN, odd = F_ODD, c02 = F_02, c13 = F_13, lo = F_LO, hi = F_HI;
+    const v16i8 sign = (v16i8)__builtin_mxu2_mfcpu_w(INT32_MIN);
+    const v4f32 wr1 = VLD(w), wi1 = VLD(w + 4), wr2 = VLD(w + 8), wi2 = VLD(w + 12);
+    for (int i = 0; i < m; i += 8) {
+        v4f32 r0 = VLD(re + i), r1 = VLD(re + i + 4), i0 = VLD(im + i), i1 = VLD(im + i + 4);
+        v4f32 ar = VSHUF(r0, r1, even), br = VSHUF(r0, r1, odd), ai = VSHUF(i0, i1, even), bi = VSHUF(i0, i1, odd);
+        BFLY(ar, ai, br, bi, wr1, wi1);
+        // positions 0 1 4 5 against 2 3 6 7
+        v4f32 cr = VSHUF(ar, br, c02), dr = VSHUF(ar, br, c13), ci = VSHUF(ai, bi, c02), di = VSHUF(ai, bi, c13);
+        BFLY(cr, ci, dr, di, wr2, wi2);
+        VST(re + i, VSHUF(cr, dr, lo)); VST(re + i + 4, VSHUF(cr, dr, hi));
+        VST(im + i, VSHUF(ci, di, lo)); VST(im + i + 4, VSHUF(ci, di, hi));
+    }
+}
+
+// rfft: zr[k] = x[2k], zi[k] = x[2k+1] (m % 4 == 0)
+static DSP_LEAF void rfft_split_mxu2(const float *x, int m, float *zr, float *zi) {
+    const v16i8 even = F_EVEN, odd = F_ODD;
+    for (int k = 0; k < m; k += 4) {
+        v4f32 a = VLD(x + 2 * k), b = VLD(x + 2 * k + 4);
+        VST(zr + k, VSHUF(a, b, even));
+        VST(zi + k, VSHUF(a, b, odd));
+    }
+}
+
+// rfft: bins k0 .. k0+n-1 (1 <= k, k + n <= m, n % 4 == 0) from the complex FFT z of size m.
+static DSP_LEAF void rfft_bins_mxu2(const float *zr, const float *zi, const float *rw_re, const float *rw_im, int m, int k0, int n, float *re, float *im) {
+    const v4f32 half = VC(0.5f), mhalf = VC(-0.5f);
+    for (int k = k0; k < k0 + n; k += 4) {
+        v4f32 ra = VLD(zr + k), ia = VLD(zi + k), rb = vrev(VLD(zr + m - k - 3)), ib = vrev(VLD(zi + m - k - 3));
+        v4f32 wr = VLD(rw_re + k), wi = VLD(rw_im + k);
+        v4f32 orr = VMUL(VADD(ia, ib), half), oi = VMUL(VSUB(ra, rb), mhalf);
+        v4f32 t1 = VMUL(oi, wr), t2 = VMUL(orr, wr), t3 = VMUL(oi, wi);
+        v4f32 a = VFMA(t1, VSUB(ia, ib), half), b = VFMA(t2, VADD(ra, rb), half);
+        VST(im + k, VFMA(a, orr, wi));
+        VST(re + k, VADD(b, VNEGS(t3)));                 // b - t3, t3 already rounded
+    }
+}
+
+// irfft: z[k] for k0 .. k0+n-1 (1 <= k, n % 4 == 0) from the bins.
+static DSP_LEAF void irfft_bins_mxu2(const float *re, const float *im, const float *rw_re, const float *rw_im, int m, int k0, int n, float *zr, float *zi) {
+    const v16i8 sign = (v16i8)__builtin_mxu2_mfcpu_w(INT32_MIN);
+    const v4f32 half = VC(0.5f);
+    for (int k = k0; k < k0 + n; k += 4) {
+        v4f32 ar = VLD(re + k), ai = VLD(im + k), br = vrev(VLD(re + m - k - 3)), bm = vrev(VLD(im + m - k - 3));
+        v4f32 wr = VLD(rw_re + k), wi = VNEG(VLD(rw_im + k));
+        v4f32 ei = VMUL(VSUB(ai, bm), half), di = VMUL(VADD(ai, bm), half), dr = VMUL(VSUB(ar, br), half);
+        v4f32 t1 = VMUL(wi, di), t2 = VMUL(wr, di);
+        v4f32 orr = VFMA(VNEG(t1), dr, wr), oi = VFMA(t2, dr, wi);
+        VST(zi + k, VADD(orr, ei));
+        VST(zr + k, VFMA(VNEG(oi), VADD(br, ar), half));
+    }
+}
+
+// irfft: x[2k] = zr[k] * inv, x[2k+1] = zi[k] * inv
+static DSP_LEAF void irfft_join_mxu2(const float *zr, const float *zi, int m, float inv_, float *x) {
+    const v16i8 il = F_ILVL, ih = F_ILVH;
+    const v4f32 inv = __builtin_mxu2_mffpu_w(inv_);
+    for (int k = 0; k < m; k += 4) {
+        v4f32 a = VMUL(VLD(zr + k), inv), b = VMUL(VLD(zi + k), inv);
+        VST(x + 2 * k, VSHUF(a, b, il));
+        VST(x + 2 * k + 4, VSHUF(a, b, ih));
+    }
+}
+#endif
+
 // In place, unscaled; inverse uses conjugate twiddles.
 static void cfft(const fft_plan *p, float *re, float *im, int inverse) {
     int m = p->m;
@@ -150,7 +251,19 @@ static void cfft(const fft_plan *p, float *re, float *im, int inverse) {
         }
     }
     const float sign = inverse ? -1.0f : 1.0f;
-    for (int len = 2, step = m / 2; len <= m; len <<= 1, step >>= 1) {
+    int len = 2, step = m / 2;
+#ifdef TV_MXU2
+    if (!(dsp_scalar & 2) && m >= 8) {
+        float w[16] __attribute__((aligned(16)));
+        const float wi0 = sign * p->tw_im[0], wi1 = sign * p->tw_im[m / 4];
+        for (int i = 0; i < 4; i++) w[i] = p->tw_re[0], w[4 + i] = wi0;
+        w[8] = w[10] = p->tw_re[0], w[9] = w[11] = p->tw_re[m / 4];
+        w[12] = w[14] = wi0, w[13] = w[15] = wi1;
+        cfft_first2_mxu2(re, im, m, w);
+        len = 8, step = m / 8;
+    }
+#endif
+    for (; len <= m; len <<= 1, step >>= 1) {
         int half = len / 2;
 #ifdef TV_MXU2
         if (half >= 4) {
@@ -182,9 +295,21 @@ static void cfft(const fft_plan *p, float *re, float *im, int inverse) {
 static void rfft(const float *x, int n, float *re, float *im, float *zr, float *zi) {
     const fft_plan *p = plan_for(n);
     int m = n / 2;
-    for (int k = 0; k < m; k++) { zr[k] = x[2 * k]; zi[k] = x[2 * k + 1]; }
-    cfft(p, zr, zi, 0);
+    int k0 = 0, k1 = 0;                                 // bins k0 .. k1-1 come from the MXU2 loop
+#ifdef TV_MXU2
+    if (!(dsp_scalar & 4) && m >= 8) {
+        rfft_split_mxu2(x, m, zr, zi);
+        cfft(p, zr, zi, 0);
+        k0 = 1, k1 = 1 + ((m - 1) & ~3);
+        rfft_bins_mxu2(zr, zi, p->rw_re, p->rw_im, m, k0, k1 - k0, re, im);
+    } else
+#endif
+    {
+        for (int k = 0; k < m; k++) { zr[k] = x[2 * k]; zi[k] = x[2 * k + 1]; }
+        cfft(p, zr, zi, 0);
+    }
     for (int k = 0; k <= m; k++) {
+        if (k == k0) k = k1;
         int a = k % m, b = (m - k) % m;
         float er = 0.5f * (zr[a] + zr[b]), ei = 0.5f * (zi[a] - zi[b]);      // (Z[k] + conj Z[m-k]) / 2
         float orr = 0.5f * (zi[a] + zi[b]), oi = -0.5f * (zr[a] - zr[b]);    // (Z[k] - conj Z[m-k]) / 2i
@@ -198,7 +323,15 @@ static void rfft(const float *x, int n, float *re, float *im, float *zr, float *
 static void irfft(const float *re, const float *im, int n, float *x, float *zr, float *zi) {
     const fft_plan *p = plan_for(n);
     int m = n / 2;
+    int k0 = 0, k1 = 0;                                 // z[k0 .. k1-1] come from the MXU2 loop
+#ifdef TV_MXU2
+    if (!(dsp_scalar & 8) && m >= 8) {
+        k0 = 1, k1 = 1 + ((m - 1) & ~3);
+        irfft_bins_mxu2(re, im, p->rw_re, p->rw_im, m, k0, k1 - k0, zr, zi);
+    }
+#endif
     for (int k = 0; k < m; k++) {
+        if (k == k0) k = k1;
         float ar = re[k], ai = k ? im[k] : 0.0f;
         float br = re[m - k], bi = (m - k) == m ? 0.0f : -im[m - k];         // conj X[m-k]
         if (k == 0) bi = 0.0f;
@@ -211,6 +344,12 @@ static void irfft(const float *re, const float *im, int n, float *x, float *zr, 
     }
     cfft(p, zr, zi, 1);
     float inv = 1.0f / m;
+#ifdef TV_MXU2
+    if (!(dsp_scalar & 16) && m >= 8) {
+        irfft_join_mxu2(zr, zi, m, inv, x);
+        return;
+    }
+#endif
     for (int k = 0; k < m; k++) { x[2 * k] = zr[k] * inv; x[2 * k + 1] = zi[k] * inv; }
 }
 
@@ -312,7 +451,7 @@ static void pulse_fill(pulse_gen *g, float *out, int n) {
     while (n > 0) {
 #ifdef TV_MXU2
         int i = g->s % TV_HOP, run = TV_HOP - i < n ? TV_HOP - i : n;
-        run = dsp_scalar ? 0 : run > PULSE_BLOCK ? PULSE_BLOCK : run & ~3;
+        run = dsp_scalar & 1 ? 0 : run > PULSE_BLOCK ? PULSE_BLOCK : run & ~3;
         if (run) {
             float freq[PULSE_BLOCK], inc[PULSE_BLOCK], phase[PULSE_BLOCK], harm[PULSE_BLOCK], whole[PULSE_BLOCK];
             float den[PULSE_BLOCK], s_core[PULSE_BLOCK], prod[PULSE_BLOCK];
@@ -482,7 +621,7 @@ static void response(branch *b, const sources *src, int j) {
     const int T = src->T, bins = b->bins;
     int k0 = 0;                                         // bins done by the MXU2 loops
 #ifdef TV_MXU2
-    const int vec = dsp_scalar ? 0 : (bins - 1) & ~3;
+    const int vec = dsp_scalar & 1 ? 0 : (bins - 1) & ~3;
 #endif
     if (b->harmonic) {
         const int steps = TV_HOP / SYNTH_HOP;
