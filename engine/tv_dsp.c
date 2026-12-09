@@ -5,6 +5,17 @@
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef TV_MXU2
+// Same operations in the same order as the scalar loops (no fused multiply-add),
+// so results are bit-identical to the scalar build on the same CPU.
+#include <mxu2.h>
+typedef v4f32 v4f_ua __attribute__((aligned(1), may_alias));
+#define VLD(p) (*(const v4f_ua *)(p))
+#define VST(p, v) (*(v4f_ua *)(p) = (v))
+#define VADD __builtin_mxu2_fadd_w
+#define VSUB __builtin_mxu2_fsub_w
+#define VMUL __builtin_mxu2_fmul_w
+#endif
 
 #define SYNTH_FFT 512
 #define SYNTH_HOP 128
@@ -45,6 +56,7 @@ typedef struct {
     int m;
     float *tw_re, *tw_im;       // exp(-2 pi i j / m), j < m/2
     float *rw_re, *rw_im;       // exp(-2 pi i k / 2m), k <= m (real-FFT split)
+    float *st_re, *st_im, *st_imc;  // per stage (half h at offset h - 1): tw[k * m / 2h], k < h; imc = -im
     uint16_t *rev;
 } fft_plan;
 
@@ -57,8 +69,14 @@ static const fft_plan *plan_for(int n) {           // n = real size (256 or 512)
     p->tw_re = malloc(m / 2 * sizeof(float)); p->tw_im = malloc(m / 2 * sizeof(float));
     p->rw_re = malloc((m + 1) * sizeof(float)); p->rw_im = malloc((m + 1) * sizeof(float));
     p->rev = malloc(m * sizeof(uint16_t));
+    p->st_re = malloc(m * sizeof(float)); p->st_im = malloc(m * sizeof(float)); p->st_imc = malloc(m * sizeof(float));
     for (int j = 0; j < m / 2; j++) { p->tw_re[j] = (float)cos(-2 * M_PI * j / m); p->tw_im[j] = (float)sin(-2 * M_PI * j / m); }
     for (int k = 0; k <= m; k++) { p->rw_re[k] = (float)cos(-2 * M_PI * k / n); p->rw_im[k] = (float)sin(-2 * M_PI * k / n); }
+    for (int h = 1; h < m; h <<= 1)
+        for (int k = 0; k < h; k++) {
+            int j = k * (m / (2 * h));
+            p->st_re[h - 1 + k] = p->tw_re[j]; p->st_im[h - 1 + k] = p->tw_im[j]; p->st_imc[h - 1 + k] = -p->tw_im[j];
+        }
     int bits = 0;
     while ((1 << bits) < m) bits++;
     for (int i = 0; i < m; i++) {
@@ -83,6 +101,21 @@ static void cfft(const fft_plan *p, float *re, float *im, int inverse) {
     const float sign = inverse ? -1.0f : 1.0f;
     for (int len = 2, step = m / 2; len <= m; len <<= 1, step >>= 1) {
         int half = len / 2;
+#ifdef TV_MXU2
+        if (half >= 4) {
+            const float *twr = p->st_re + half - 1, *twi = (inverse ? p->st_imc : p->st_im) + half - 1;
+            for (int i = 0; i < m; i += len)
+                for (int k = 0; k < half; k += 4) {
+                    v4f32 wr = VLD(twr + k), wi = VLD(twi + k);
+                    float *ra = re + i + k, *ia = im + i + k, *rb = ra + half, *ib = ia + half;
+                    v4f32 br = VLD(rb), bi = VLD(ib), ar = VLD(ra), ai = VLD(ia);
+                    v4f32 tr = VSUB(VMUL(br, wr), VMUL(bi, wi)), ti = VADD(VMUL(br, wi), VMUL(bi, wr));
+                    VST(rb, VSUB(ar, tr)); VST(ib, VSUB(ai, ti));
+                    VST(ra, VADD(ar, tr)); VST(ia, VADD(ai, ti));
+                }
+            continue;
+        }
+#endif
         for (int i = 0; i < m; i += len)
             for (int k = 0; k < half; k++) {
                 float wr = p->tw_re[k * step], wi = sign * p->tw_im[k * step];
@@ -128,23 +161,6 @@ static void irfft(const float *re, const float *im, int n, float *x, float *zr, 
     cfft(p, zr, zi, 1);
     float inv = 1.0f / m;
     for (int k = 0; k < m; k++) { x[2 * k] = zr[k] * inv; x[2 * k + 1] = zi[k] * inv; }
-}
-
-// exp(FFT(cepstrum)) as a complex response: causal part at the start of the buffer,
-// anticausal part (reversed) at its end.
-static void cepstrum_response(const float *causal, int nc, const float *anti, int na, int n,
-                              float *re, float *im, float *buf, float *tr, float *ti) {
-    memset(buf, 0, n * sizeof(float));
-    memcpy(buf, causal, nc * sizeof(float));
-    for (int i = 0; i < na; i++) buf[n - na + i] = anti[na - 1 - i];
-    rfft(buf, n, re, im, tr, ti);
-    for (int k = 0; k <= n / 2; k++) {
-        float mag = fast_expf(re[k] < -14 ? -14 : re[k] > 6 ? 6 : re[k]);
-        float sn, cs;
-        fast_sincosf(im[k], &sn, &cs);
-        re[k] = mag * cs;
-        im[k] = mag * sn;
-    }
 }
 
 static float lifter(int i, int first) {
@@ -215,6 +231,12 @@ typedef struct {
     float re[SYNTH_FFT / 2 + 1], im[SYNTH_FFT / 2 + 1], rr[SYNTH_FFT / 2 + 1], ri[SYNTH_FFT / 2 + 1];
     float seg[SYNTH_FFT], buf[SYNTH_FFT], tr[SYNTH_FFT], ti[SYNTH_FFT];
     float fifo[FIFO_SIZE];
+    // Cepstrum spectra per model frame, without the per-sub-frame gain (added to the real part,
+    // as the FFT is linear): two frames cached; noise also keeps the phase of its current frame.
+    int spec_frame[2];
+    float spec_re[2][SYNTH_FFT / 2 + 1], spec_im[2][SYNTH_FFT / 2 + 1];
+    int phase_frame;
+    float ph_cos[NOISE_FFT / 2 + 1], ph_sin[NOISE_FFT / 2 + 1];
     int count;                  // samples waiting in fifo
     int produced;               // samples ever appended to fifo
 } branch;
@@ -232,6 +254,7 @@ static void branch_init(branch *b, int fft_n, int hop, int harmonic, int S) {
     memset(b, 0, sizeof *b);
     b->fft = fft_n, b->hop = hop, b->bins = fft_n / 2 + 1, b->S = S, b->P = fft_n / 2, b->harmonic = harmonic;
     b->frames = 1 + (S + fft_n / 2) / hop;
+    b->spec_frame[0] = b->spec_frame[1] = b->phase_frame = -1;
     for (int i = 0; i < fft_n; i++) {
         b->window[i] = (float)(0.5 - 0.5 * cos(2 * M_PI * i / fft_n));
         b->win2[i] = b->window[i] * b->window[i];
@@ -247,26 +270,65 @@ static float next_source(branch *b, sources *src) {
     return src->noise ? src->noise[i] : gaussian(&src->rng);
 }
 
+// Spectrum of model frame f's liftered cepstrum (gain term excluded), cached by frame.
+static int cep_spectrum(branch *b, const sources *src, int f) {
+    int slot = f & 1;
+    if (b->spec_frame[slot] == f) return slot;
+    const int n = b->fft;
+    memset(b->buf, 0, n * sizeof(float));
+    if (b->harmonic) {
+        const float *a = src->h + (size_t)f * 98;
+        for (int i = 0; i < CEP_CAUSAL; i++) b->buf[i] = a[i] * lifter(i, 0);
+        for (int i = 0; i < CEP_ANTI; i++) b->buf[n - CEP_ANTI + i] = a[CEP_CAUSAL + CEP_ANTI - 1 - i] * lifter(CEP_ANTI - 1 - i, 1);
+    } else {
+        const float *a = src->n + (size_t)f * 36;
+        for (int i = 0; i < NOISE_CEP; i++) b->buf[i] = a[i] * lifter(i, 0);
+    }
+    rfft(b->buf, n, b->spec_re[slot], b->spec_im[slot], b->tr, b->ti);
+    b->spec_frame[slot] = f;
+    return slot;
+}
+
+static inline float clamp_log(float x) { return x < -14 ? -14 : x > 6 ? 6 : x; }
+
 static void response(branch *b, const sources *src, int j) {
-    const int T = src->T;
+    const int T = src->T, bins = b->bins;
     if (b->harmonic) {
         const int steps = TV_HOP / SYNTH_HOP;
-        float causal[CEP_CAUSAL], anti[CEP_ANTI];
         int sub = j < steps * T - 1 ? j : steps * T - 1;
         int here = sub / steps, next = (sub + 1) / steps < T - 1 ? (sub + 1) / steps : T - 1;
-        const float *a = src->h + (size_t)here * 98, *c = src->h + (size_t)next * 98;
-        for (int i = 0; i < CEP_CAUSAL; i++) causal[i] = 0.5f * (a[i] + c[i]) * lifter(i, 0);
-        for (int i = 0; i < CEP_ANTI; i++) anti[i] = 0.5f * (a[CEP_CAUSAL + i] + c[CEP_CAUSAL + i]) * lifter(i, 1);
-        causal[0] += src->h[(size_t)(sub / steps) * 98 + CEP_CAUSAL + CEP_ANTI + sub % steps];
-        cepstrum_response(causal, CEP_CAUSAL, anti, CEP_ANTI, SYNTH_FFT, b->rr, b->ri, b->buf, b->tr, b->ti);
+        float g = src->h[(size_t)here * 98 + CEP_CAUSAL + CEP_ANTI + sub % steps];
+        int sa = cep_spectrum(b, src, here);
+        const float *ar = b->spec_re[sa], *ai = b->spec_im[sa];
+        if (next == here) {
+            for (int k = 0; k < bins; k++) {
+                float mag = fast_expf(clamp_log(ar[k] + g)), sn, cs;
+                fast_sincosf(ai[k], &sn, &cs);
+                b->rr[k] = mag * cs; b->ri[k] = mag * sn;
+            }
+        } else {
+            int sc = cep_spectrum(b, src, next);
+            const float *cr = b->spec_re[sc], *ci = b->spec_im[sc];
+            for (int k = 0; k < bins; k++) {
+                float mag = fast_expf(clamp_log(0.5f * (ar[k] + cr[k]) + g)), sn, cs;
+                fast_sincosf(0.5f * (ai[k] + ci[k]), &sn, &cs);
+                b->rr[k] = mag * cs; b->ri[k] = mag * sn;
+            }
+        }
     } else {
         const int steps = TV_HOP / NOISE_HOP;
-        float ncep[NOISE_CEP];
-        int sub = j < steps * T - 1 ? j : steps * T - 1;
-        const float *a = src->n + (size_t)(sub / steps) * 36;
-        for (int i = 0; i < NOISE_CEP; i++) ncep[i] = a[i] * lifter(i, 0);
-        ncep[0] += a[NOISE_CEP + sub % steps];
-        cepstrum_response(ncep, NOISE_CEP, NULL, 0, NOISE_FFT, b->rr, b->ri, b->buf, b->tr, b->ti);
+        int sub = j < steps * T - 1 ? j : steps * T - 1, f = sub / steps;
+        float g = src->n[(size_t)f * 36 + NOISE_CEP + sub % steps];
+        int sa = cep_spectrum(b, src, f);
+        const float *ar = b->spec_re[sa], *ai = b->spec_im[sa];
+        if (b->phase_frame != f) {
+            for (int k = 0; k < bins; k++) fast_sincosf(ai[k], &b->ph_sin[k], &b->ph_cos[k]);
+            b->phase_frame = f;
+        }
+        for (int k = 0; k < bins; k++) {
+            float mag = fast_expf(clamp_log(ar[k] + g));
+            b->rr[k] = mag * b->ph_cos[k]; b->ri[k] = mag * b->ph_sin[k];
+        }
     }
 }
 
@@ -283,14 +345,32 @@ static void branch_step(branch *b, sources *src) {
     response(b, src, m);
     tv_prof[TV_P_VOC_CEP] += tv_time_us() - t0;
     t0 = tv_time_us();
-    for (int i = 0; i < fft_n; i++) b->seg[i] = b->win[i] * b->window[i];
+    int i0 = 0, k0 = 0;
+#ifdef TV_MXU2
+    for (; i0 < fft_n; i0 += 4) VST(b->seg + i0, VMUL(VLD(b->win + i0), VLD(b->window + i0)));
+#endif
+    for (int i = i0; i < fft_n; i++) b->seg[i] = b->win[i] * b->window[i];
     rfft(b->seg, fft_n, b->re, b->im, b->tr, b->ti);
-    for (int k = 0; k < b->bins; k++) {
+#ifdef TV_MXU2
+    for (; k0 + 4 <= b->bins; k0 += 4) {
+        v4f32 re = VLD(b->re + k0), im = VLD(b->im + k0), rr = VLD(b->rr + k0), ri = VLD(b->ri + k0);
+        VST(b->re + k0, VSUB(VMUL(re, rr), VMUL(im, ri)));
+        VST(b->im + k0, VADD(VMUL(re, ri), VMUL(im, rr)));
+    }
+#endif
+    for (int k = k0; k < b->bins; k++) {
         float x = b->re[k] * b->rr[k] - b->im[k] * b->ri[k], y = b->re[k] * b->ri[k] + b->im[k] * b->rr[k];
         b->re[k] = x; b->im[k] = y;
     }
     irfft(b->re, b->im, fft_n, b->seg, b->tr, b->ti);
-    for (int i = 0; i < fft_n; i++) {
+    i0 = 0;
+#ifdef TV_MXU2
+    for (; i0 < fft_n; i0 += 4) {
+        VST(b->ola + i0, VADD(VLD(b->ola + i0), VMUL(VLD(b->seg + i0), VLD(b->window + i0))));
+        VST(b->env + i0, VADD(VLD(b->env + i0), VLD(b->win2 + i0)));
+    }
+#endif
+    for (int i = i0; i < fft_n; i++) {
         b->ola[i] += b->seg[i] * b->window[i];
         b->env[i] += b->win2[i];
     }
