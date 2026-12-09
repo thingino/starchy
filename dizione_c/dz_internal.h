@@ -32,8 +32,9 @@ void dz_tmp_reset(void);
 void dz_grow(void *items, long *cap, size_t item_size);
 #define VPUSH(v, x) \
     do { \
+        __typeof__(*(v).p) vpush_item_ = (x);       /* first: `x` may read the vector */ \
         if ((v).n >= (v).cap) dz_grow(&(v).p, &(v).cap, sizeof *(v).p); \
-        (v).p[(v).n++] = (x); \
+        (v).p[(v).n++] = vpush_item_; \
     } while (0)
 
 // ---- errors -----------------------------------------------------------------
@@ -366,6 +367,7 @@ typedef struct dz_g2p dz_g2p;
 dz_g2p *g2p_new(dz_arena *arena, const JsonValue *settings, const uint8_t *q8, size_t q8_size);
 Str g2p_spellable(const dz_g2p *model, Str word);
 Symbols g2p_predict(dz_g2p *model, Str word);
+void g2p_free(dz_g2p *model);
 
 // ---- homographs.h -------------------------------------------------------------------------------
 typedef struct dz_homographs dz_homographs;
