@@ -8,14 +8,18 @@
 # Camera builds link dynamically against the system uClibc (libc.so.0 only: uClibc has libm and
 # pthreads in libc); STATIC=1 links statically.
 #
-# OPT (default -O2) is the optimization of the phonemizer and the command; the engine is
-# always -O2. The phonemizer and starchy.c are built with -ffp-contract=off: their float
-# arithmetic (unknown-word model, resampler) must round as the C++ port's did, which the
-# gates check (dizione_c/tests/gate.sh, starchy/tests/gate.sh).
+# Size flags as raptor's Makefile uses them: LTO, no unwind tables or ident strings, merged
+# constants, 4 KB page alignment (the MIPS default pads segments to 64 KB). OPT (default -Os)
+# is the optimization of the phonemizer and the command; the engine is always -O2 (-Os costs it
+# a third of its speed). Same audio with and without these on a T31 and a T23. The phonemizer and
+# starchy.c are built with -ffp-contract=off: their float arithmetic (unknown-word model,
+# resampler) must round as the C++ port's did, which the gates check (dizione_c/tests/gate.sh,
+# starchy/tests/gate.sh).
 set -e
 target=$1 out=$2
 [ -n "$out" ] || { echo "usage: starchy/build.sh host|t31 OUT"; exit 2; }
-OPT=${OPT:--O2}
+OPT=${OPT:--Os}
+size="-flto -fno-asynchronous-unwind-tables -fmerge-all-constants -fno-ident"
 case $target in
 host) cc=${CC:-gcc}; engine_flags=""; link="" ;;
 t31) cc=$TC/mipsel-linux-gcc; engine_flags="-mmxu2 -DTV_MXU2"; link="" ;;
@@ -25,12 +29,12 @@ esac
 [ -n "$STATIC" ] && link="-static"
 obj=$out.obj; mkdir -p "$obj"
 for f in engine/tv.c engine/tv_dsp.c engine/tv_kernels_t31.c starchy/sentences.c; do
-    $cc -O2 -std=gnu11 $engine_flags -ffunction-sections -fdata-sections -Iengine -Istarchy -c $f -o "$obj/$(basename $f .c).o"
+    $cc -O2 -std=gnu11 $engine_flags $size -ffunction-sections -fdata-sections -Iengine -Istarchy -c $f -o "$obj/$(basename $f .c).o"
 done
 for f in dizione_c/*.c starchy/starchy.c; do
-    $cc $OPT -std=gnu11 -ffp-contract=off -ffunction-sections -fdata-sections -Wall -Wextra -Iengine -Istarchy -Idizione_c -c $f -o "$obj/$(basename $f .c).o"
+    $cc $OPT -std=gnu11 -ffp-contract=off $size -ffunction-sections -fdata-sections -Wall -Wextra -Iengine -Istarchy -Idizione_c -c $f -o "$obj/$(basename $f .c).o"
 done
-$cc $link -Wl,--gc-sections "$obj"/*.o -o "$out" -lm -lpthread
+$cc $link $size -Wl,--gc-sections -Wl,--as-needed -Wl,-z,max-page-size=0x1000 "$obj"/*.o -o "$out" -lm -lpthread
 [ $target = host ] || $TC/mipsel-linux-strip "$out"
 rm -r "$obj"
 ls -l "$out"

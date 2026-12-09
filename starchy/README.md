@@ -31,16 +31,18 @@ as squashfs stores it:
 
 | Build | Linking | Stripped | On flash |
 |---|---|---|---|
-| `t31` (MXU2) | dynamic (default) | 592,984 | 183,520 |
-| `t31` (MXU2) | static | 725,644 | 246,124 |
-| `mips` (plain C) | dynamic (default) | 592,992 | 191,532 |
-| `mips` (plain C) | static | 725,652 | 254,436 |
-| earlier C++ version, static | static | 1,518,984 | ~441,000 |
+| `t31` (MXU2) | dynamic (default) | 511,168 | 161,372 |
+| `t31` (MXU2) | static | 667,380 | 224,252 |
+| `mips` (plain C) | dynamic (default) | 511,140 | 168,500 |
+| `mips` (plain C) | static | 667,380 | 232,104 |
+| earlier C++ version | static | 1,518,984 | ~441,000 |
 
-Where the bytes go (dynamic `t31`): the phonemizer about 450 KB of it (Unicode tables 171 KB,
-number/date reading 68 KB, word tables 40 KB, normalizer 36 KB, pattern matcher 32 KB), the
-engine about 88 KB, the command 16 KB. `OPT=-Os` makes the phonemizer and command about 65 KB
-smaller.
+`build.sh` uses raptor's size flags: LTO, no unwind tables or ident strings, merged constants,
+4 KB page alignment, and `-Os` for the phonemizer and the command (`OPT`); the engine stays
+`-O2`. Against plain `-O2` and default linking this takes the `t31` build from 592,984 to 511,168
+bytes (183,520 to 161,372 on flash) with the same audio and speed on a T31 and a T23, and the
+phonemizer gate passing with these flags. Most of what is left is the phonemizer, about 400 KB
+(its Unicode tables 171 KB); the engine is about 88 KB and the command 16 KB.
 
 ## Tests
 
