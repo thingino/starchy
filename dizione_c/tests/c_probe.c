@@ -190,6 +190,8 @@ int main(int argc, char **argv) {
         fclose(f);
     }
     dz_close(ph);
+    free(ids);
+    free(stress);
 #endif
     return 0;
 }
