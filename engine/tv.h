@@ -9,12 +9,19 @@
 extern "C" {
 #endif
 
+#ifdef TV_MICRO             // micro-voca (oddadmix/micro-voca-english)
+#define TV_C 128
+#define TV_HEAD_DIM 32
+#define TV_FF 512
+#define TV_PRED 96
+#else                       // tiny-voca
 #define TV_C 192            // channels
-#define TV_HEADS 4
 #define TV_HEAD_DIM 48
 #define TV_FF 640
-#define TV_KERNEL 7
 #define TV_PRED 128         // duration predictor channels
+#endif
+#define TV_HEADS 4
+#define TV_KERNEL 7
 #define TV_HOP 256
 #define TV_SAMPLE_RATE 24000
 #define TV_QACC_MAX 524287  // QACC lanes are 20-bit signed and saturate
@@ -66,6 +73,7 @@ typedef struct {
 typedef struct {
     tv_file file;
     const float *tokens, *stress, *voices, *frame_voices;   // embeddings
+    int n_voices;
     tv_stack encoder, prosody, acoustic;
     tv_block block_storage[11];
     // duration predictor

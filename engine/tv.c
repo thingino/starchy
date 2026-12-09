@@ -162,8 +162,10 @@ int tv_model_init(tv_model *m, const void *data, size_t size) {
     loader L = {m, 0};
     m->tokens = get(&L, "tokens.weight", TV_F32, 76 * TV_C);
     m->stress = get(&L, "stress.weight", TV_F32, 3 * TV_C);
-    m->voices = get(&L, "voices.weight", TV_F32, 2 * TV_C);
-    m->frame_voices = get(&L, "frame_voices.weight", TV_F32, 2 * TV_C);
+    const tv_entry *ve = tv_file_find(&m->file, "voices.weight");
+    m->n_voices = ve ? (int)ve->shape[0] : 0;
+    m->voices = get(&L, "voices.weight", TV_F32, m->n_voices * TV_C);
+    m->frame_voices = get(&L, "frame_voices.weight", TV_F32, m->n_voices * TV_C);
     load_stack(&L, &m->encoder, m->block_storage, "encoder", 4);
     load_stack(&L, &m->prosody, m->block_storage + 4, "prosody_stack", 2);
     load_stack(&L, &m->acoustic, m->block_storage + 6, "acoustic_stack", 5);
@@ -641,7 +643,7 @@ int tv_synthesize(const tv_model *m, const int32_t *ids, const int32_t *stress, 
                   const tv_options *opt, tv_result *res) {
     ctx c = {opt, 0};
     memset(res, 0, sizeof *res);
-    if (N < 1 || voice < 0 || voice > 1) return -1;
+    if (N < 1 || voice < 0 || voice >= m->n_voices) return -1;
     // ---- text encoder
     float *x = xmalloc((size_t)N * TV_C * sizeof(float)), *hidden = xmalloc((size_t)N * TV_C * sizeof(float));
     for (int t = 0; t < N; t++)
