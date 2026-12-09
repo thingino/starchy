@@ -334,12 +334,14 @@ int main(int argc, char **argv) {
     if (tv_file_open(&pfile, pf.data, pf.size)) { fprintf(stderr, "starchy: %s is not a phonemizer file\n", phon_path); return 1; }
     try {
         dizione::Data data;
-        data.lexicon_view = blob(pfile, "lexicon.tsv");                    // stays in the mapped file
+        data.lexicon_packed = blob(pfile, "lexicon.lxc");                  // both stay in the mapped file
+        if (data.lexicon_packed.empty()) data.lexicon_view = blob(pfile, "lexicon.tsv");
         data.align = std::string(blob(pfile, "align.json"));
         data.g2p = std::string(blob(pfile, "g2p.json"));
         data.homographs = std::string(blob(pfile, "homographs.json"));
-        data.g2p_weights = dizione::parse_npz(std::string(blob(pfile, "g2p.npz")));
-        if (data.lexicon_view.empty() || data.align.empty()) { fprintf(stderr, "starchy: phonemizer data incomplete\n"); return 1; }
+        const std::string_view q8 = blob(pfile, "g2p.q8");
+        data.g2p_weights = !q8.empty() ? dizione::parse_q8(q8) : dizione::parse_npz(std::string(blob(pfile, "g2p.npz")));
+        if ((data.lexicon_view.empty() && data.lexicon_packed.empty()) || data.align.empty()) { fprintf(stderr, "starchy: phonemizer data incomplete\n"); return 1; }
         sp.phonemizer = std::make_unique<dizione::Phonemizer>(std::move(data));
     } catch (const std::exception &e) {
         fprintf(stderr, "starchy: phonemizer: %s\n", e.what());

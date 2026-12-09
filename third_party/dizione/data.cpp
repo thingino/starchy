@@ -149,4 +149,73 @@ Data load_directory(const std::string & directory) {
     return data;
 }
 
+// starchy: "G2Q1", u32 count; per tensor u8 name length, name, u8 ndim, u32 dims, u8 kind:
+// 0 = f32 values, 1 = f32 scale per row then int8 values (row = first dim).
+Tensors parse_q8(std::string_view bytes) {
+    size_t at = 0;
+    auto need = [&](size_t n) {
+        if (at + n > bytes.size()) {
+            throw ValueError("g2p.q8: truncated");
+        }
+    };
+    auto u8 = [&]() { need(1); return static_cast<uint8_t>(bytes[at++]); };
+    auto u32 = [&]() {
+        need(4);
+        uint32_t v = 0;
+        for (int i = 0; i < 4; ++i) {
+            v |= static_cast<uint32_t>(static_cast<uint8_t>(bytes[at + i])) << (8 * i);
+        }
+        at += 4;
+        return v;
+    };
+    auto f32 = [&]() {
+        uint32_t u = u32();
+        float f;
+        std::memcpy(&f, &u, 4);
+        return f;
+    };
+    need(4);
+    if (bytes.substr(0, 4) != "G2Q1") {
+        throw ValueError("g2p.q8: not a quantized g2p file");
+    }
+    at = 4;
+    Tensors out;
+    const uint32_t count = u32();
+    for (uint32_t t = 0; t < count; ++t) {
+        const uint8_t name_length = u8();
+        need(name_length);
+        std::string name(bytes.substr(at, name_length));
+        at += name_length;
+        Tensor tensor;
+        const uint8_t ndim = u8();
+        size_t total = 1;
+        for (uint8_t i = 0; i < ndim; ++i) {
+            tensor.shape.push_back(u32());
+            total *= tensor.shape.back();
+        }
+        const uint8_t kind = u8();
+        tensor.values.resize(total);
+        if (kind == 0) {
+            for (size_t i = 0; i < total; ++i) {
+                tensor.values[i] = f32();
+            }
+        } else if (kind == 1 && ndim == 2) {
+            const size_t rows = tensor.shape[0], cols = tensor.shape[1];
+            std::vector<float> scales(rows);
+            for (float & s : scales) {
+                s = f32();
+            }
+            need(total);
+            for (size_t i = 0; i < total; ++i) {
+                tensor.values[i] = static_cast<float>(static_cast<int8_t>(bytes[at + i])) * scales[i / cols];
+            }
+            at += total;
+        } else {
+            throw ValueError("g2p.q8: unknown tensor kind");
+        }
+        out[name] = std::move(tensor);
+    }
+    return out;
+}
+
 }  // namespace dizione

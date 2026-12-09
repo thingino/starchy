@@ -48,6 +48,90 @@ Lexicon Lexicon::external(std::string_view text) {
     return lexicon;
 }
 
+// starchy: see Lexicon::packed in dizione.h and pack_lexicon in tools/pack_phonemizer.py.
+static uint32_t read_u32(const uint8_t * p) {
+    return static_cast<uint32_t>(p[0]) | static_cast<uint32_t>(p[1]) << 8 | static_cast<uint32_t>(p[2]) << 16 |
+           static_cast<uint32_t>(p[3]) << 24;
+}
+
+Lexicon Lexicon::packed(std::string_view blob) {
+    const auto * b = reinterpret_cast<const uint8_t *>(blob.data());
+    if (blob.size() < 20 || blob.substr(0, 4) != "LXC1") {
+        throw ValueError("lexicon.lxc: not a packed lexicon");
+    }
+    Lexicon lexicon;
+    lexicon.n_words_ = read_u32(b + 4);
+    lexicon.block_ = read_u32(b + 8);
+    const uint32_t n_tokens = read_u32(b + 12);
+    lexicon.n_blocks_ = read_u32(b + 16);
+    size_t at = 20;
+    for (uint32_t i = 0; i < n_tokens; ++i) {
+        if (at >= blob.size() || at + 1 + b[at] > blob.size()) {
+            throw ValueError("lexicon.lxc: truncated");
+        }
+        lexicon.tokens_.push_back(blob.substr(at + 1, b[at]));
+        at += 1 + b[at];
+    }
+    if (lexicon.block_ == 0 || at + 4ULL * lexicon.n_blocks_ > blob.size() ||
+        lexicon.n_blocks_ != (lexicon.n_words_ + lexicon.block_ - 1) / lexicon.block_) {
+        throw ValueError("lexicon.lxc: bad header");
+    }
+    lexicon.blocks_ = b + at;
+    lexicon.packed_ = blob.substr(at + 4ULL * lexicon.n_blocks_);
+    return lexicon;
+}
+
+// Lookups trust the packer's output (offsets and lengths are not bounds-checked again).
+std::optional<std::string_view> Lexicon::find_packed(std::string_view word) const {
+    const auto * data = reinterpret_cast<const uint8_t *>(packed_.data());
+    auto head = [&](uint32_t i) {
+        const uint8_t * p = data + read_u32(blocks_ + 4 * i);
+        return std::string_view(reinterpret_cast<const char *>(p + 1), p[0]);
+    };
+    uint32_t lo = 0, hi = n_blocks_;            // last block whose first word <= word
+    while (lo < hi) {
+        const uint32_t mid = (lo + hi) / 2;
+        if (head(mid) <= word) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    if (lo == 0) {
+        return std::nullopt;
+    }
+    const uint32_t blk = lo - 1;
+    const uint8_t * p = data + read_u32(blocks_ + 4 * blk);
+    const uint32_t count = std::min(block_, n_words_ - blk * block_);
+    std::string current;
+    for (uint32_t i = 0; i < count; ++i) {
+        if (i == 0) {
+            current.assign(reinterpret_cast<const char *>(p + 1), p[0]);
+            p += 1 + p[0];
+        } else {
+            current.resize(p[0]);
+            current.append(reinterpret_cast<const char *>(p + 2), p[1]);
+            p += 2 + p[1];
+        }
+        const uint8_t n = *p++;
+        if (current == word) {
+            found_.clear();
+            for (uint8_t k = 0; k < n; ++k) {
+                if (k) {
+                    found_ += ' ';
+                }
+                found_ += tokens_[p[k]];
+            }
+            return std::string_view(found_);
+        }
+        if (current > word) {
+            return std::nullopt;
+        }
+        p += n;
+    }
+    return std::nullopt;
+}
+
 Lexicon::Lexicon(std::string text) : text_(std::move(text)) {
     view_ = text_;
     index();
@@ -89,6 +173,9 @@ std::string_view Lexicon::word_at(uint32_t line) const {
 }
 
 std::optional<std::string_view> Lexicon::find(std::string_view word) const {
+    if (n_words_) {
+        return find_packed(word);
+    }
     const auto found = std::lower_bound(
         lines_.begin(), lines_.end(), word, [this](uint32_t line, std::string_view key) { return word_at(line) < key; });
     if (found == lines_.end() || word_at(*found) != word) {
@@ -103,7 +190,9 @@ std::optional<std::string_view> Lexicon::find(std::string_view word) const {
 }
 
 Phonemizer::Phonemizer(Data data, bool join_phrases)
-    : lexicon_(data.lexicon_view.empty() ? Lexicon(std::move(data.lexicon)) : Lexicon::external(data.lexicon_view)) {
+    : lexicon_(!data.lexicon_packed.empty() ? Lexicon::packed(data.lexicon_packed)
+               : data.lexicon_view.empty()   ? Lexicon(std::move(data.lexicon))
+                                             : Lexicon::external(data.lexicon_view)) {
     if (lexicon_.empty()) {
         throw ValueError("no phonemizer data: the dictionary (lexicon.tsv) is missing");
     }

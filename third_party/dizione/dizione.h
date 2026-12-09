@@ -38,6 +38,7 @@ constexpr int kVersion = 4;
 struct Data {
     std::string lexicon;            // lexicon.tsv
     std::string_view lexicon_view;  // tiny-voca esp32: lexicon.tsv kept outside (e.g. mapped flash); used when non-empty
+    std::string_view lexicon_packed;  // starchy: lexicon.lxc (tools/pack_phonemizer.py --compact), kept outside; wins when non-empty
     std::string align;              // align.json
     std::string g2p;                // g2p.json; empty for no unknown-word model
     Tensors g2p_weights;            // the arrays of g2p.npz
@@ -49,6 +50,9 @@ struct Data {
 Data load_directory(const std::string & directory);
 // tiny-voca esp32: the arrays of a g2p.npz held in memory.
 Tensors parse_npz(const std::string & bytes);
+// starchy: the arrays of a g2p.q8 (tools/pack_phonemizer.py --compact): matrices stored as int8
+// with one scale per row, dequantized here. Raises ValueError when it is malformed.
+Tensors parse_q8(std::string_view bytes);
 
 // The dictionary: the lines of lexicon.tsv ("word<TAB>pronunciation"), found
 // by binary search. The index is four bytes a word, where a hash map of the
@@ -59,20 +63,30 @@ public:
     explicit Lexicon(std::string text);
     // tiny-voca esp32: refer to text that outlives the lexicon instead of copying it.
     static Lexicon external(std::string_view text);
+    // starchy: the packed format of tools/pack_phonemizer.py --compact, read in place (no index
+    // to build). Raises ValueError when it is malformed.
+    static Lexicon packed(std::string_view blob);
     Lexicon(Lexicon && other) noexcept { *this = std::move(other); }
     Lexicon & operator=(Lexicon && other) noexcept {
         const bool owned = other.view_.data() == other.text_.data();
         text_ = std::move(other.text_);
         lines_ = std::move(other.lines_);
         view_ = owned ? std::string_view(text_) : other.view_;
+        packed_ = other.packed_;
+        tokens_ = std::move(other.tokens_);
+        blocks_ = other.blocks_;
+        n_words_ = other.n_words_;
+        n_blocks_ = other.n_blocks_;
+        block_ = other.block_;
         return *this;
     }
     Lexicon(const Lexicon &) = delete;
     Lexicon & operator=(const Lexicon &) = delete;
 
-    bool empty() const { return lines_.empty(); }
+    bool empty() const { return lines_.empty() && n_words_ == 0; }
     bool contains(std::string_view word) const { return find(word).has_value(); }
-    // The pronunciation of a word, as it is written in the file.
+    // The pronunciation of a word, as it is written in the file. Packed: valid until the next
+    // find() on this lexicon.
     std::optional<std::string_view> find(std::string_view word) const;
 
 private:
@@ -82,6 +96,13 @@ private:
     std::string text_;
     std::string_view view_;             // what lookups read: text_, or external text
     std::vector<uint32_t> lines_;       // where each line starts, ordered by its word
+    // starchy: packed form
+    std::optional<std::string_view> find_packed(std::string_view word) const;
+    std::string_view packed_;           // the data after the block offsets
+    std::vector<std::string_view> tokens_;
+    const uint8_t * blocks_ = nullptr;  // u32 offset of each block into packed_
+    uint32_t n_words_ = 0, n_blocks_ = 0, block_ = 0;
+    mutable std::string found_;         // the last pronunciation find() decoded
 };
 
 class Phonemizer {
