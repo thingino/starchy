@@ -144,7 +144,7 @@ int main(int argc, char **argv) {
         std::string out;
         try {
             if (mode == "ids") {
-                const Phonemized p = ph->phonemize(line);
+                const Phonemized p = ph->phonemize(line.c_str());      // up to a NUL, as starchy passes its text
                 out = "OK";
                 for (int id : p.ids) out += " " + std::to_string(id);
                 out += " |";

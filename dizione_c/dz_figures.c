@@ -248,6 +248,7 @@ void normalizer_init(dz_normalizer *n, dz_arena *arena, struct dz_phonemizer *ow
 }
 
 void normalizer_free(dz_normalizer *n) {
+    dz_arena_free(&n->inline_arena);
     re_free(n->unit);
     re_free(n->unit_after);
     re_free(n->unit_or_scale_after);
@@ -869,15 +870,15 @@ Str normalizer_inline_phones(dz_normalizer *n, const Match *m) {
         if (dz_error_kind != DZ_VALUE_ERROR) longjmp(*dz_jmp, 1);
         return G(0);
     }
-    Inline given = {G(1), phones};
+    // Kept outside the scratch arena: the passes that follow release what they used.
     if (n->inline_n >= n->inline_cap) {
         const long cap = n->inline_cap ? 2 * n->inline_cap : 8;
-        Inline *p = dz_talloc((size_t)cap * sizeof(Inline));
+        Inline *p = dz_arena_alloc(&n->inline_arena, (size_t)cap * sizeof(Inline));
         if (n->inline_n) memcpy(p, n->inline_p, (size_t)n->inline_n * sizeof(Inline));
         n->inline_p = p;
         n->inline_cap = cap;
     }
-    n->inline_p[n->inline_n++] = given;
+    n->inline_p[n->inline_n++] = (Inline){dz_dup(&n->inline_arena, G(1)), ph_dup(&n->inline_arena, phones)};
     StrBuf out = {0};
     sb_put(&out, ' ');
     sb_put(&out, K_INLINE);
@@ -1000,6 +1001,7 @@ CB(number_range) { return CAT(L(" "), number_words(G(1)), L(" to "), number_word
 CB(times_x) { return CAT(L(" "), number_words(G(1)), L(" times ")); }
 
 Str normalizer_figures(dz_normalizer *n, Str text) {
+    const dz_mark mark = dz_tmp_mark();         // each pass frees what it used, but for the text
     // "$x = 2$", "$3 + 5 = 8$": the sign after the last figure closes a formula, it is
     // not a currency written after an amount. The closing sign becomes a mark no
     // rule knows, so the rest is read as it was before.
@@ -1007,30 +1009,45 @@ Str normalizer_figures(dz_normalizer *n, Str text) {
                           "|(?=\\d)[^$\\n]{0,80}[=^_\\\\{}+*/<>][^$\\n]{0,80}"
                           "|(?=\\s)[^$\\n]{0,80}[=^_\\\\{}+*<>][^$\\n]{0,80})\\d\\s?\\$(?![\\w$])"),
                        formula_sign, n, text);
+    text = dz_tmp_keep(mark, text);
     // continental figures become American ones, so every rule below sees one notation
     text = re_sub_with(RX("(?<![\\w.,])([1-9]\\d{0,2}(?:\\.\\d{3})+),(\\d{1,2})(?!\\d|[.,]\\d)"), continental, n, text);
+    text = dz_tmp_keep(mark, text);
     text = re_sub(RX("((?:[$£€¥₹]|(?<![A-Za-z])(?:" DZ_CURRENCY_CODES "))\\s?-?\\d+),(\\d{1,2})(?!\\d|[.,]\\d)"), L("\\1.\\2"), text);
+    text = dz_tmp_keep(mark, text);
     text = re_sub(RX("(?<![\\w.,])(\\d+),(\\d{1,2})(?=\\s?(?:%|" DZ_SIGN_AFTER "))"), L("\\1.\\2"), text);
+    text = dz_tmp_keep(mark, text);
     text = re_sub_with(RX("(?:(?<![\\w.])(?P<minus>-)\\s?)?(?P<symbol>[$£€¥₹]|(?<![A-Za-z])(?:" DZ_CURRENCY_CODES ")(?![A-Za-z]))\\s?"
                           "(?P<inner>-)?" DZ_AMOUNT "(?:\\s?(?P<scale>thousand|million|billion|trillion|bn|[kKmMbB])(?![A-Za-z]))?"),
                        money, n, text);
+    text = dz_tmp_keep(mark, text);
     text = re_sub(RX("(?<![\\w.,-])(\\d[\\d,]*(?:\\.\\d+)?)-(?=\\d[\\d,]*(?:\\.\\d+)?\\s?(?:" DZ_SIGN_AFTER "))"), L("\\1 to "), text);     // 5-10 €
+    text = dz_tmp_keep(mark, text);
     // Those who write the currency after the amount often part the thousands with spaces: "750 000 $".
     text = re_sub_with(RX("(?:(?<![\\w.])(?P<minus>-)\\s?)?(?<![\\w.,^])"
                           "(?P<whole>\\d{1,3}(?:,\\d{3})+|[1-9]\\d{0,2}(?: \\d{3})+|\\d+)(?:\\.(?P<fraction>\\d+))?"
                           "\\s?(?P<symbol>" DZ_SIGN_AFTER ")"),
                        money, n, text);
+    text = dz_tmp_keep(mark, text);
     text = re_sub_with(RX("(?<![\\w.])(\\d[\\d,]*(?:\\.\\d+)?)\\s?¢"), cents, n, text);
+    text = dz_tmp_keep(mark, text);
 
     // times of day, lengths of time, ratios
     text = re_sub_with(RX("(" DZ_CLOCK ")\\s(" DZ_ZONES ")\\b"), zone, n, text);
+    text = dz_tmp_keep(mark, text);
     text = re_sub(RX("(?<![\\d.,:])(\\d{1,2})\\.([0-5]\\d)(?=\\s?[AaPp]\\.?[Mm]\\b)"), L("\\1:\\2"), text);        // 7.30 pm
+    text = dz_tmp_keep(mark, text);
     text = re_sub_with(RX("(?<![\\d.,:])(\\d{1,2})\\.(00|15|30|45)(\\s?(?:to|until|till|and|[-—])\\s?)(\\d{1,2})\\.(00|15|30|45)(?!\\d|\\.\\d)"),
                        dot_times, n, text);
+    text = dz_tmp_keep(mark, text);
     text = re_sub(RX("(" DZ_CLOCK ")\\s?[-—]\\s?(?=\\d{1,2}(?::[0-5]\\d|\\s?[AaPp]\\.?[Mm]\\b))"), L("\\1 to "), text);
+    text = dz_tmp_keep(mark, text);
     text = re_sub_with(RX("(?<![\\d:.,])(\\d{1,3}):(\\d{1,3}(?:,\\d{3})+|\\d+)(?![\\d:]|[.,]\\d)"), ratio, n, text);
+    text = dz_tmp_keep(mark, text);
     text = re_sub_with(RX("(?<![\\d:])(\\d{1,2}):([0-5]\\d)(?::([0-5]\\d))?" DZ_HALF_DAY "?(?![\\d:])"), time_of_day, n, text);
+    text = dz_tmp_keep(mark, text);
     text = re_sub_with(RX("(?<![\\d.:,])(\\d{1,2})" DZ_HALF_DAY "(?![A-Za-z])"), hour_half, n, text);
+    text = dz_tmp_keep(mark, text);
 
     // dates
     bool day_first = false, month_first = false;
@@ -1045,47 +1062,79 @@ Str normalizer_figures(dz_normalizer *n, Str text) {
     n->day_first = day_first && !month_first;
     n->dated = re_search(RX("(?<![\\d/])\\d{1,2}/\\d{1,2}/(?:\\d{4}|\\d{2})(?![\\d/])"), text, 0).ok;
     text = re_sub_with(RX("(?<![\\d-])(\\d{4})-(\\d{1,2})-(\\d{1,2})(?![\\d-])"), year_first, n, text);
+    text = dz_tmp_keep(mark, text);
     text = re_sub_with(RX("(?<![\\d/])(\\d{4})/(\\d{1,2})/(\\d{1,2})(?![\\d/])"), year_first, n, text);
+    text = dz_tmp_keep(mark, text);
     text = re_sub_with(RX("(?<![\\d.])(\\d{1,2})\\.(\\d{1,2})\\.(\\d{4})(?!\\d|\\.\\d)"), dot_date, n, text);
+    text = dz_tmp_keep(mark, text);
     text = re_sub_with(RX("(?<![\\d/])(\\d{1,2})/(\\d{1,2})/(\\d{4}|\\d{2})(?![\\d/])"), slash_date, n, text);
+    text = dz_tmp_keep(mark, text);
     text = re_sub_with(RX("\\b(" DZ_MONTHS ")\\.?\\s+(\\d{1,2})(?:st|nd|rd|th)?\\s?[-—]\\s?(\\d{1,2})(?:st|nd|rd|th)?(?:,?\\s+(\\d{4}))?(?![\\d:])"),
                        days_of_month, n, text);
+    text = dz_tmp_keep(mark, text);
     text = re_sub_with(RX("(?<![\\d.,/:-])(\\d{1,2})(?:st|nd|rd|th)?\\s?[-—]\\s?(\\d{1,2})(?:st|nd|rd|th)?\\s+(" DZ_MONTHS ")\\b(?:,?\\s+(\\d{4}))?"),
                        days_of_month, n, text);
+    text = dz_tmp_keep(mark, text);
     text = re_sub_with(RX("\\b(" DZ_MONTHS ")\\.?\\s+(\\d{1,2})(?:st|nd|rd|th)?(?:,?\\s+(\\d{4}))?(?![\\d:])"), month_day, n, text);
+    text = dz_tmp_keep(mark, text);
     text = re_sub_with(RX("(?<![\\d.,/:-])(\\d{1,2})(?:st|nd|rd|th)?\\s+(" DZ_MONTHS ")\\b(\\.(?=\\s+[a-z\\d]))?(?:,?\\s+(\\d{4}))?"), day_month, n, text);
+    text = dz_tmp_keep(mark, text);
 
     // telephone numbers, versions, codes
     text = re_sub_with(RX("(?<![\\d-])(?:\\+?(1)[-.\\s])?\\(?(\\d{3})\\)?[-.\\s](\\d{3})[-.\\s](\\d{4})(?![\\d-])"), phone, n, text);
+    text = dz_tmp_keep(mark, text);
     text = re_sub_with(RX("(?<![\\w.,-])(\\d{3})-(\\d{4})(?![\\w-])"), phone, n, text);
+    text = dz_tmp_keep(mark, text);
     text = re_sub_with(RX("(?<![\\w.])([vV])?(\\d+(?:\\.\\d+){2,})(?:-(\\d+)(?![\\w-]|\\.\\d))?(?![\\w])"), version, n, text);
+    text = dz_tmp_keep(mark, text);
     text = re_sub_with(RX("(?<![\\w.])([vV])(\\d+)\\.(\\d{2,3})(?!\\d|\\.\\d|\\w)"), v_version, n, text);
+    text = dz_tmp_keep(mark, text);
     text = re_sub_with(RXI("\\b(" DZ_VERSIONED
                            ")(\\.?\\s(?:(?:from|to)\\s)?)(\\d+)\\.(\\d{2,3})(?:(\\s(?:to|or|and)\\s)(\\d+)\\.(\\d{2,3}))?(?!\\d|\\.\\d|\\s?%|\\s(?:percent|million|billion)\\b)"),
                        named_version, n, text);
+    text = dz_tmp_keep(mark, text);
     text = re_sub_with(RX("(?<![\\w.,/-])(#)?([A-Za-z0-9]+(?:-[A-Za-z0-9]+)+)(?![\\w-]|[.,]\\d)"), code, n, text);
+    text = dz_tmp_keep(mark, text);
     text = re_sub_with(RX("(?<![\\w.,/-])(\\d+(?:/\\d+){2,})(?![\\w/]|[.,]\\d)"), slash_groups, n, text);
+    text = dz_tmp_keep(mark, text);
     text = re_sub_with(RX("(?<![\\w.,:/#+-])(?P<plus>\\+)?(?:(?P<lead>[A-Z]{2}) )?"
                           "(?P<core>[A-Z0-9]*\\d[A-Z0-9]*(?: [A-Z0-9]*\\d[A-Z0-9]*)+)"
                           "(?(lead)(?: (?P<trail>[A-Z]{2})(?![\\w]))?)"
                           "(?![\\w]|[.,:/-]\\d|\\s?[%°])"),
                        grouped, n, text);
+    text = dz_tmp_keep(mark, text);
 
     text = re_sub(RX("(?<![\\w.])-(?=\\d)"), L(" minus "), text);
+    text = dz_tmp_keep(mark, text);
     text = re_sub(RX("(?:(?<=\\d)\\s?[xX×]|×)\\s?(?=\\d[\\d.,]*\\s?(?:" DZ_LENGTHS ")\\b)"), L(" by "), text);    // 3 × 4 metres
+    text = dz_tmp_keep(mark, text);
     text = re_sub(RX("(?<=\\d)\\s[xX×]\\s(?=\\d)"), L(" times "), text);
+    text = dz_tmp_keep(mark, text);
     text = re_sub_with(RX("(?<![\\w/'])[A-Za-z0-9/]*[0-9/][A-Za-z0-9/]*(?![\\w/'])"), chat_form, n, text);
+    text = dz_tmp_keep(mark, text);
     text = re_sub_with(RX("(?<![\\w.])'?(\\d{2}|\\d{4})'?s\\b"), decade, n, text);
+    text = dz_tmp_keep(mark, text);
     text = re_sub_with(RX("(?<![\\w.])(\\d+)(?:st|nd|rd|th)\\b"), ordinal_number_, n, text);
+    text = dz_tmp_keep(mark, text);
     text = re_sub_with(RX("(?<![\\w.])(144|240|360|480|540|576|720|900|1080|1440|2160|4320)([pi])\\b"), video_lines, n, text);     // 1080p
+    text = dz_tmp_keep(mark, text);
     text = re_sub_with(RX("(\\d[\\d,]*(?:\\.\\d+)?)\\s?%"), percent, n, text);
+    text = dz_tmp_keep(mark, text);
     text = re_sub_with(RX("(?<![\\w.])(\\d[\\d,]*(?:\\.\\d+)?)\\s?(km|cm|mm|m|ft)([23])(?![\\w])"), square, n, text);
+    text = dz_tmp_keep(mark, text);
     text = re_sub_with(n->unit, measure, n, text);
+    text = dz_tmp_keep(mark, text);
     text = re_sub_with(RX("(?<![\\d/.,-])(\\d+) (\\d)/(2|3|4|5|6|8|10|16)(?![\\d/]|\\.\\d)"), mixed_fraction, n, text);
+    text = dz_tmp_keep(mark, text);
     text = re_sub_with(RX("(?<![\\d/.])(\\d+)/(\\d+)(?![\\d/]|\\.\\d)"), fraction, n, text);
+    text = dz_tmp_keep(mark, text);
     text = re_sub_with(RX("(?<![\\w.,-])(\\d{4})[-–](\\d{4})(?![\\w.,-])"), year_range, n, text);
+    text = dz_tmp_keep(mark, text);
     text = re_sub_with(RX("(?<![\\w.,-])(\\d+)[-–](\\d+)(?![\\w-]|[.,]\\d)"), number_range, n, text);
+    text = dz_tmp_keep(mark, text);
     text = re_sub_with(RX("(?<![\\w.])(\\d+)x\\b"), times_x, n, text);
+    text = dz_tmp_keep(mark, text);
     text = re_sub(RX("(?<=\\d)\\^(?=\\d)"), L(" to the power of "), text);
+    text = dz_tmp_keep(mark, text);
     return text;
 }

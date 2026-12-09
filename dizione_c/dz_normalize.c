@@ -331,49 +331,76 @@ CB(sign_words) {
 
 // The passes that follow: signs, abbreviations, and the numbers that are left.
 static Str signs(dz_normalizer *n, Str text) {
+    const dz_mark mark = dz_tmp_mark();         // each pass frees what it used, but for the text
     text = named_letters(text);
+    text = dz_tmp_keep(mark, text);
     if (py_has(text, '<') || py_has(text, '>')) text = joined_comparisons(text);
+    text = dz_tmp_keep(mark, text);
     text = re_sub_with(RX("(?<![\\w-])(" DZ_SIZES ")-(" DZ_SIZES ")(?![\\w-])"), size_range, NULL, text);
+    text = dz_tmp_keep(mark, text);
     text = re_sub(RX("#(?=\\d)"), L(" number "), text);
+    text = dz_tmp_keep(mark, text);
     text = re_sub(RX("#(?=[A-Z]{1,4}-?\\d)"), L(" number "), text);             // Order #A7
+    text = dz_tmp_keep(mark, text);
     text = re_sub(RX("#(?=[A-Za-z])"), L(" hashtag "), text);
+    text = dz_tmp_keep(mark, text);
     text = re_sub(RX("~(?=\\s?\\d)"), L(" about "), text);
+    text = dz_tmp_keep(mark, text);
     text = re_sub_with(RX("(?<=[\\w\\s" DZ_END DZ_IS "])(>=|<=|!=)(?=[\\w\\s" DZ_SPELL "])"), spaced_comparison, NULL, text);
+    text = dz_tmp_keep(mark, text);
     text = re_sub(RX("(?<=\\d) Ti\\b"), CAT(L(" "), spelled(L("TI"))), text);   // RTX 4070 Ti
+    text = dz_tmp_keep(mark, text);
     text = re_sub(RX("\\b([Rr])ef\\.\\s?[Nn]o\\.(?=\\s)"), L("\\1eference number"), text);
+    text = dz_tmp_keep(mark, text);
     if (py_has(text, '.')) {
         Whole whole = {n, text};
         text = re_sub_with(RX("\\b((?:[A-Za-z]\\.){2,})"), cb_dotted, &whole, text);
+        text = dz_tmp_keep(mark, text);
     }
     {
         Whole whole = {n, text};
         text = re_sub_with(RX("\\b([A-Za-z]{1,6})\\b(\\.?)(?![A-Za-z'’])"), cb_abbreviation, &whole, text);
+        text = dz_tmp_keep(mark, text);
     }
     if (re_search(RX("\\d"), text, 0).ok) {
         text = re_sub_with(RX("(?<![\\w'.])(?=[A-Za-z0-9]*[A-Za-z])(?=[A-Za-z0-9]*\\d)[A-Za-z0-9]+(?![\\w']|\\.\\d)"), cb_glued, n, text);
+        text = dz_tmp_keep(mark, text);
         Whole whole = {n, text};
         text = re_sub_with(RX("(?<![\\w.])\\d{1,3}(?:,\\d{3})+(?:\\.\\d+)?|\\d+(?:\\.\\d+)?|(?<![\\w.])\\.\\d+"), cb_number, &whole, text);
+        text = dz_tmp_keep(mark, text);
     }
     text = re_sub(RX("(?<=[A-Za-z])/(?=[A-Za-z])"), L(" "), text);
+    text = dz_tmp_keep(mark, text);
     text = re_sub_with(RX("(?<=\\d)" DZ_IS "?\\s?[<>]\\s?(?=\\d)|(?<=\\s)[<>](?=\\s)"), figure_comparison, NULL, text);
+    text = dz_tmp_keep(mark, text);
     text = re_sub_with(RX("[\\&@\\+=%×÷±©§°≥≤≠≈∞√π]"), sign_words, NULL, text);
+    text = dz_tmp_keep(mark, text);
     return py_replace(text, str_char(K_IS), L(""), -1);
 }
 
 Str normalizer_rewrite(dz_normalizer *n, Str input) {
+    const dz_mark mark = dz_tmp_mark();         // each pass frees what it used, but for the text
     // before "1½" becomes "11/2" and "m²" becomes "m2"
     Str text = re_sub_with(RX("(?<![\\d.,/])(?:(\\d+)\\s?)?([½⅓⅔¼¾⅕⅖⅗⅘⅙⅚⅐⅛⅜⅝⅞⅑⅒])"), cb_vulgar, n, input);
+    text = dz_tmp_keep(mark, text);
     text = re_sub_with(RX("(?<![\\w.])(\\d[\\d,]*(?:\\.\\d+)?)\\s?(km|cm|mm|m|ft|mi|yd|in)([²³])"), cb_square, n, text);
+    text = dz_tmp_keep(mark, text);
     text = py_replace(py_replace(text, L("\u00B2"), L(" squared "), -1), L("\u00B3"), L(" cubed "), -1);
+    text = dz_tmp_keep(mark, text);
     text = py_replace(py_replace(uni_nfkc(text), L("\u2044"), L("/"), -1), L("\u2212"), L(" minus "), -1);
+    text = dz_tmp_keep(mark, text);
     if (!py_is_ascii(text)) {
         text = re_sub_with(RXI("\\b(résumé|resumé|exposé|rosé|pâté|maté|saké|lamé)(s?)\\b"), accented, NULL, text);
+        text = dz_tmp_keep(mark, text);
         StrBuf plain = {0};
         for (long k = 0; k < text.n; k++) plain_letter(&plain, text.p[k]);
         text = sb_str(&plain);
+        text = dz_tmp_keep(mark, text);
     }
     text = re_sub(RX("(?<=\\d)–(?=\\d)"), L("-"), text);                        // 10–15 is a range, not a pause
+    text = dz_tmp_keep(mark, text);
     text = re_sub_with(RX("\\b(" DZ_DAYS "|" DZ_MONTHS ")\\b(\\.?)\\s?[-–]\\s?(" DZ_DAYS "|" DZ_MONTHS ")\\b(\\.?)"), cb_day_range, n, text);
+    text = dz_tmp_keep(mark, text);
     // quotation marks, dashes and brackets, each kind written one way
     static const c32 same[][2] = {
         {0x2018, '\''}, {0x2019, '\''}, {0x201A, '\''}, {0x201B, '\''}, {'`', '\''}, {0xB4, '\''},
@@ -393,40 +420,58 @@ Str normalizer_rewrite(dz_normalizer *n, Str input) {
             copy[k] = c;
         }
         text = (Str){copy, text.n};
+        text = dz_tmp_keep(mark, text);
     }
+    dz_arena_free(&n->inline_arena);
     n->inline_p = NULL;
     n->inline_n = n->inline_cap = 0;
     text = re_sub_with(RX("([A-Za-z']+)?\\{([^{}]*)\\}"), cb_inline_phones, n, text);
+    text = dz_tmp_keep(mark, text);
     {
         c32 *copy = dz_talloc((size_t)(text.n + 1) * sizeof(c32));
         for (long k = 0; k < text.n; k++) copy[k] = text.p[k] == '{' ? '(' : text.p[k] == '}' ? ')' : text.p[k];
         text = (Str){copy, text.n};
+        text = dz_tmp_keep(mark, text);
     }
     text = re_sub_with(RX("(?P<url>(?:https?://|www\\.)[^\\s<>\\\"']+)"
                           "|(?P<mail>[\\w.+-]+@[\\w-]+(?:\\.[\\w-]+)+)"
                           "|(?P<file>(?<![\\w@./-])(?P<folder>/?(?:[\\w~-]+/)+)?(?P<stem>[\\w-]+(?:\\.[\\w-]+)*)\\.(?P<ending>[A-Za-z][A-Za-z0-9]{0,9})"
                           "(?![\\w-])(?P<path>/[^\\s<>\\\"']*)?)"),
                        cb_address, n, text);
+    text = dz_tmp_keep(mark, text);
     text = py_replace(text, L("\u2192"), L(" to "), -1);
+    text = dz_tmp_keep(mark, text);
     // emoji and emoticons are dropped: never read, never a pause
     text = re_sub(RX("[\\U0001F000-\\U0001FAFF\\U00002600-\\U000027BF\\U0001F1E6-\\U0001F1FF\\U00002190-\\U000021FF\\U00002B00-\\U00002BFF"
                      "\\U0000FE0F\\U0000200D\\U000020E3]+"),
                   L(" "), text);
+    text = dz_tmp_keep(mark, text);
     text = re_sub(RX("(?<![A-Za-z0-9])(?:[:;=]['^-]?[DPpOo3|/\\\\*\\]\\[}{><]+|[)(\\]\\[][-^']?[:;=]|<3+|</3|\\^_?\\^|-_-|[oO]_[oO]|>_<|T_T|\\\\o/|:'[()])(?![A-Za-z0-9])"
                      "|[:;]['^-]?[)(]+"
                      "|(?<![A-Za-z0-9)])=['^-]?[)(]+|=['^-]?[)(]+(?![A-Za-z0-9(.$-])"       // "=(" is a face, but not in "y=(a+b)"
                      "|(?<=[A-Za-z]{2})<3+(?![.,]?\\d)"),                                   // a heart joined to a word: "you<3"
                   L(" "), text);
+    text = dz_tmp_keep(mark, text);
     text = re_sub(RX("\\.{3,}"), L("\u2026"), text);
+    text = dz_tmp_keep(mark, text);
     text = re_sub(RX("(?<=\\d)\\s-\\s(?=\\d[\\d.,]*\\s?=)"), L(" minus "), text);
+    text = dz_tmp_keep(mark, text);
     text = re_sub(RX("(?<![\\d.,/-])(\\d[\\d.,]*)-(?=\\d[\\d.,]*=)"), L("\\1 minus "), text);       // 10-3=7, not the date 2024-11-15=
+    text = dz_tmp_keep(mark, text);
     text = re_sub(RX("-{2,}|\\s-\\s"), L("\u2014"), text);
+    text = dz_tmp_keep(mark, text);
     text = re_sub(RXI("\\bw/o\\b"), L(" without "), text);
+    text = dz_tmp_keep(mark, text);
     text = re_sub(RXI("\\bw/(?=\\s|$)"), L(" with "), text);
+    text = dz_tmp_keep(mark, text);
     text = re_sub(RXI("\\bn/a\\b"), L(" not applicable "), text);
+    text = dz_tmp_keep(mark, text);
     text = py_replace(text, L("'n'"), L(" 'n "), -1);
+    text = dz_tmp_keep(mark, text);
     if (re_search(RX("[<>≥≤≠]|!="), text, 0).ok) text = mark_comparisons(text);
+    text = dz_tmp_keep(mark, text);
     if (re_search(RX("\\d"), text, 0).ok) text = normalizer_figures(n, text);  // most text has no digit and skips these passes
+    text = dz_tmp_keep(mark, text);
     return signs(n, text);
 }
 
@@ -461,8 +506,8 @@ static Phones one_phone(c32 letter) {
 
 
 static TokenVec one_token(Token token) {
-    TokenVec out = {0};
-    VPUSH(out, token);
+    TokenVec out = {dz_talloc(sizeof(Token)), 1, 1};
+    out.p[0] = token;
     return out;
 }
 

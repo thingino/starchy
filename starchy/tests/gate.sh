@@ -9,8 +9,8 @@
 # Environment: ST_OUT work directory, ST_MODEL the .tvq model, ST_PHON the packed phonemizer.
 set -e
 ST_OUT=${ST_OUT:-out/starchy_gate}
-ST_MODEL=${ST_MODEL:-/work/m/starchy.tvq}
-ST_PHON=${ST_PHON:-/work/m/phonemizer_c.bin}
+ST_MODEL=${ST_MODEL:-out/starchy.tvq}
+ST_PHON=${ST_PHON:-out/phonemizer.bin}
 T=starchy/tests
 ENGINE="engine/tv.c engine/tv_dsp.c engine/tv_kernels_t31.c firmware/main/sentences.c"
 INC="-Iengine -Ifirmware/main"

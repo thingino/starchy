@@ -288,6 +288,7 @@ Phones dz_word(dz_phonemizer *p, Str spelling, const char **source_out) {
         *source_out = found->source;
         return found->phones;
     }
+    const dz_mark mark = dz_tmp_mark();                 // what the word took to work out is freed once it is kept
     Phones phones = known(p, spelling);
     const char *source = "dictionary";
     if (!ph_has(phones)) {
@@ -315,6 +316,7 @@ Phones dz_word(dz_phonemizer *p, Str spelling, const char **source_out) {
     kept->phones = ph_dup(&p->arena, phones);
     kept->source = source;
     smap_at(&p->cache, spelling, NULL)->p = kept;
+    dz_tmp_keep(mark, (Str){NULL, 0});
     *source_out = source;
     return kept->phones;
 }
@@ -437,6 +439,7 @@ static void put(Sequence *out, int id, int stress) {
 // The words of one clause into the token sequence: <sp> between words.
 static void flush(dz_phonemizer *p, TokenVec *words, LongVec *places, StrVec written, Sequence *out, int *last, bool *spoken) {
     if (words->n == 0) return;
+    const dz_mark mark = dz_tmp_mark();                 // a clause leaves nothing behind but its ids
     UnitVec clause = units(p, words, places->p, written);
     sentence_stress_clause(&clause);
     sentence_join_clause(&clause);
@@ -451,6 +454,7 @@ static void flush(dz_phonemizer *p, TokenVec *words, LongVec *places, StrVec wri
     }
     words->n = 0;
     places->n = 0;
+    dz_tmp_keep(mark, (Str){NULL, 0});
 }
 
 // Text -> ids and stress: <bos>, the words parted by <sp>, the marks, <eos>.

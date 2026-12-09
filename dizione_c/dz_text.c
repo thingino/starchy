@@ -31,19 +31,43 @@ void dz_throw(int kind, const char *format, ...) {
     longjmp(*dz_jmp, 1);
 }
 
+static dz_arena scratch;
+static dz_block *spare;         // blocks the scratch arena released, for its next requests
+
+static dz_block *new_block(const dz_arena *arena, size_t cap) {
+    if (arena == &scratch) {
+        for (dz_block **at = &spare; *at; at = &(*at)->next) {
+            if ((*at)->cap >= cap) {
+                dz_block *block = *at;
+                *at = block->next;
+                return block;
+            }
+        }
+    }
+    dz_block *block = malloc(BLOCK_HEAD + cap);
+    if (!block) dz_throw(DZ_OTHER_ERROR, "std::bad_alloc");
+    block->cap = cap;
+    return block;
+}
+
 void *dz_arena_alloc(dz_arena *arena, size_t size) {
+#ifdef DZ_DEBUG_ALLOC
+    // One malloc per request and no rounding, so that a sanitizer sees every overrun.
+    arena->used = arena->cap;
+    {
+        size_t cap = size;
+#else
     size = (size + 7) & ~(size_t)7;
     if (!arena->head || arena->used + size > arena->cap) {
         size_t cap = arena->head ? arena->head->cap * 2 : 16384;
         if (cap > (1u << 20)) cap = 1u << 20;
         if (cap < size) cap = size;
-        dz_block *block = malloc(BLOCK_HEAD + cap);
-        if (!block) dz_throw(DZ_OTHER_ERROR, "std::bad_alloc");
+#endif
+        dz_block *block = new_block(arena, cap);
         block->next = arena->head;
-        block->cap = cap;
         arena->head = block;
         arena->used = 0;
-        arena->cap = cap;
+        arena->cap = block->cap;
     }
     void *out = (char *)arena->head + BLOCK_HEAD + arena->used;
     arena->used += size;
@@ -59,12 +83,15 @@ void dz_arena_free(dz_arena *arena) {
     arena->used = arena->cap = 0;
 }
 
-static dz_arena scratch;
-
 void *dz_talloc(size_t size) { return dz_arena_alloc(&scratch, size); }
 
 // Keeps the newest (largest) block for the next call.
 void dz_tmp_reset(void) {
+    while (spare) {
+        dz_block *next = spare->next;
+        free(spare);
+        spare = next;
+    }
     if (!scratch.head) return;
     dz_block *keep = scratch.head;
     dz_block *rest = keep->next;
@@ -74,7 +101,11 @@ void dz_tmp_reset(void) {
         free(rest);
         rest = next;
     }
+#ifdef DZ_DEBUG_ALLOC
+    if (true) {
+#else
     if (keep->cap > (1u << 18)) {       // a long text came by: give its memory back
+#endif
         free(keep);
         scratch.head = NULL;
         scratch.cap = 0;
@@ -82,20 +113,56 @@ void dz_tmp_reset(void) {
     scratch.used = 0;
 }
 
-struct any_vec {
-    void *p;
-    long n, cap;
-};
+dz_mark dz_tmp_mark(void) { return (dz_mark){scratch.head, scratch.used}; }
 
-void dz_grow(void *items, long *cap_at, size_t item_size) {
-    struct any_vec *v = (struct any_vec *)((char *)cap_at - offsetof(struct any_vec, cap));
-    (void)items;
-    // A view (cap 0) that is appended to is copied first.
-    long cap = v->n < 4 ? 8 : 2 * v->n;
-    void *p = dz_talloc((size_t)cap * item_size);
-    if (v->n > 0) memcpy(p, v->p, (size_t)v->n * item_size);
-    v->p = p;
-    v->cap = cap;
+static bool in_block(const dz_block *block, const void *p, size_t from) {
+    const char *start = (const char *)block + BLOCK_HEAD;
+    return (const char *)p >= start + from && (const char *)p < start + block->cap;
+}
+
+Str dz_tmp_keep(dz_mark mark, Str text) {
+    bool newer = false;
+    for (const dz_block *block = scratch.head; block && block != mark.head && !newer; block = block->next) newer = in_block(block, text.p, 0);
+    if (!newer && mark.head && mark.used < mark.head->cap) newer = in_block(mark.head, text.p, mark.used);
+    c32 *saved = NULL;
+    const size_t size = (size_t)(text.n > 0 ? text.n : 0) * sizeof(c32);
+    if (newer && size != 0) {
+        saved = malloc(size);
+        if (!saved) dz_throw(DZ_OTHER_ERROR, "std::bad_alloc");
+        memcpy(saved, text.p, size);
+    }
+    while (scratch.head != mark.head) {
+        dz_block *next = scratch.head->next;
+#ifdef DZ_DEBUG_ALLOC
+        free(scratch.head);
+#else
+        scratch.head->next = spare;
+        spare = scratch.head;
+#endif
+        scratch.head = next;
+    }
+    scratch.used = mark.used;
+    scratch.cap = scratch.head ? scratch.head->cap : 0;
+    if (saved) {
+        c32 *moved = dz_talloc(size);
+        memcpy(moved, saved, size);
+        free(saved);
+        text.p = moved;
+    } else if (newer) {
+        text.p = (const c32 *)U"";
+    }
+    return text;
+}
+
+void dz_grow(void *items, long n, long *cap_at, size_t item_size) {
+    // A view (cap 0) that is appended to is copied first. Vectors of large items start small:
+    // most hold one or two (the tokens of a word).
+    const long cap = n >= 4 ? 2 * n : item_size > 32 ? n + 2 : 8;
+    void *old, *p = dz_talloc((size_t)cap * item_size);
+    memcpy(&old, items, sizeof old);                    // `items` is a T **, whatever T is
+    if (n > 0) memcpy(p, old, (size_t)n * item_size);
+    memcpy(items, &p, sizeof p);
+    *cap_at = cap;
 }
 
 // ---- UTF-8 ------------------------------------------------------------------

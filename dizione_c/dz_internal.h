@@ -16,6 +16,12 @@
 
 typedef uint32_t c32;
 
+// A string: a view of code points (see below).
+typedef struct {
+    const c32 *p;
+    long n;
+} Str;
+
 // ---- memory -----------------------------------------------------------------
 typedef struct dz_block dz_block;
 typedef struct {
@@ -27,13 +33,22 @@ void *dz_arena_alloc(dz_arena *arena, size_t size);     // 8-byte aligned, zeroe
 void dz_arena_free(dz_arena *arena);
 void *dz_talloc(size_t size);                           // scratch arena
 void dz_tmp_reset(void);
+// What the scratch arena holds at one moment; dz_tmp_keep frees everything it got since,
+// except `text`, which it moves when it has to. A long text rewritten a hundred times over
+// would otherwise keep every version until the end of the call.
+typedef struct {
+    dz_block *head;
+    size_t used;
+} dz_mark;
+dz_mark dz_tmp_mark(void);
+Str dz_tmp_keep(dz_mark mark, Str text);
 // Vectors are {T *p; long n, cap;} in the scratch arena; cap 0 with items is a view, copied
 // before it grows. dz_grow makes room for one more item.
-void dz_grow(void *items, long *cap, size_t item_size);
+void dz_grow(void *items, long n, long *cap, size_t item_size);
 #define VPUSH(v, x) \
     do { \
         __typeof__(*(v).p) vpush_item_ = (x);       /* first: `x` may read the vector */ \
-        if ((v).n >= (v).cap) dz_grow(&(v).p, &(v).cap, sizeof *(v).p); \
+        if ((v).n >= (v).cap) dz_grow(&(v).p, (v).n, &(v).cap, sizeof *(v).p); \
         (v).p[(v).n++] = vpush_item_; \
     } while (0)
 
@@ -46,10 +61,6 @@ _Noreturn void dz_throw(int kind, const char *format, ...) __attribute__((format
 
 // ---- strings: code points, as Python has them (text.h) ---------------------------
 // A Str is a view; the functions that build a new string put it in the scratch arena.
-typedef struct {
-    const c32 *p;
-    long n;
-} Str;
 typedef struct {
     Str *p;
     long n, cap;
@@ -476,7 +487,8 @@ typedef struct dz_normalizer {
     dz_map replies;             // a set
     dz_map endings;             // key -> Str *
     dz_re *unit, *unit_after, *unit_or_scale_after;
-    Inline *inline_p;           // scratch: of the text being rewritten
+    dz_arena inline_arena;      // the inline pronunciations of the text being rewritten
+    Inline *inline_p;
     long inline_n, inline_cap;
     bool day_first, dated;
 } dz_normalizer;

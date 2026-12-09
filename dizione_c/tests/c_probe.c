@@ -125,13 +125,20 @@ int main(int argc, char **argv) {
     if (patterns) re_record(true);
     dz_phonemizer *ph = dz_open(map, (size_t)st.st_size);
     if (!ph) { printf("OPEN ERR %s\n", dz_error(NULL)); return 1; }
-    static int32_t ids[65536], stress[65536];
+    int max = 1 << 19;
+    int32_t *ids = malloc((size_t)max * sizeof(int32_t)), *stress = malloc((size_t)max * sizeof(int32_t));
     while ((got = getline(&line, &line_size, stdin)) >= 0) {
         size_t n = (size_t)got;
         if (n && line[n - 1] == '\n') line[--n] = 0;
         n = unescape(line, n);
         if (!strcmp(mode, "ids")) {
-            const int count = dz_phonemize(ph, line, ids, stress, 65536);
+            int count = dz_phonemize(ph, line, ids, stress, max);
+            if (count > max) {                          // a longer buffer is needed
+                max = count;
+                ids = realloc(ids, (size_t)max * sizeof(int32_t));
+                stress = realloc(stress, (size_t)max * sizeof(int32_t));
+                count = dz_phonemize(ph, line, ids, stress, max);
+            }
             if (count < 0) {
                 printf("ERR %s", dz_error(ph));
             } else {
