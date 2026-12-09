@@ -211,6 +211,12 @@ out/tvhost out/tvoca.bin out/test0.bin out/c.wav --twice     # per-tensor diff a
 micro-voca, news female, 4 bits: a 5.5 s sentence synthesizes in 0.95 s (about 0.17 x real time).
 `starchy`: ready after ~0.15 s, first sound after ~0.4 s for a short first sentence; it phonemizes
 all text first and holds playback until the queued audio covers the remaining sentences' compute.
+From a sentence's second vocoder block on it measures the vocoder's speed and may release playback
+there (T23 0.3-1.9 s sooner, T21N 0.6-2 s, T31 0.15 s, same output, no padding). `-w` caps the hold;
+the deficit then becomes pauses between sentences (T21N: sound after 3.6-5.8 s instead of 10-20 s,
+with 6-11 s of pauses). Priority does not help without hurting video: on the T23 `nice -19` is ~20%
+faster but main-stream frames arrive up to 364 ms late (41 ms at nice 0); `nice -10` gains nothing
+(most of the competing load is ISP/encoder interrupts and memory traffic).
 Flash (xz): model 1.18 MB, phonemizer data 1.12 MB, binary 0.25 MB. Peak RSS 8-11 MB.
 
 ## Working rules

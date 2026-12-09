@@ -23,7 +23,7 @@ All C, no C++ runtime. A static build (`STATIC=1`) is 667 KB (224 KB on flash).
 ## Usage
 
 ```
-starchy [-m model] [-p phonemizer] [-v voice] [-s speed] [-r 16000|24000] [text...]
+starchy [-m model] [-p phonemizer] [-v voice] [-s speed] [-r 16000|24000] [-w seconds] [text...]
 ```
 
 Text comes from the arguments, or from stdin when there are none. Output is raw PCM16 LE mono on
@@ -31,7 +31,13 @@ stdout. Defaults: `/usr/share/starchy/starchy.tvq`, `/usr/share/starchy/phonemiz
 speed 1.0, 16 kHz. `STARCHY_TIMING=1` prints per-sentence timings to stderr.
 
 starchy phonemizes the whole text first, then holds playback just long enough that synthesis
-never falls behind the speaker (when it would, it pads with silence rather than lose audio).
+never falls behind the speaker (when it would, it pads with silence rather than lose audio). It
+can start in the middle of a sentence: once a sentence has audio only its vocoder is left, which
+outruns the speaker even on a T21. On slow SoCs (T21, T23) a long text can wait several seconds
+before it speaks; `-w SECONDS` starts it after at most that long instead and pauses between
+sentences where synthesis falls behind (never within one). Running starchy at a higher priority
+(`nice -n -19`) makes it about 20% faster on a T23 but delays video frames by up to 0.36 s while it
+speaks; at `nice -n -10` it gains nothing.
 
 ## Supported SoCs
 

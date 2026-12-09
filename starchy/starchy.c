@@ -1,7 +1,7 @@
 // starchy: speak text on a camera. Each sentence is phonemized, synthesized and streamed to
 // stdout as raw PCM16 LE mono while it is generated:  starchy "text" | play -s -r 16000
 //
-// usage: starchy [-m model] [-p phonemizer] [-v voice] [-s speed] [-r 16000|24000] [text...]
+// usage: starchy [-m model] [-p phonemizer] [-v voice] [-s speed] [-r 16000|24000] [-w seconds] [text...]
 // Text comes from the arguments, or from stdin when there are none.
 // 16 kHz by default: rac on raptor plays 24 kHz PCM silently.
 //
@@ -328,7 +328,10 @@ typedef struct {
     Pcm pcm, out;
     bool ok;
     double t_first;             // when the current sentence produced its first audio
+    long raw, raw_first;        // vocoder samples of the current sentence; in its first block
 } Stream;
+
+static void release_early(const Stream *s);
 
 static void stream_send(Stream *s) {
     s->out.n = 0;
@@ -338,11 +341,13 @@ static void stream_send(Stream *s) {
 
 static void on_audio(void *user, const float *x, int n) {
     Stream *s = user;
-    if (s->t_first == 0) s->t_first = now();
+    if (s->t_first == 0) s->t_first = now(), s->raw_first = n;
+    s->raw += n;
     s->pcm.n = 0;
     if (s->rate == 24000) for (int i = 0; i < n; i++) pcm_put(&s->pcm, to_pcm(x[i]));
     else rs_push(&s->rs, x, n, &s->pcm, false);
     stream_send(s);
+    release_early(s);
 }
 
 #define MAX_TOKENS 512          // more than the model takes in one pass: split the sentence
@@ -411,6 +416,58 @@ static bool has_blob(const tv_file *f, const char *name) {
     return e && e->nbytes != 0;
 }
 
+// Playback is held until the audio already queued outlasts every remaining sentence's wait to
+// within STALL seconds, judged by the rates measured so far (per phoneme: time to first audio,
+// total time, seconds of audio); or until 8 s are queued. STALL trades a slightly longer pause for
+// an earlier start; the writer's silence padding covers it and any misjudgment.
+#define STALL 0.5
+static struct {
+    const Tokens *tokens;
+    const bool *skip;
+    int k, cur;
+    double before;              // seconds queued when the current sentence started
+    double t_start, max_wait;   // -w: speak after at most this long, pausing between sentences if needed
+    double n_sum, first_sum, total_sum, audio_sum;
+} plan;
+
+// Do avail seconds of audio, the first of the following sentences starting after elapsed seconds,
+// cover sentences cur+1.. ?
+static bool covered(double avail, double elapsed) {
+    bool any = false;
+    for (int j = plan.cur + 1; j < plan.k; j++) any |= !plan.skip[j];
+    if (!any) return true;
+    if (plan.n_sum == 0) return false;
+    const double first = plan.first_sum / plan.n_sum, total = plan.total_sum / plan.n_sum, audio = plan.audio_sum / plan.n_sum;
+    for (int j = plan.cur + 1; j < plan.k; j++) {
+        if (plan.skip[j]) continue;
+        const double n = (double)plan.tokens[j].n;
+        if (avail + STALL < elapsed + first * n + 0.2) return false;
+        elapsed += total * n;
+        avail += audio * n;
+    }
+    return true;
+}
+
+// Once a sentence has audio only its vocoder is left, which runs faster than real time even on a
+// T21. From the second block on, its measured speed says whether this sentence can start playing
+// now and stay ahead.
+static void release_early(const Stream *s) {
+    if (!g_out.held || s->raw == s->raw_first) return;
+    const double dt = now() - s->t_first, queued = out_queued_seconds();
+    const double speed = (double)(s->raw - s->raw_first) / 24000.0 / dt;
+    if (speed < 1.5 || queued < 0.6) return;
+    if (plan.max_wait > 0 && now() - plan.t_start >= plan.max_wait) { out_release(); return; }
+    double rest = 0;                                                // audio of this sentence still to come
+    if (plan.n_sum > 0) {
+        rest = plan.audio_sum / plan.n_sum * plan.tokens[plan.cur].n - (queued - plan.before);
+        if (rest < 0) rest = 0;
+    } else {
+        for (int j = plan.cur + 1; j < plan.k; j++)
+            if (!plan.skip[j]) return;                              // no rates yet to judge the rest
+    }
+    if (covered(queued + rest, rest / speed)) out_release();
+}
+
 int main(int argc, char **argv) {
     const double t_start = now();
     const char *model_path = "/usr/share/starchy/starchy.tvq", *phon_path = "/usr/share/starchy/phonemizer.bin";
@@ -426,6 +483,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "-v") && i + 1 < argc) sp.voice = atoi(argv[++i]);
         else if (!strcmp(argv[i], "-s") && i + 1 < argc) sp.speed = (float)atof(argv[++i]);
         else if (!strcmp(argv[i], "-r") && i + 1 < argc) sp.stream.rate = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "-w") && i + 1 < argc) plan.max_wait = atof(argv[++i]);
         else break;
     }
     if (sp.stream.rate != 16000 && sp.stream.rate != 24000) { fprintf(stderr, "starchy: -r must be 16000 or 24000\n"); return 2; }
@@ -479,42 +537,37 @@ int main(int argc, char **argv) {
         if (skip[s]) tokens[s].n = 0;
     }
 
-    // Each sentence computes for a while before its first audio. Playback is held until the
-    // audio already queued outlasts every remaining sentence's wait to within STALL seconds,
-    // judged by the rates measured so far (per phoneme: time to first audio, total time,
-    // seconds of audio); or until 8 s are queued. STALL trades a slightly longer pause for an
-    // earlier start; the writer's silence padding covers it and any misjudgment.
-    const double STALL = 0.5;
-    double n_sum = 0, first_sum = 0, total_sum = 0, audio_sum = 0;
+    plan.t_start = t_start;
+    plan.tokens = tokens;
+    plan.skip = skip;
+    plan.k = k;
     const bool timing = getenv("STARCHY_TIMING") != NULL;
     if (timing) fprintf(stderr, "starchy: ready after %.2f s\n", now() - t_start);
     bool ok = true;
     for (int s = 0; s < k && ok; s++) {
         if (skip[s]) continue;
         const double before = out_queued_seconds(), t0 = now();
+        const bool was_held = g_out.held;
+        plan.cur = s;
+        plan.before = before;
         sp.stream.t_first = 0;
+        sp.stream.raw = sp.stream.raw_first = 0;
         ok = say(parts[s], 0, &tokens[s]);
         const double t1 = now();
-        n_sum += (double)tokens[s].n;
-        first_sum += (sp.stream.t_first ? sp.stream.t_first : t1) - t0;
-        total_sum += t1 - t0;
-        audio_sum += out_queued_seconds() - before;
+        plan.n_sum += (double)tokens[s].n;
+        plan.first_sum += (sp.stream.t_first ? sp.stream.t_first : t1) - t0;
+        plan.total_sum += t1 - t0;
+        plan.audio_sum += out_queued_seconds() - before;
         if (timing)
             fprintf(stderr, "starchy: %3zu phonemes  first audio %5.2f s  done %5.2f s  audio %5.2f s  queued %5.2f s%s\n",
                     (size_t)tokens[s].n, (sp.stream.t_first ? sp.stream.t_first : t1) - t0, t1 - t0,
-                    out_queued_seconds() - before, out_queued_seconds(), g_out.held ? "  (held)" : "");
-        if (!g_out.held) continue;
-        const double first = first_sum / n_sum, total = total_sum / n_sum, audio = audio_sum / n_sum;
-        double avail = out_queued_seconds(), elapsed = 0;
-        bool enough = true;
-        for (int j = s + 1; j < k && enough; j++) {
-            if (skip[j]) continue;
-            const double n = (double)tokens[j].n;
-            if (avail + STALL < elapsed + first * n + 0.2) enough = false;
-            elapsed += total * n;
-            avail += audio * n;
-        }
-        if (enough || out_queued_seconds() >= 8.0) out_release();
+                    out_queued_seconds() - before, out_queued_seconds(),
+                    g_out.held ? "  (held)" : was_held ? "  (released during it)" : "");
+        if (g_out.held && (covered(out_queued_seconds(), 0) || out_queued_seconds() >= 8.0 ||
+                           (plan.max_wait > 0 && now() - t_start >= plan.max_wait)))
+            out_release();
     }
-    return out_finish() && ok ? 0 : 1;
+    const bool finished = out_finish();
+    if (timing && g_out.started) fprintf(stderr, "starchy: sound after %.2f s, end after %.2f s\n", g_out.t0 - t_start, now() - t_start);
+    return finished && ok ? 0 : 1;
 }
