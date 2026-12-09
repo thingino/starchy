@@ -1,0 +1,520 @@
+// starchy: speak text on a camera. Each sentence is phonemized, synthesized and streamed to
+// stdout as raw PCM16 LE mono while it is generated:  starchy "text" | play -s -r 16000
+//
+// usage: starchy [-m model] [-p phonemizer] [-v voice] [-s speed] [-r 16000|24000] [text...]
+// Text comes from the arguments, or from stdin when there are none.
+// 16 kHz by default: rac on raptor plays 24 kHz PCM silently.
+//
+// Plain C (the phonemizer is dizione_c), so the camera binary carries no C++ runtime. It does
+// what starchy.cpp does, sample for sample.
+#include "dz.h"
+#include "sentences.h"
+#include "tv.h"
+#include <fcntl.h>
+#include <math.h>
+#include <pthread.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+
+static void *must(void *p) {
+    if (!p) {
+        fprintf(stderr, "starchy: out of memory\n");
+        exit(1);
+    }
+    return p;
+}
+
+typedef struct {
+    const void *data;
+    size_t size;
+} Mapped;
+
+static bool map_file(Mapped *m, const char *path) {
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return false;
+    struct stat st;
+    if (fstat(fd, &st) || st.st_size == 0) { close(fd); return false; }
+    void *p = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+    close(fd);
+    if (p == MAP_FAILED) return false;
+    m->data = p, m->size = (size_t)st.st_size;
+    return true;
+}
+
+typedef struct {
+    int16_t *p;
+    size_t n, cap;
+} Pcm;
+
+static void pcm_add(Pcm *v, const int16_t *p, size_t n) {
+    if (v->n + n > v->cap) {
+        v->cap = 2 * (v->n + n) + 256;
+        v->p = must(realloc(v->p, v->cap * sizeof(int16_t)));
+    }
+    if (n) memcpy(v->p + v->n, p, n * sizeof(int16_t));
+    v->n += n;
+}
+
+static void pcm_put(Pcm *v, int16_t s) { pcm_add(v, &s, 1); }
+
+static double now(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec + ts.tv_nsec * 1e-9;
+}
+
+// Output goes through an unbounded queue drained by a writer thread: a pipe holds only ~2 s of
+// audio, and the player drops what arrives late, so synthesis must be free to run ahead of it
+// while the next sentence's transformer pass (no audio yet) is computed.
+// The speaker is never left without data: rac drops audio that arrives after the device ran
+// dry, so when synthesis falls behind (a sentence's transformer pass produces no audio for a
+// few seconds) the writer keeps it fed with silence, turning the stall into a longer pause
+// instead of lost words.
+// pthread primitives directly: the C++ version found std::thread/std::mutex crash in static
+// uClibc binaries.
+typedef struct Chunk {
+    struct Chunk *next;
+    size_t n;
+    int16_t samples[];
+} Chunk;
+
+static struct {
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    Chunk *first, *last;        // the queue
+    bool done, failed, started, live, held;
+    long pushed;                // samples queued so far
+    int rate;
+    long written;               // samples handed to stdout
+    double t0;                  // when the first sample was written
+    pthread_t th;
+} g_out = {.mu = PTHREAD_MUTEX_INITIALIZER, .live = true, .held = true, .rate = 16000};
+
+static bool out_emit(const int16_t *p, size_t n) {
+    if (!g_out.started) { g_out.started = true; g_out.t0 = now(); }
+    g_out.written += (long)n;
+    return fwrite(p, 2, n, stdout) == n && fflush(stdout) == 0;
+}
+
+static void *out_drain(void *unused) {
+    (void)unused;
+    const size_t pad_n = (size_t)g_out.rate / 20;                   // 50 ms
+    int16_t *pad = must(calloc(pad_n ? pad_n : 1, sizeof(int16_t)));
+    const double margin = 0.3;                                      // seconds kept queued at the speaker
+    for (;;) {
+        pthread_mutex_lock(&g_out.mu);
+        while (g_out.held && !g_out.done) pthread_cond_wait(&g_out.cv, &g_out.mu);
+        while (!g_out.first && !g_out.done) {
+            double lead = g_out.started && g_out.live ? (double)g_out.written / g_out.rate - (now() - g_out.t0) : 1e9;
+            if (lead < margin) break;
+            struct timespec ts;
+            clock_gettime(CLOCK_MONOTONIC, &ts);
+            ts.tv_nsec += 20000000;
+            if (ts.tv_nsec >= 1000000000) { ts.tv_sec++; ts.tv_nsec -= 1000000000; }
+            pthread_cond_timedwait(&g_out.cv, &g_out.mu, &ts);
+        }
+        if (!g_out.first && g_out.done) { pthread_mutex_unlock(&g_out.mu); break; }
+        Chunk *b = g_out.first;
+        if (b) {
+            g_out.first = b->next;
+            if (!g_out.first) g_out.last = NULL;
+        }
+        pthread_mutex_unlock(&g_out.mu);
+        bool ok = b ? out_emit(b->samples, b->n) : out_emit(pad, pad_n);
+        free(b);
+        if (!ok) {
+            pthread_mutex_lock(&g_out.mu);
+            g_out.failed = true;
+            while (g_out.first) {
+                Chunk *next = g_out.first->next;
+                free(g_out.first);
+                g_out.first = next;
+            }
+            g_out.last = NULL;
+            pthread_mutex_unlock(&g_out.mu);
+            break;
+        }
+    }
+    free(pad);
+    return NULL;
+}
+
+static bool out_start(int rate) {
+    g_out.rate = rate;
+    struct stat st;
+    g_out.live = fstat(1, &st) || !S_ISREG(st.st_mode);             // a file needs no padding
+    pthread_condattr_t ca;
+    pthread_condattr_init(&ca);
+    pthread_condattr_setclock(&ca, CLOCK_MONOTONIC);
+    pthread_cond_init(&g_out.cv, &ca);
+    return pthread_create(&g_out.th, NULL, out_drain, NULL) == 0;
+}
+
+static bool write_pcm(const int16_t *p, size_t n) {
+    Chunk *b = NULL;
+    if (n) {
+        b = must(malloc(sizeof(Chunk) + n * sizeof(int16_t)));
+        b->next = NULL;
+        b->n = n;
+        memcpy(b->samples, p, n * sizeof(int16_t));
+    }
+    pthread_mutex_lock(&g_out.mu);
+    bool ok = !g_out.failed;
+    if (ok && b) {
+        if (g_out.last) g_out.last->next = b;
+        else g_out.first = b;
+        g_out.last = b;
+        g_out.pushed += (long)n;
+        b = NULL;
+    }
+    pthread_cond_signal(&g_out.cv);
+    pthread_mutex_unlock(&g_out.mu);
+    free(b);
+    return ok;
+}
+
+static void out_release(void) {
+    pthread_mutex_lock(&g_out.mu);
+    g_out.held = false;
+    pthread_cond_signal(&g_out.cv);
+    pthread_mutex_unlock(&g_out.mu);
+}
+
+static double out_queued_seconds(void) {
+    pthread_mutex_lock(&g_out.mu);
+    double s = (double)g_out.pushed / g_out.rate;
+    pthread_mutex_unlock(&g_out.mu);
+    return s;
+}
+
+static bool out_finish(void) {
+    pthread_mutex_lock(&g_out.mu);
+    g_out.done = true;
+    g_out.held = false;
+    pthread_cond_signal(&g_out.cv);
+    pthread_mutex_unlock(&g_out.mu);
+    pthread_join(g_out.th, NULL);
+    return !g_out.failed;
+}
+
+static int16_t to_pcm(float v) {
+    v = v > 0.99f ? 0.99f : v < -0.99f ? -0.99f : v;
+    return (int16_t)lrintf(v * 32767.0f);
+}
+
+// 24 kHz -> 16 kHz streaming: upsample by 2, windowed-sinc low-pass at 7 kHz (48 kHz rate), keep
+// every third sample. Output m is centred on input 1.5 m; the input is zero before the sentence.
+#define TAPS 96
+#define HALF ((TAPS - 1) / 2)
+typedef struct {
+    float h[TAPS];
+    float *in;                  // input from index base on
+    size_t in_n, in_cap;
+    long base, n_in, n_out;
+} Resampler;
+
+static void rs_init(Resampler *r) {
+    const double fc = 7000.0 / 48000.0;
+    double sum = 0;
+    for (int i = 0; i < TAPS; i++) {
+        double n = i - (TAPS - 1) / 2.0;
+        double sinc = n == 0 ? 2 * fc : sin(2 * M_PI * fc * n) / (M_PI * n);
+        double win = 0.42 - 0.5 * cos(2 * M_PI * i / (TAPS - 1)) + 0.08 * cos(4 * M_PI * i / (TAPS - 1));
+        r->h[i] = (float)(sinc * win);
+        sum += r->h[i];
+    }
+    for (int i = 0; i < TAPS; i++) r->h[i] = (float)(r->h[i] * 2.0 / sum);
+}
+
+static void rs_reset(Resampler *r) {
+    r->in_n = 0;
+    r->base = r->n_in = r->n_out = 0;
+}
+
+static float rs_at(const Resampler *r, long i) { return i < r->base || i >= r->n_in ? 0.0f : r->in[(size_t)(i - r->base)]; }
+
+static float rs_output(const Resampler *r, long m) {
+    const long c = 3 * m + HALF;
+    double acc = 0;
+    for (int k = (c & 1); k < TAPS; k += 2) acc += r->h[k] * rs_at(r, (c - k) >> 1);
+    return (float)acc;
+}
+
+// Emits every output whose inputs are all known; final: the rest, with zeros after the end.
+static void rs_push(Resampler *r, const float *x, int n, Pcm *out, bool final) {
+    if (r->in_n + (size_t)n > r->in_cap) {
+        r->in_cap = 2 * (r->in_n + (size_t)n) + 256;
+        r->in = must(realloc(r->in, r->in_cap * sizeof(float)));
+    }
+    if (n) memcpy(r->in + r->in_n, x, (size_t)n * sizeof(float));
+    r->in_n += (size_t)n;
+    r->n_in += n;
+    const long last = final ? r->n_in * 2 / 3 : (2 * r->n_in - 1 - HALF) / 3;
+    for (; r->n_out < last; r->n_out++) pcm_put(out, to_pcm(rs_output(r, r->n_out)));
+    long keep_from = (3 * r->n_out + HALF - TAPS) / 2 - 1;      // oldest input still needed
+    if (keep_from > r->base) {
+        const size_t drop = (size_t)(keep_from - r->base);
+        memmove(r->in, r->in + drop, (r->in_n - drop) * sizeof(float));
+        r->in_n -= drop;
+        r->base = keep_from;
+    }
+}
+
+// Trims each sentence's silence to LEAD at the start and TAIL at the end (the model pads both),
+// so sentences sit about 0.3 s apart. Works on 10 ms blocks; quiet = RMS below QUIET.
+#define LEAD_MS 100
+#define TAIL_MS 200
+#define QUIET 150.0
+typedef struct {
+    int block;
+    Pcm cur, held;              // block being filled; quiet blocks not yet known to be inner
+    bool begun;
+} Trimmer;
+
+static void trim_reset(Trimmer *t, int rate) {
+    t->block = rate / 100;
+    t->cur.n = t->held.n = 0;
+    t->begun = false;
+}
+
+static bool trim_quiet(const int16_t *p, size_t n) {
+    double e = 0;
+    for (size_t i = 0; i < n; i++) e += (double)p[i] * p[i];
+    return n == 0 || sqrt(e / n) < QUIET;
+}
+
+static void trim_put_block(Trimmer *t, Pcm *out) {
+    if (trim_quiet(t->cur.p, t->cur.n)) {
+        pcm_add(&t->held, t->cur.p, t->cur.n);
+        size_t keep = (size_t)t->block * LEAD_MS / 10;
+        if (!t->begun && t->held.n > keep) {
+            memmove(t->held.p, t->held.p + (t->held.n - keep), keep * sizeof(int16_t));
+            t->held.n = keep;
+        }
+    } else {
+        pcm_add(out, t->held.p, t->held.n);
+        pcm_add(out, t->cur.p, t->cur.n);
+        t->held.n = 0;
+        t->begun = true;
+    }
+    t->cur.n = 0;
+}
+
+static void trim_push(Trimmer *t, const Pcm *in, Pcm *out) {
+    for (size_t i = 0; i < in->n; i++) {
+        pcm_put(&t->cur, in->p[i]);
+        if ((int)t->cur.n == t->block) trim_put_block(t, out);
+    }
+}
+
+static void trim_end(Trimmer *t, Pcm *out) {
+    if (t->cur.n) trim_put_block(t, out);
+    size_t tail = (size_t)t->block * TAIL_MS / 10;
+    if (t->held.n < tail) tail = t->held.n;
+    if (t->begun) pcm_add(out, t->held.p, tail);
+    t->held.n = 0;
+}
+
+typedef struct {
+    int rate;
+    Resampler rs;
+    Trimmer trim;
+    Pcm pcm, out;
+    bool ok;
+    double t_first;             // when the current sentence produced its first audio
+} Stream;
+
+static void stream_send(Stream *s) {
+    s->out.n = 0;
+    trim_push(&s->trim, &s->pcm, &s->out);
+    if (!write_pcm(s->out.p, s->out.n)) s->ok = false;
+}
+
+static void on_audio(void *user, const float *x, int n) {
+    Stream *s = user;
+    if (s->t_first == 0) s->t_first = now();
+    s->pcm.n = 0;
+    if (s->rate == 24000) for (int i = 0; i < n; i++) pcm_put(&s->pcm, to_pcm(x[i]));
+    else rs_push(&s->rs, x, n, &s->pcm, false);
+    stream_send(s);
+}
+
+#define MAX_TOKENS 512          // more than the model takes in one pass: split the sentence
+typedef struct {
+    int32_t ids[MAX_TOKENS + 1], stress[MAX_TOKENS + 1];
+    int n;                      // tokens of the sentence; above MAX_TOKENS only the count is known
+} Tokens;
+
+static struct {
+    tv_model model;
+    dz_phonemizer *phonemizer;
+    int voice;
+    float speed;
+    Stream stream;
+} sp;
+
+static bool phonemize(const char *text, Tokens *t) {
+    t->n = dz_phonemize(sp.phonemizer, text, t->ids, t->stress, MAX_TOKENS + 1);
+    if (t->n >= 0) return true;
+    fprintf(stderr, "starchy: cannot phonemize \"%s\": %s\n", text, dz_error(sp.phonemizer));
+    return false;
+}
+
+// One sentence; split at clauses once when it is too long for one pass.
+static bool say(char *text, int depth, const Tokens *t) {
+    tv_options opt = {0};
+    opt.speed = sp.speed;
+    opt.max_frames = 3000;
+    opt.on_audio = on_audio;
+    opt.audio_user = &sp.stream;
+    rs_reset(&sp.stream.rs);
+    trim_reset(&sp.stream.trim, sp.stream.rate);
+    tv_result r = {0};
+    int rc = t->n > MAX_TOKENS ? TV_TOO_LONG : tv_synthesize(&sp.model, t->ids, t->stress, t->n, sp.voice, &opt, &r);
+    if (rc == 0) {
+        free(r.durations);
+        if (sp.stream.rate == 16000) {
+            sp.stream.pcm.n = 0;
+            rs_push(&sp.stream.rs, NULL, 0, &sp.stream.pcm, true);
+            stream_send(&sp.stream);
+        }
+        sp.stream.out.n = 0;
+        trim_end(&sp.stream.trim, &sp.stream.out);
+        if (!write_pcm(sp.stream.out.p, sp.stream.out.n)) sp.stream.ok = false;
+        return sp.stream.ok;
+    }
+    if (rc == TV_TOO_LONG && depth == 0) {
+        char *parts[64];
+        int k = tv_split_clauses(text, parts, 64);
+        if (k > 1) {
+            Tokens *clause = must(malloc(sizeof(Tokens)));
+            bool ok = true;
+            for (int i = 0; i < k && ok; i++) {
+                if (phonemize(parts[i], clause) && !say(parts[i], 1, clause)) ok = false;
+            }
+            free(clause);
+            return ok;
+        }
+    }
+    fprintf(stderr, "starchy: synthesis failed (%d): %s\n", rc, text);
+    return true;
+}
+
+static bool has_blob(const tv_file *f, const char *name) {
+    const tv_entry *e = tv_file_find(f, name);
+    return e && e->nbytes != 0;
+}
+
+int main(int argc, char **argv) {
+    const double t_start = now();
+    const char *model_path = "/usr/share/starchy/starchy.tvq", *phon_path = "/usr/share/starchy/phonemizer.bin";
+    sp.speed = 1.0f;
+    sp.stream.ok = true;
+    sp.stream.rate = 16000;
+    sp.stream.trim.block = 160;
+    rs_init(&sp.stream.rs);
+    int i = 1;
+    for (; i < argc; i++) {
+        if (!strcmp(argv[i], "-m") && i + 1 < argc) model_path = argv[++i];
+        else if (!strcmp(argv[i], "-p") && i + 1 < argc) phon_path = argv[++i];
+        else if (!strcmp(argv[i], "-v") && i + 1 < argc) sp.voice = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "-s") && i + 1 < argc) sp.speed = (float)atof(argv[++i]);
+        else if (!strcmp(argv[i], "-r") && i + 1 < argc) sp.stream.rate = atoi(argv[++i]);
+        else break;
+    }
+    if (sp.stream.rate != 16000 && sp.stream.rate != 24000) { fprintf(stderr, "starchy: -r must be 16000 or 24000\n"); return 2; }
+    if (!(sp.speed >= 0.5f && sp.speed <= 2.0f)) { fprintf(stderr, "starchy: -s must be 0.5 to 2\n"); return 2; }
+    // The text, with two bytes of room after it for tv_finish_text's mark.
+    char *text = NULL;
+    size_t text_n = 0, text_cap = 0;
+    if (i < argc) {
+        for (; i < argc; i++) {
+            const size_t n = strlen(argv[i]);
+            if (text_n + n + 3 > text_cap) text = must(realloc(text, text_cap = 2 * (text_n + n) + 64));
+            if (text_n) text[text_n++] = ' ';
+            memcpy(text + text_n, argv[i], n);
+            text_n += n;
+        }
+    } else {
+        char buf[4096];
+        size_t n;
+        while ((n = fread(buf, 1, sizeof buf, stdin)) > 0) {
+            if (text_n + n + 2 > text_cap) text = must(realloc(text, text_cap = 2 * (text_n + n) + 64));
+            memcpy(text + text_n, buf, n);
+            text_n += n;
+        }
+    }
+    if (!text) text = must(malloc(2));
+    text[text_n] = text[text_n + 1] = '\0';
+
+    Mapped mf, pf;
+    if (!map_file(&mf, model_path)) { fprintf(stderr, "starchy: cannot open %s\n", model_path); return 1; }
+    if (!map_file(&pf, phon_path)) { fprintf(stderr, "starchy: cannot open %s\n", phon_path); return 1; }
+    if (tv_model_init(&sp.model, mf.data, mf.size)) { fprintf(stderr, "starchy: %s: %s\n", model_path, sp.model.error); return 1; }
+    if (sp.voice < 0 || sp.voice >= sp.model.n_voices) { fprintf(stderr, "starchy: voice must be 0..%d\n", sp.model.n_voices - 1); return 2; }
+    tv_file pfile;
+    if (tv_file_open(&pfile, pf.data, pf.size)) { fprintf(stderr, "starchy: %s is not a phonemizer file\n", phon_path); return 1; }
+    if (!(has_blob(&pfile, "lexicon.lxc") || has_blob(&pfile, "lexicon.tsv")) || !has_blob(&pfile, "align.json")) {
+        fprintf(stderr, "starchy: phonemizer data incomplete\n");
+        return 1;
+    }
+    sp.phonemizer = dz_open(pf.data, pf.size);                      // reads the mapped file in place
+    if (!sp.phonemizer) { fprintf(stderr, "starchy: phonemizer: %s\n", dz_error(NULL)); return 1; }
+
+    tv_finish_text(text);
+    char *parts[256];
+    int k = tv_split_sentences(text, parts, 256);
+    if (!out_start(sp.stream.rate)) { fprintf(stderr, "starchy: cannot start the writer\n"); return 1; }
+    // Phonemize everything first: the phoneme counts drive when playback may start.
+    Tokens *tokens = must(calloc((size_t)(k ? k : 1), sizeof(Tokens)));
+    bool *skip = must(calloc((size_t)(k ? k : 1), sizeof(bool)));
+    for (int s = 0; s < k; s++) {
+        skip[s] = !phonemize(parts[s], &tokens[s]);
+        if (skip[s]) tokens[s].n = 0;
+    }
+
+    // Each sentence computes for a while before its first audio. Playback is held until the
+    // audio already queued outlasts every remaining sentence's wait to within STALL seconds,
+    // judged by the rates measured so far (per phoneme: time to first audio, total time,
+    // seconds of audio); or until 8 s are queued. STALL trades a slightly longer pause for an
+    // earlier start; the writer's silence padding covers it and any misjudgment.
+    const double STALL = 0.5;
+    double n_sum = 0, first_sum = 0, total_sum = 0, audio_sum = 0;
+    const bool timing = getenv("STARCHY_TIMING") != NULL;
+    if (timing) fprintf(stderr, "starchy: ready after %.2f s\n", now() - t_start);
+    bool ok = true;
+    for (int s = 0; s < k && ok; s++) {
+        if (skip[s]) continue;
+        const double before = out_queued_seconds(), t0 = now();
+        sp.stream.t_first = 0;
+        ok = say(parts[s], 0, &tokens[s]);
+        const double t1 = now();
+        n_sum += (double)tokens[s].n;
+        first_sum += (sp.stream.t_first ? sp.stream.t_first : t1) - t0;
+        total_sum += t1 - t0;
+        audio_sum += out_queued_seconds() - before;
+        if (timing)
+            fprintf(stderr, "starchy: %3zu phonemes  first audio %5.2f s  done %5.2f s  audio %5.2f s  queued %5.2f s%s\n",
+                    (size_t)tokens[s].n, (sp.stream.t_first ? sp.stream.t_first : t1) - t0, t1 - t0,
+                    out_queued_seconds() - before, out_queued_seconds(), g_out.held ? "  (held)" : "");
+        if (!g_out.held) continue;
+        const double first = first_sum / n_sum, total = total_sum / n_sum, audio = audio_sum / n_sum;
+        double avail = out_queued_seconds(), elapsed = 0;
+        bool enough = true;
+        for (int j = s + 1; j < k && enough; j++) {
+            if (skip[j]) continue;
+            const double n = (double)tokens[j].n;
+            if (avail + STALL < elapsed + first * n + 0.2) enough = false;
+            elapsed += total * n;
+            avail += audio * n;
+        }
+        if (enough || out_queued_seconds() >= 8.0) out_release();
+    }
+    return out_finish() && ok ? 0 : 1;
+}
