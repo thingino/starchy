@@ -130,7 +130,11 @@ extern uint64_t tv_prof[TV_P_COUNT];
 uint64_t tv_time_us(void);          // provided by the kernel backend
 void tv_profile_reset(void);
 void tv_profile_report(void);       // printf, one line per category
-#define TV_PROF(id, stmt) do { uint64_t tv_t0_ = tv_time_us(); stmt; tv_prof[id] += tv_time_us() - tv_t0_; } while (0)
+// The engine reads the clock about 40,000 times per 5 s sentence for this profile (1.3 us each
+// on the T31, a system call): only once tv_profile_reset has been called.
+extern int tv_profile_on;
+static inline uint64_t tv_prof_time(void) { return tv_profile_on ? tv_time_us() : 0; }
+#define TV_PROF(id, stmt) do { uint64_t tv_t0_ = tv_prof_time(); stmt; tv_prof[id] += tv_prof_time() - tv_t0_; } while (0)
 
 // ---------------------------------------------------------------- internals shared with the DSP file
 void tv_vocoder_stream(const float *harmonic, const float *noise_params, const float *f0, const float *noise,

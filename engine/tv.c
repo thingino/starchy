@@ -250,11 +250,12 @@ void tv_model_free(tv_model *m) {
 // ---------------------------------------------------------------- profiling
 const tv_attn_ops *tv_attn_fast;
 uint64_t tv_prof[TV_P_COUNT];
+int tv_profile_on;
 static const char *const prof_names[TV_P_COUNT] = {"matmul (int8)", "matmul epilogue", "attention pass 1 (cpu)",
     "softmax", "attention pass 2 (cpu)",
     "layernorm", "depthwise conv", "quantize", "gelu table", "rotary", "vocoder cepstrum", "vocoder stft filter",
     "vocoder sources"};
-void tv_profile_reset(void) { memset(tv_prof, 0, sizeof tv_prof); }
+void tv_profile_reset(void) { memset(tv_prof, 0, sizeof tv_prof); tv_profile_on = 1; }   // asking for a profile starts the clock calls
 void tv_profile_report(void) {
     uint64_t total = 0;
     for (int i = 0; i < TV_P_COUNT; i++) total += tv_prof[i];
@@ -418,7 +419,7 @@ static void dbg(ctx *c, const char *name, int dtype, const void *data, int rows,
 
 
 static void quantize(const float *x, int n, float scale, int8_t *q) {
-    uint64_t t0 = tv_time_us();
+    uint64_t t0 = tv_prof_time();
     const float inv = 1.0f / scale;
     int i = 0;
 #ifdef TV_MXU2
@@ -426,7 +427,7 @@ static void quantize(const float *x, int n, float scale, int8_t *q) {
     i = n & ~15;
 #endif
     for (; i < n; i++) q[i] = tv_quant(x[i], inv);
-    tv_prof[TV_P_QUANT] += tv_time_us() - t0;
+    tv_prof[TV_P_QUANT] += tv_prof_time() - t0;
 }
 
 // y = dequantized matmul + bias (float output).
@@ -450,7 +451,7 @@ static void linear_q8(ctx *c, const tv_linear *L, const int8_t *x, int T, int8_t
 
 // LayerNorm straight to int8 codes (same arithmetic as layer_norm followed by quantize).
 static void layer_norm_q8(const float *x, int T, int C, const float *w, const float *b, float scale, int8_t *q) {
-    uint64_t t0 = tv_time_us();
+    uint64_t t0 = tv_prof_time();
     const float qinv = 1.0f / scale;
     int t = 0;
 #ifdef TV_MXU2
@@ -477,11 +478,11 @@ static void layer_norm_q8(const float *x, int T, int C, const float *w, const fl
             qt[i] = tv_quant(y, qinv);
         }
     }
-    tv_prof[TV_P_NORM] += tv_time_us() - t0;
+    tv_prof[TV_P_NORM] += tv_prof_time() - t0;
 }
 
 static void layer_norm(const float *x, int T, int C, const float *w, const float *b, float *y) {
-    uint64_t t0 = tv_time_us();
+    uint64_t t0 = tv_prof_time();
     int t = 0;
 #ifdef TV_MXU2
     for (; C % 16 == 0 && t + 4 <= T; t += 4) {
@@ -504,7 +505,7 @@ static void layer_norm(const float *x, int T, int C, const float *w, const float
         float inv = 1.0f / sqrtf(var / C + 1e-5f);
         for (int i = 0; i < C; i++) yt[i] = (xt[i] - mean) * inv * w[i] + b[i];
     }
-    tv_prof[TV_P_NORM] += tv_time_us() - t0;
+    tv_prof[TV_P_NORM] += tv_prof_time() - t0;
 }
 
 static void windows3(const float *x, int T, int C, float *y) {
@@ -667,7 +668,7 @@ static void attn_run(void *arg) {
     for (int h = j->h0; h < j->h1; h++) {
         const int8_t *kh = s->kh + (size_t)h * T * TV_HEAD_DIM;
         const int8_t *vt = s->vt + (size_t)h * s->nchunks * TV_HEAD_DIM * TV_KCH;
-        uint64_t t0 = tv_time_us();
+        uint64_t t0 = tv_prof_time();
         for (int r = 0; r < j->qn; r++) mx[r] = INT32_MIN;
         for (int c = 0; c < s->nchunks; c++) {
             int k0 = c * TV_KCH, kn = T - k0 < TV_KCH ? T - k0 : TV_KCH;
@@ -678,7 +679,7 @@ static void attn_run(void *arg) {
                 mx[r] = m;
             }
         }
-        uint64_t t1 = tv_time_us();
+        uint64_t t1 = tv_prof_time();
         memset(acc, 0, (size_t)j->qn * TV_HEAD_DIM * sizeof(int32_t));
         memset(sum, 0, sizeof sum);
         for (int c = 0; c < s->nchunks; c++) {
@@ -706,7 +707,7 @@ static void attn_run(void *arg) {
             for (int d = 0; d < TV_HEAD_DIM; d++)
                 s->y[(size_t)(j->q0 - j->t0 + r) * TV_C + h * TV_HEAD_DIM + d] = (float)ar[d] * (b->s_v / (float)sum[r]);
         }
-        j->t_qk += t1 - t0; j->t_pv += tv_time_us() - t1;
+        j->t_qk += t1 - t0; j->t_pv += tv_prof_time() - t1;
     }
 }
 
@@ -720,7 +721,7 @@ static void block_forward(ctx *c, const tv_block *b, const char *prefix, float *
         layer_norm_q8(x + (size_t)t0 * TV_C, rows, TV_C, b->norm1_w, b->norm1_b, b->s_ln1, s->i8);
         snprintf(name, sizeof name, "%s.ln1", prefix); dbg_tile(c, &s->d_ln1, name, TV_I8, s->i8, t0, rows, TV_C, T);
         linear_f(c, &b->qkv, s->i8, rows, s->acc, s->qkv);
-        uint64_t t_rope = tv_time_us();
+        uint64_t t_rope = tv_prof_time();
         const float *cos_t = s->cos_t + (size_t)t0 * half, *sin_t = s->sin_t + (size_t)t0 * half;
         for (int r = 0; r < rows; r++) {
             float *row = s->qkv + (size_t)r * 3 * TV_C;
@@ -740,7 +741,7 @@ static void block_forward(ctx *c, const tv_block *b, const char *prefix, float *
                     }
                 }
         }
-        tv_prof[TV_P_ROPE] += tv_time_us() - t_rope;
+        tv_prof[TV_P_ROPE] += tv_prof_time() - t_rope;
         int8_t kq[TV_C_MAX], vq[TV_C_MAX];
         for (int r = 0; r < rows; r++) {
             const float *row = s->qkv + (size_t)r * 3 * TV_C;
@@ -781,7 +782,7 @@ static void block_forward(ctx *c, const tv_block *b, const char *prefix, float *
         if (t0 > 0) memcpy(s->ln2, carry, sizeof carry);
         layer_norm(x + (size_t)t0 * TV_C, last - t0, TV_C, b->norm2_w, b->norm2_b, s->ln2 + 3 * TV_C);
         if (t0 + rows < T) memcpy(carry, s->ln2 + (size_t)rows * TV_C, sizeof carry);  // positions t0+rows-3 ..
-        uint64_t t_dw = tv_time_us();
+        uint64_t t_dw = tv_prof_time();
         const float dw_inv = 1.0f / b->s_dw;
         for (int r = 0; r < rows; r++) {
 #ifdef TV_MXU2
@@ -799,7 +800,7 @@ static void block_forward(ctx *c, const tv_block *b, const char *prefix, float *
                 s->i8[(size_t)r * TV_C + ch] = tv_quant(v, dw_inv);
             }
         }
-        tv_prof[TV_P_DW] += tv_time_us() - t_dw;
+        tv_prof[TV_P_DW] += tv_prof_time() - t_dw;
         snprintf(name, sizeof name, "%s.dw", prefix); dbg_tile(c, &s->d_dw, name, TV_I8, s->i8, t0, rows, TV_C, T);
         int8_t *g = s->g8;
         if (c->opt->debug) {        // unfused, so the pre-activation codes can be checked too

@@ -1,7 +1,8 @@
 // Host runner: synthesize the test vector with the C engine and compare every
 // intermediate tensor with the golden model's dump.
 //   tvhost tvoca.bin test0.bin out.wav [--force-durations] [--quiet] [--bench]
-// --bench times the production path (no debug hook, fused epilogues) and compares nothing.
+// --bench times the production path (no debug hook, fused epilogues, no profile clock calls) and
+// compares nothing; --profile adds the per-category profile to it.
 #include "../tv.h"
 #include <math.h>
 #include <stdio.h>
@@ -128,7 +129,7 @@ int main(int argc, char **argv) {
     if (argc < 4) { fprintf(stderr, "usage: %s tvoca.bin test.bin out.wav [--force-durations] [--quiet]\n", argv[0]); return 2; }
     int force = 0, quiet = 0;
     const char *dump = NULL;
-    int vocoder_only = 0, twice = 0, bench = 0;
+    int vocoder_only = 0, twice = 0, bench = 0, profile = 0;
     for (int i = 4; i < argc; i++) {
         if (!strcmp(argv[i], "--force-durations")) force = 1;
         else if (!strcmp(argv[i], "--quiet")) quiet = 1;
@@ -136,6 +137,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--vocoder-only")) vocoder_only = 1;
         else if (!strcmp(argv[i], "--twice")) twice = 1;
         else if (!strcmp(argv[i], "--bench")) bench = 1;
+        else if (!strcmp(argv[i], "--profile")) profile = 1;
     }
     size_t msize, tsize;
     void *mdata = read_file(argv[1], &msize), *tdata = read_file(argv[2], &tsize);
@@ -165,7 +167,7 @@ int main(int argc, char **argv) {
         return 0;
     }
     tv_result r;
-    tv_profile_reset();
+    if (!bench || profile) tv_profile_reset();
     clock_t t0 = clock();
     uint64_t w0 = tv_time_us();
     int rc = tv_synthesize(&model, ids, stress, n, *voice, &opt, &r);
@@ -189,7 +191,7 @@ int main(int argc, char **argv) {
             free(r2.audio); free(r2.durations);
         }
     }
-    tv_profile_report();
+    if (tv_profile_on) tv_profile_report();
     if (dump && c.prosody && c.audio) {
         const char *names[] = {"prosody", "audio"};
         float *data[] = {c.prosody, c.audio};

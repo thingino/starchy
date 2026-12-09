@@ -737,9 +737,9 @@ static void attn_run(void *p, const int8_t *q, int rows, const uint8_t *lut, int
             float *yh = y + (size_t)r0 * C + h * hd;
 #ifdef TV_MXU2
             if (hd == 32) {
-                uint64_t t0 = tv_time_us();
+                uint64_t t0 = tv_prof_time();
                 attn_max_mxu2(a, h, qt, C, n, mx);
-                uint64_t t1 = tv_time_us();
+                uint64_t t1 = tv_prof_time();
                 attn_pv_mxu2(a, h, qt, C, n, mx, lut, lim, acc, wts, sum);
 #ifdef TV_KERNEL_CHECK
                 {
@@ -755,17 +755,17 @@ static void attn_run(void *p, const int8_t *q, int rows, const uint8_t *lut, int
 #endif
                 for (int r = 0; r < n; r++) f[r] = s_v / (float)sum[r];
                 attn_scale_mxu2(acc, f, n, yh, C);
-                uint64_t t2 = tv_time_us();
+                uint64_t t2 = tv_prof_time();
                 tv_prof[TV_P_ATTN_DOT] += t1 - t0;
                 tv_prof[TV_P_ATTN_PV] += t2 - t1;
                 continue;
             }
 #endif
-            uint64_t t0 = tv_time_us();
+            uint64_t t0 = tv_prof_time();
             attn_head_c(a, h, qt, C, n, lut, lim, acc, hd, sum);
             for (int r = 0; r < n; r++)
                 for (int d = 0; d < hd; d++) yh[(size_t)r * C + d] = (float)acc[(size_t)r * hd + d] * (s_v / (float)sum[r]);
-            tv_prof[TV_P_ATTN_PV] += tv_time_us() - t0;
+            tv_prof[TV_P_ATTN_PV] += tv_prof_time() - t0;
         }
     }
     tv_free(acc);

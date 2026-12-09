@@ -682,18 +682,18 @@ static void response(branch *b, const sources *src, int j) {
 // Process the next frame; appends the samples that became final to the fifo.
 static void branch_step(branch *b, sources *src) {
     const int fft_n = b->fft, hop = b->hop, m = b->m;
-    uint64_t t0 = tv_time_us();
+    uint64_t t0 = tv_prof_time();
     if (m == 0) {
         fill_sources(b, src, b->win, fft_n);
     } else {
         memmove(b->win, b->win + hop, (fft_n - hop) * sizeof(float));
         fill_sources(b, src, b->win + fft_n - hop, hop);
     }
-    tv_prof[TV_P_VOC_PULSE] += tv_time_us() - t0;
-    t0 = tv_time_us();
+    tv_prof[TV_P_VOC_PULSE] += tv_prof_time() - t0;
+    t0 = tv_prof_time();
     response(b, src, m);
-    tv_prof[TV_P_VOC_CEP] += tv_time_us() - t0;
-    t0 = tv_time_us();
+    tv_prof[TV_P_VOC_CEP] += tv_prof_time() - t0;
+    t0 = tv_prof_time();
     int i0 = 0, k0 = 0;
 #ifdef TV_MXU2
     for (; i0 < fft_n; i0 += 4) VST(b->seg + i0, VMUL(VLD(b->win + i0), VLD(b->window + i0)));
@@ -735,7 +735,7 @@ static void branch_step(branch *b, sources *src) {
     memset(b->ola + fft_n - hop, 0, hop * sizeof(float));
     memset(b->env + fft_n - hop, 0, hop * sizeof(float));
     b->m++;
-    tv_prof[TV_P_VOC_SHAPE] += tv_time_us() - t0;
+    tv_prof[TV_P_VOC_SHAPE] += tv_prof_time() - t0;
 }
 
 typedef struct {
