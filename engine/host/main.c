@@ -191,6 +191,9 @@ int main(int argc, char **argv) {
             free(r2.audio); free(r2.durations);
         }
     }
+#ifndef TV_MXU2
+    { extern long nz_total, nz_rows; if (nz_rows) printf("  mean non-zero attention weights per query: %.1f\n", (double)nz_total / nz_rows); }
+#endif
     if (tv_profile_on) tv_profile_report();
     if (dump && c.prosody && c.audio) {
         const char *names[] = {"prosody", "audio"};

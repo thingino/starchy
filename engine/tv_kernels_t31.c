@@ -75,6 +75,14 @@ int tv_linear_prepare(tv_linear *L) {
         for (int k = 0; k < K; k++) wi[(size_t)(n / 4) * 4 * K + (k / 16) * 64 + (n % 4) * 16 + k % 16] = w[(size_t)n * K + k];
     tv_free(w);
     B->w = wi;
+#else
+    if (K > 1024) return -1;        // the float sums below are exact only up to K = 1024
+    // plain C: 4 rows interleaved per k, [N4/4][K][4], so the 4x4 kernel reads one stream
+    int8_t *wi = tv_alloc((size_t)N4 * K);
+    for (int n = 0; n < N4; n++)
+        for (int k = 0; k < K; k++) wi[(size_t)(n / 4) * 4 * K + (size_t)k * 4 + n % 4] = w[(size_t)n * K + k];
+    tv_free(w);
+    B->w = wi;
 #endif
     L->backend = B;
     return 0;
@@ -442,16 +450,60 @@ static int32_t dot1(const int8_t *x, const int8_t *w, int K) {
     return s;
 }
 
+// Plain C (T21/T23: no SIMD). The XBurst1's integer multiply costs 4-7 cycles per
+// multiply-add while madd.s sustains about 3, so the int8 products are summed in float: every
+// product of two int8 is exact and every sum stays below 2^24 (K <= 640: 640 * 127 * 128 < 2^24),
+// so the float sums are the exact integers, fused multiply-add or not.
+#define MM_TCHUNK 128               // rows converted to float at a time (128 x 640 x 4 = 320 KB at most)
+#define MM_WBLOCK 2048              // weights converted per block: 8 KB of floats stays in L1
+
+static inline void mm4x4_f(const float *x0, const float *x1, const float *x2, const float *x3, const float *w, int K,
+                           float *a) {
+    float a00 = 0, a01 = 0, a02 = 0, a03 = 0, a10 = 0, a11 = 0, a12 = 0, a13 = 0;
+    float a20 = 0, a21 = 0, a22 = 0, a23 = 0, a30 = 0, a31 = 0, a32 = 0, a33 = 0;
+    for (int k = 0; k < K; k++, w += 4) {
+        const float r0 = w[0], r1 = w[1], r2 = w[2], r3 = w[3];
+        float p = x0[k];
+        a00 += p * r0; a01 += p * r1; a02 += p * r2; a03 += p * r3;
+        p = x1[k];
+        a10 += p * r0; a11 += p * r1; a12 += p * r2; a13 += p * r3;
+        p = x2[k];
+        a20 += p * r0; a21 += p * r1; a22 += p * r2; a23 += p * r3;
+        p = x3[k];
+        a30 += p * r0; a31 += p * r1; a32 += p * r2; a33 += p * r3;
+    }
+    a[0] = a00; a[1] = a01; a[2] = a02; a[3] = a03; a[4] = a10; a[5] = a11; a[6] = a12; a[7] = a13;
+    a[8] = a20; a[9] = a21; a[10] = a22; a[11] = a23; a[12] = a30; a[13] = a31; a[14] = a32; a[15] = a33;
+}
+
 long tv_linear_run(const tv_linear *L, const int8_t *x, int T, void *out, const tv_epilogue *e) {
     const t31_linear *B = L->backend;
-    const int K = L->K, N = L->N;
-    int32_t acc[4];
-    for (int t = 0; t < T; t++)
-        for (int n = 0; n < N; n += 4) {
-            dot_1x4(x + (size_t)t * K, B->w + (size_t)n * K, K, acc);
-            for (int j = 0; j < 4 && n + j < N; j++)
-                tv_epilogue_put(e, out, (size_t)t * N + n + j, (float)acc[j] * B->scale[n + j] + L->bias[n + j]);
+    const int K = L->K, N = L->N, N4 = (N + 3) & ~3;
+    int Nb = (MM_WBLOCK / K) & ~3;
+    Nb = Nb < 4 ? 4 : Nb;
+    const int tc = T < MM_TCHUNK ? T : MM_TCHUNK;
+    float *xf = tv_alloc((size_t)tc * K * sizeof(float)), *wf = tv_alloc((size_t)Nb * K * sizeof(float)), a[16];
+    for (int t0 = 0; t0 < T; t0 += MM_TCHUNK) {
+        const int t1 = t0 + MM_TCHUNK < T ? t0 + MM_TCHUNK : T;
+        for (size_t i = 0; i < (size_t)(t1 - t0) * K; i++) xf[i] = x[(size_t)t0 * K + i];
+        for (int n0 = 0; n0 < N4; n0 += Nb) {
+            const int n1 = n0 + Nb < N4 ? n0 + Nb : N4;
+            const int8_t *wb = B->w + (size_t)n0 * K;
+            for (size_t i = 0; i < (size_t)(n1 - n0) * K; i++) wf[i] = wb[i];
+            for (int t = t0; t < t1; t += 4) {
+                const int rows = t1 - t < 4 ? t1 - t : 4;
+                const float *xr[4];
+                for (int r = 0; r < 4; r++) xr[r] = xf + (size_t)(t - t0 + (r < rows ? r : rows - 1)) * K;
+                for (int n = n0; n < n1; n += 4) {
+                    mm4x4_f(xr[0], xr[1], xr[2], xr[3], wf + (size_t)(n - n0) * K, K, a);
+                    for (int r = 0; r < rows; r++)
+                        for (int j = 0; j < 4 && n + j < N; j++)
+                            tv_epilogue_put(e, out, (size_t)(t + r) * N + n + j, (float)(int32_t)a[r * 4 + j] * B->scale[n + j] + L->bias[n + j]);
+                }
+            }
         }
+    }
+    tv_free(xf); tv_free(wf);
     return 0;
 }
 #endif
@@ -468,7 +520,12 @@ long tv_linear_run(const tv_linear *L, const int8_t *x, int T, void *out, const 
 
 typedef struct {
     int T, heads, hd, G;            // G groups allocated per head
-    int8_t *kp, *vp;
+    int8_t *kp, *vp;                // MXU2 layout (above)
+    float *kr, *vr;                 // plain C: [head][position][dim], as float (see attn_head_plain)
+    int32_t *sc;                    // plain C: scores of 4 queries [4][T]
+    int32_t *wv;                    // plain C: (position, weight) pairs of one query [T][2]
+    float *wf;                      // plain C: the same weights as float [T]
+    const float **vq;               // plain C: the value rows they weight [T]
     uint8_t kmax[TV_HEADS * TV_HEAD_DIM_MAX];   // largest |key| per head and dim over the positions put so far
 } t31_attn;
 
@@ -479,23 +536,43 @@ static void *attn_create(int T, int heads, int head_dim) {
     t31_attn *a = tv_alloc(sizeof *a);
     a->T = T, a->heads = heads, a->hd = head_dim;
     a->G = (((T + 3) / 4 + 3) & ~3) + 4;
+#ifdef TV_MXU2
     size_t size = (size_t)heads * a->G * head_dim * 4;
     a->kp = tv_alloc(size);
     a->vp = tv_alloc(size);
     memset(a->kp, 0, size);
     memset(a->vp, 0, size);
+    a->kr = a->vr = NULL; a->sc = a->wv = NULL; a->wf = NULL; a->vq = NULL;
+#else
+    size_t size = (size_t)heads * T * head_dim;
+    a->kr = tv_alloc(size * sizeof(float));
+    a->vr = tv_alloc(size * sizeof(float));
+    a->sc = tv_alloc((size_t)4 * T * sizeof(int32_t));
+    a->wv = tv_alloc((size_t)2 * T * sizeof(int32_t));
+    a->wf = tv_alloc((size_t)T * sizeof(float));
+    a->vq = tv_alloc((size_t)T * sizeof(float *));
+    a->kp = a->vp = NULL;
+#endif
     return a;
 }
 
 static void attn_destroy(void *p) {
     t31_attn *a = p;
-    tv_free(a->kp); tv_free(a->vp); tv_free(a);
+    tv_free(a->kp); tv_free(a->vp); tv_free(a->kr); tv_free(a->vr); tv_free(a->sc); tv_free(a->wv); tv_free(a->wf); tv_free((void *)a->vq); tv_free(a);
 }
 
 static void attn_put_kv(void *p, int t, const int8_t *k, const int8_t *v) {
     t31_attn *a = p;
     const int hd = a->hd;
     if (t == 0) memset(a->kmax, 0, sizeof a->kmax);     // a new set of keys
+#ifndef TV_MXU2
+    for (int h = 0; h < a->heads; h++)
+        for (int d = 0; d < hd; d++) {
+            a->kr[((size_t)h * a->T + t) * hd + d] = k[h * hd + d];
+            a->vr[((size_t)h * a->T + t) * hd + d] = v[h * hd + d];
+        }
+    return;
+#endif
     for (int h = 0; h < a->heads; h++) {
         size_t base = ((size_t)h * a->G + t / 4) * hd * 4;
         for (int d = 0; d < hd; d++) {
@@ -507,6 +584,7 @@ static void attn_put_kv(void *p, int t, const int8_t *k, const int8_t *v) {
     }
 }
 
+#ifdef TV_MXU2
 // Plain C over the same layout (any head_dim; the reference for the MXU2 kernels).
 static void attn_head_c(const t31_attn *a, int h, const int8_t *q, int q_stride, int rows, const uint8_t *lut, int lim,
                         int32_t *acc, int acc_stride, int32_t *sum) {
@@ -536,6 +614,94 @@ static void attn_head_c(const t31_attn *a, int h, const int8_t *q, int q_stride,
     }
     free(sc);
 }
+#else
+// Plain C (T21/T23, no SIMD). In float for the same reason as the matmul: a score sums
+// head_dim <= 64 products of two int8 (< 2^24), and a weighted sum is exact while its weights
+// (<= 127) times |v| (<= 128) total below 2^24, so with fewer than 1024 non-zero weights; a query
+// with more takes the integer loop. Scores of 4 queries x 2 positions per pass; the weighted sum
+// walks only the positions with a non-zero weight, 8 dims at a time.
+long nz_total, nz_rows;     // TEMP: mean non-zero weights per query
+static void attn_head_plain(const t31_attn *a, int h, const int8_t *q, int q_stride, int rows, const uint8_t *lut, int lim,
+                            int32_t *acc, int acc_stride, int32_t *sum) {
+    const int hd = a->hd, T = a->T;
+    const float *kh = a->kr + (size_t)h * T * hd, *vh = a->vr + (size_t)h * T * hd;
+    int32_t *sc = a->sc, *wv = a->wv;
+    float qf[4][TV_HEAD_DIM_MAX];
+    for (int r0 = 0; r0 < rows; r0 += 4) {
+        const int nq = rows - r0 < 4 ? rows - r0 : 4;
+        const uint64_t tq = tv_prof_time();
+        for (int i = 0; i < 4; i++)
+            for (int d = 0; d < hd; d++) qf[i][d] = q[(size_t)(r0 + (i < nq ? i : 0)) * q_stride + h * hd + d];
+        const float *q0 = qf[0], *q1 = qf[1], *q2 = qf[2], *q3 = qf[3];
+        int t = 0;
+        for (; t + 2 <= T; t += 2) {
+            const float *k0 = kh + (size_t)t * hd, *k1 = k0 + hd;
+            float s00 = 0, s01 = 0, s10 = 0, s11 = 0, s20 = 0, s21 = 0, s30 = 0, s31 = 0;
+            for (int d = 0; d < hd; d++) {
+                const float c0 = k0[d], c1 = k1[d];
+                float v = q0[d];
+                s00 += v * c0; s01 += v * c1;
+                v = q1[d]; s10 += v * c0; s11 += v * c1;
+                v = q2[d]; s20 += v * c0; s21 += v * c1;
+                v = q3[d]; s30 += v * c0; s31 += v * c1;
+            }
+            sc[t] = (int32_t)s00; sc[t + 1] = (int32_t)s01; sc[T + t] = (int32_t)s10; sc[T + t + 1] = (int32_t)s11;
+            sc[2 * T + t] = (int32_t)s20; sc[2 * T + t + 1] = (int32_t)s21; sc[3 * T + t] = (int32_t)s30; sc[3 * T + t + 1] = (int32_t)s31;
+        }
+        for (; t < T; t++) {
+            const float *k0 = kh + (size_t)t * hd;
+            float s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+            for (int d = 0; d < hd; d++) { s0 += q0[d] * k0[d]; s1 += q1[d] * k0[d]; s2 += q2[d] * k0[d]; s3 += q3[d] * k0[d]; }
+            sc[t] = (int32_t)s0; sc[T + t] = (int32_t)s1; sc[2 * T + t] = (int32_t)s2; sc[3 * T + t] = (int32_t)s3;
+        }
+        const uint64_t tp = tv_prof_time();
+        tv_prof[TV_P_ATTN_DOT] += tp - tq;
+        for (int i = 0; i < nq; i++) {
+            const int32_t *si = sc + (size_t)i * T;
+            int32_t m = INT32_MIN, total = 0;
+            for (int u = 0; u < T; u++) if (si[u] > m) m = si[u];
+            int nz = 0;
+            float *wf = a->wf;
+            const float **vq = a->vq;
+            for (int u = 0; u < T; u++) {
+                const uint32_t gap = (uint32_t)(m - si[u]);
+                if (gap < (uint32_t)lim && lut[gap]) {
+                    wv[2 * nz] = u; wv[2 * nz + 1] = lut[gap]; wf[nz] = (float)lut[gap]; vq[nz] = vh + (size_t)u * hd;
+                    total += lut[gap]; nz++;
+                }
+            }
+            int32_t *ar = acc + (size_t)(r0 + i) * acc_stride;
+            if (nz < 1024) {
+                for (int d0 = 0; d0 < hd; d0 += 16) {
+                    float b0 = 0, b1 = 0, b2 = 0, b3 = 0, b4 = 0, b5 = 0, b6 = 0, b7 = 0;
+                    float b8 = 0, b9 = 0, b10 = 0, b11 = 0, b12 = 0, b13 = 0, b14 = 0, b15 = 0;
+                    for (int j = 0; j < nz; j++) {
+                        const float *vg = vq[j] + d0, w = wf[j];
+                        b0 += w * vg[0]; b1 += w * vg[1]; b2 += w * vg[2]; b3 += w * vg[3];
+                        b4 += w * vg[4]; b5 += w * vg[5]; b6 += w * vg[6]; b7 += w * vg[7];
+                        b8 += w * vg[8]; b9 += w * vg[9]; b10 += w * vg[10]; b11 += w * vg[11];
+                        b12 += w * vg[12]; b13 += w * vg[13]; b14 += w * vg[14]; b15 += w * vg[15];
+                    }
+                    int32_t *o = ar + d0;
+                    o[0] = (int32_t)b0; o[1] = (int32_t)b1; o[2] = (int32_t)b2; o[3] = (int32_t)b3;
+                    o[4] = (int32_t)b4; o[5] = (int32_t)b5; o[6] = (int32_t)b6; o[7] = (int32_t)b7;
+                    o[8] = (int32_t)b8; o[9] = (int32_t)b9; o[10] = (int32_t)b10; o[11] = (int32_t)b11;
+                    o[12] = (int32_t)b12; o[13] = (int32_t)b13; o[14] = (int32_t)b14; o[15] = (int32_t)b15;
+                }
+            } else {
+                for (int d = 0; d < hd; d++) {
+                    int32_t b = 0;
+                    for (int j = 0; j < nz; j++) b += wv[2 * j + 1] * (int32_t)vq[j][d];
+                    ar[d] = b;
+                }
+            }
+            sum[r0 + i] = total;
+            nz_total += nz; nz_rows++;
+        }
+        tv_prof[TV_P_ATTN_PV] += tv_prof_time() - tp;
+    }
+}
+#endif
 
 #ifdef TV_MXU2
 #define DPW __builtin_mxu2_dotps_w
@@ -826,7 +992,12 @@ static void attn_run(void *p, const int8_t *q, int rows, const uint8_t *lut, int
             }
 #endif
             uint64_t t0 = tv_prof_time();
+#ifdef TV_MXU2
             attn_head_c(a, h, qt, C, n, lut, lim, acc, hd, sum);
+#else
+            attn_head_plain(a, h, qt, C, n, lut, lim, acc, hd, sum);
+            t0 = tv_prof_time();
+#endif
             for (int r = 0; r < n; r++)
                 for (int d = 0; d < hd; d++) yh[(size_t)r * C + d] = (float)acc[(size_t)r * hd + d] * (s_v / (float)sum[r]);
             tv_prof[TV_P_ATTN_PV] += tv_prof_time() - t0;
