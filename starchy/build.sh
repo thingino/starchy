@@ -16,7 +16,7 @@ OPT=${OPT:--O2}
 case $target in
 host) cc=${CC:-gcc}; engine_flags=""; link="" ;;
 t31) cc=$TC/mipsel-linux-gcc; engine_flags="-mmxu2 -DTV_MXU2"; link="-static" ;;
-mips) cc=$TC/mipsel-linux-gcc; engine_flags=""; link="-static" ;;
+mips) cc=$TC/mipsel-linux-gcc; engine_flags="-funroll-loops"; link="-static" ;;   # unrolling: -10% on a T23, same output
 *) echo "unknown target $target"; exit 2 ;;
 esac
 obj=$out.obj; mkdir -p "$obj"

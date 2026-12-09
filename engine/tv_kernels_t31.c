@@ -454,8 +454,12 @@ static int32_t dot1(const int8_t *x, const int8_t *w, int K) {
 // multiply-add while madd.s sustains about 3, so the int8 products are summed in float: every
 // product of two int8 is exact and every sum stays below 2^24 (K <= 640: 640 * 127 * 128 < 2^24),
 // so the float sums are the exact integers, fused multiply-add or not.
+#ifndef MM_TCHUNK
 #define MM_TCHUNK 128               // rows converted to float at a time (128 x 640 x 4 = 320 KB at most)
+#endif
+#ifndef MM_WBLOCK
 #define MM_WBLOCK 2048              // weights converted per block: 8 KB of floats stays in L1
+#endif
 
 static inline void mm4x4_f(const float *x0, const float *x1, const float *x2, const float *x3, const float *w, int K,
                            float *a) {
@@ -521,11 +525,8 @@ long tv_linear_run(const tv_linear *L, const int8_t *x, int T, void *out, const 
 typedef struct {
     int T, heads, hd, G;            // G groups allocated per head
     int8_t *kp, *vp;                // MXU2 layout (above)
-    float *kr, *vr;                 // plain C: [head][position][dim], as float (see attn_head_plain)
-    int32_t *sc;                    // plain C: scores of 4 queries [4][T]
-    int32_t *wv;                    // plain C: (position, weight) pairs of one query [T][2]
-    float *wf;                      // plain C: the same weights as float [T]
-    const float **vq;               // plain C: the value rows they weight [T]
+    int8_t *kr, *vr;                // plain C: [head][position][dim]
+    int32_t *sc;                    // plain C: scores of a call's queries [ATT_TILE][T]
     uint8_t kmax[TV_HEADS * TV_HEAD_DIM_MAX];   // largest |key| per head and dim over the positions put so far
 } t31_attn;
 
@@ -542,15 +543,12 @@ static void *attn_create(int T, int heads, int head_dim) {
     a->vp = tv_alloc(size);
     memset(a->kp, 0, size);
     memset(a->vp, 0, size);
-    a->kr = a->vr = NULL; a->sc = a->wv = NULL; a->wf = NULL; a->vq = NULL;
+    a->kr = a->vr = NULL; a->sc = NULL;
 #else
     size_t size = (size_t)heads * T * head_dim;
-    a->kr = tv_alloc(size * sizeof(float));
-    a->vr = tv_alloc(size * sizeof(float));
-    a->sc = tv_alloc((size_t)4 * T * sizeof(int32_t));
-    a->wv = tv_alloc((size_t)2 * T * sizeof(int32_t));
-    a->wf = tv_alloc((size_t)T * sizeof(float));
-    a->vq = tv_alloc((size_t)T * sizeof(float *));
+    a->kr = tv_alloc(size);
+    a->vr = tv_alloc(size);
+    a->sc = tv_alloc((size_t)ATT_TILE * T * sizeof(int32_t));
     a->kp = a->vp = NULL;
 #endif
     return a;
@@ -558,7 +556,7 @@ static void *attn_create(int T, int heads, int head_dim) {
 
 static void attn_destroy(void *p) {
     t31_attn *a = p;
-    tv_free(a->kp); tv_free(a->vp); tv_free(a->kr); tv_free(a->vr); tv_free(a->sc); tv_free(a->wv); tv_free(a->wf); tv_free((void *)a->vq); tv_free(a);
+    tv_free(a->kp); tv_free(a->vp); tv_free(a->kr); tv_free(a->vr); tv_free(a->sc); tv_free(a);
 }
 
 static void attn_put_kv(void *p, int t, const int8_t *k, const int8_t *v) {
@@ -566,11 +564,10 @@ static void attn_put_kv(void *p, int t, const int8_t *k, const int8_t *v) {
     const int hd = a->hd;
     if (t == 0) memset(a->kmax, 0, sizeof a->kmax);     // a new set of keys
 #ifndef TV_MXU2
-    for (int h = 0; h < a->heads; h++)
-        for (int d = 0; d < hd; d++) {
-            a->kr[((size_t)h * a->T + t) * hd + d] = k[h * hd + d];
-            a->vr[((size_t)h * a->T + t) * hd + d] = v[h * hd + d];
-        }
+    for (int h = 0; h < a->heads; h++) {
+        memcpy(a->kr + ((size_t)h * a->T + t) * hd, k + h * hd, hd);
+        memcpy(a->vr + ((size_t)h * a->T + t) * hd, v + h * hd, hd);
+    }
     return;
 #endif
     for (int h = 0; h < a->heads; h++) {
@@ -618,88 +615,118 @@ static void attn_head_c(const t31_attn *a, int h, const int8_t *q, int q_stride,
 // Plain C (T21/T23, no SIMD). In float for the same reason as the matmul: a score sums
 // head_dim <= 64 products of two int8 (< 2^24), and a weighted sum is exact while its weights
 // (<= 127) times |v| (<= 128) total below 2^24, so with fewer than 1024 non-zero weights; a query
-// with more takes the integer loop. Scores of 4 queries x 2 positions per pass; the weighted sum
-// walks only the positions with a non-zero weight, 8 dims at a time.
-long nz_total, nz_rows;     // TEMP: mean non-zero weights per query
+// with more takes an integer loop. Keys and values stay int8 (16 KB a head at 513 frames: as float
+// they spill the 16 KB L1 and the 64 KB L2) and are converted to float a tile of positions at a
+// time, each tile used by all the call's queries while it is in L1.
+#define ATT_PT 32                   // positions per tile: 4 KB of floats at head_dim 32
+long nz_total, nz_rows;             // tvhost prints the mean non-zero weights per query
+
 static void attn_head_plain(const t31_attn *a, int h, const int8_t *q, int q_stride, int rows, const uint8_t *lut, int lim,
                             int32_t *acc, int acc_stride, int32_t *sum) {
     const int hd = a->hd, T = a->T;
-    const float *kh = a->kr + (size_t)h * T * hd, *vh = a->vr + (size_t)h * T * hd;
-    int32_t *sc = a->sc, *wv = a->wv;
-    float qf[4][TV_HEAD_DIM_MAX];
-    for (int r0 = 0; r0 < rows; r0 += 4) {
-        const int nq = rows - r0 < 4 ? rows - r0 : 4;
-        const uint64_t tq = tv_prof_time();
-        for (int i = 0; i < 4; i++)
-            for (int d = 0; d < hd; d++) qf[i][d] = q[(size_t)(r0 + (i < nq ? i : 0)) * q_stride + h * hd + d];
-        const float *q0 = qf[0], *q1 = qf[1], *q2 = qf[2], *q3 = qf[3];
-        int t = 0;
-        for (; t + 2 <= T; t += 2) {
-            const float *k0 = kh + (size_t)t * hd, *k1 = k0 + hd;
-            float s00 = 0, s01 = 0, s10 = 0, s11 = 0, s20 = 0, s21 = 0, s30 = 0, s31 = 0;
-            for (int d = 0; d < hd; d++) {
-                const float c0 = k0[d], c1 = k1[d];
-                float v = q0[d];
-                s00 += v * c0; s01 += v * c1;
-                v = q1[d]; s10 += v * c0; s11 += v * c1;
-                v = q2[d]; s20 += v * c0; s21 += v * c1;
-                v = q3[d]; s30 += v * c0; s31 += v * c1;
-            }
-            sc[t] = (int32_t)s00; sc[t + 1] = (int32_t)s01; sc[T + t] = (int32_t)s10; sc[T + t + 1] = (int32_t)s11;
-            sc[2 * T + t] = (int32_t)s20; sc[2 * T + t + 1] = (int32_t)s21; sc[3 * T + t] = (int32_t)s30; sc[3 * T + t + 1] = (int32_t)s31;
-        }
-        for (; t < T; t++) {
-            const float *k0 = kh + (size_t)t * hd;
-            float s0 = 0, s1 = 0, s2 = 0, s3 = 0;
-            for (int d = 0; d < hd; d++) { s0 += q0[d] * k0[d]; s1 += q1[d] * k0[d]; s2 += q2[d] * k0[d]; s3 += q3[d] * k0[d]; }
-            sc[t] = (int32_t)s0; sc[T + t] = (int32_t)s1; sc[2 * T + t] = (int32_t)s2; sc[3 * T + t] = (int32_t)s3;
-        }
-        const uint64_t tp = tv_prof_time();
-        tv_prof[TV_P_ATTN_DOT] += tp - tq;
-        for (int i = 0; i < nq; i++) {
-            const int32_t *si = sc + (size_t)i * T;
-            int32_t m = INT32_MIN, total = 0;
-            for (int u = 0; u < T; u++) if (si[u] > m) m = si[u];
-            int nz = 0;
-            float *wf = a->wf;
-            const float **vq = a->vq;
-            for (int u = 0; u < T; u++) {
-                const uint32_t gap = (uint32_t)(m - si[u]);
-                if (gap < (uint32_t)lim && lut[gap]) {
-                    wv[2 * nz] = u; wv[2 * nz + 1] = lut[gap]; wf[nz] = (float)lut[gap]; vq[nz] = vh + (size_t)u * hd;
-                    total += lut[gap]; nz++;
-                }
-            }
-            int32_t *ar = acc + (size_t)(r0 + i) * acc_stride;
-            if (nz < 1024) {
-                for (int d0 = 0; d0 < hd; d0 += 16) {
-                    float b0 = 0, b1 = 0, b2 = 0, b3 = 0, b4 = 0, b5 = 0, b6 = 0, b7 = 0;
-                    float b8 = 0, b9 = 0, b10 = 0, b11 = 0, b12 = 0, b13 = 0, b14 = 0, b15 = 0;
-                    for (int j = 0; j < nz; j++) {
-                        const float *vg = vq[j] + d0, w = wf[j];
-                        b0 += w * vg[0]; b1 += w * vg[1]; b2 += w * vg[2]; b3 += w * vg[3];
-                        b4 += w * vg[4]; b5 += w * vg[5]; b6 += w * vg[6]; b7 += w * vg[7];
-                        b8 += w * vg[8]; b9 += w * vg[9]; b10 += w * vg[10]; b11 += w * vg[11];
-                        b12 += w * vg[12]; b13 += w * vg[13]; b14 += w * vg[14]; b15 += w * vg[15];
-                    }
-                    int32_t *o = ar + d0;
-                    o[0] = (int32_t)b0; o[1] = (int32_t)b1; o[2] = (int32_t)b2; o[3] = (int32_t)b3;
-                    o[4] = (int32_t)b4; o[5] = (int32_t)b5; o[6] = (int32_t)b6; o[7] = (int32_t)b7;
-                    o[8] = (int32_t)b8; o[9] = (int32_t)b9; o[10] = (int32_t)b10; o[11] = (int32_t)b11;
-                    o[12] = (int32_t)b12; o[13] = (int32_t)b13; o[14] = (int32_t)b14; o[15] = (int32_t)b15;
-                }
-            } else {
+    const int8_t *kh = a->kr + (size_t)h * T * hd, *vh = a->vr + (size_t)h * T * hd;
+    int32_t *sc = a->sc;
+    float qf[ATT_TILE][TV_HEAD_DIM_MAX], tf[ATT_PT][TV_HEAD_DIM_MAX], ac[ATT_TILE][TV_HEAD_DIM_MAX];
+    int32_t mx[ATT_TILE], nz[ATT_TILE];
+    const uint64_t tq = tv_prof_time();
+    for (int r = 0; r < rows; r++)
+        for (int d = 0; d < hd; d++) qf[r][d] = q[(size_t)r * q_stride + h * hd + d];
+    // scores: 4 queries x 2 positions per inner step
+    for (int u0 = 0; u0 < T; u0 += ATT_PT) {
+        const int un = T - u0 < ATT_PT ? T - u0 : ATT_PT;
+        for (int u = 0; u < un; u++)
+            for (int d = 0; d < hd; d++) tf[u][d] = kh[(size_t)(u0 + u) * hd + d];
+        for (int r0 = 0; r0 < rows; r0 += 4) {
+            const int nq = rows - r0 < 4 ? rows - r0 : 4;
+            const float *q0 = qf[r0], *q1 = qf[r0 + (nq > 1)], *q2 = qf[r0 + (nq > 2) * 2], *q3 = qf[r0 + (nq > 3) * 3];
+            int32_t *o0 = sc + (size_t)r0 * T + u0, *o1 = sc + (size_t)(r0 + (nq > 1)) * T + u0;
+            int32_t *o2 = sc + (size_t)(r0 + (nq > 2) * 2) * T + u0, *o3 = sc + (size_t)(r0 + (nq > 3) * 3) * T + u0;
+            int u = 0;
+            for (; u + 2 <= un; u += 2) {
+                const float *k0 = tf[u], *k1 = tf[u + 1];
+                float s00 = 0, s01 = 0, s10 = 0, s11 = 0, s20 = 0, s21 = 0, s30 = 0, s31 = 0;
                 for (int d = 0; d < hd; d++) {
-                    int32_t b = 0;
-                    for (int j = 0; j < nz; j++) b += wv[2 * j + 1] * (int32_t)vq[j][d];
-                    ar[d] = b;
+                    const float c0 = k0[d], c1 = k1[d];
+                    float v = q0[d];
+                    s00 += v * c0; s01 += v * c1;
+                    v = q1[d]; s10 += v * c0; s11 += v * c1;
+                    v = q2[d]; s20 += v * c0; s21 += v * c1;
+                    v = q3[d]; s30 += v * c0; s31 += v * c1;
                 }
+                // a query repeated to fill the group writes the same values twice
+                o3[u] = (int32_t)s30; o3[u + 1] = (int32_t)s31; o2[u] = (int32_t)s20; o2[u + 1] = (int32_t)s21;
+                o1[u] = (int32_t)s10; o1[u + 1] = (int32_t)s11; o0[u] = (int32_t)s00; o0[u + 1] = (int32_t)s01;
             }
-            sum[r0 + i] = total;
-            nz_total += nz; nz_rows++;
+            for (; u < un; u++) {
+                const float *k0 = tf[u];
+                float s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+                for (int d = 0; d < hd; d++) { s0 += q0[d] * k0[d]; s1 += q1[d] * k0[d]; s2 += q2[d] * k0[d]; s3 += q3[d] * k0[d]; }
+                o3[u] = (int32_t)s3; o2[u] = (int32_t)s2; o1[u] = (int32_t)s1; o0[u] = (int32_t)s0;
+            }
         }
-        tv_prof[TV_P_ATTN_PV] += tv_prof_time() - tp;
     }
+    const uint64_t tp = tv_prof_time();
+    tv_prof[TV_P_ATTN_DOT] += tp - tq;
+    // max, weight totals and counts per query
+    for (int r = 0; r < rows; r++) {
+        const int32_t *si = sc + (size_t)r * T;
+        int32_t m = INT32_MIN, total = 0, n = 0;
+        for (int u = 0; u < T; u++) if (si[u] > m) m = si[u];
+        for (int u = 0; u < T; u++) {
+            const uint32_t gap = (uint32_t)(m - si[u]);
+            if (gap < (uint32_t)lim && lut[gap]) { total += lut[gap]; n++; }
+        }
+        mx[r] = m; nz[r] = n; sum[r] = total;
+        nz_total += n; nz_rows++;
+        for (int d = 0; d < hd; d++) ac[r][d] = 0;
+    }
+    // weighted sums, a tile of value rows at a time; per query the tile's non-zero weights, 16 dims per pass
+    for (int u0 = 0; u0 < T; u0 += ATT_PT) {
+        const int un = T - u0 < ATT_PT ? T - u0 : ATT_PT;
+        for (int u = 0; u < un; u++)
+            for (int d = 0; d < hd; d++) tf[u][d] = vh[(size_t)(u0 + u) * hd + d];
+        for (int r = 0; r < rows; r++) {
+            if (nz[r] >= 1024) continue;
+            const int32_t *si = sc + (size_t)r * T + u0, m = mx[r];
+            float wl[ATT_PT];
+            const float *vl[ATT_PT];
+            int n = 0;
+            for (int u = 0; u < un; u++) {
+                const uint32_t gap = (uint32_t)(m - si[u]);
+                if (gap < (uint32_t)lim && lut[gap]) { wl[n] = lut[gap]; vl[n] = tf[u]; n++; }
+            }
+            if (!n) continue;
+            for (int d0 = 0; d0 < hd; d0 += 16) {
+                float *o = ac[r] + d0;
+                float b0 = o[0], b1 = o[1], b2 = o[2], b3 = o[3], b4 = o[4], b5 = o[5], b6 = o[6], b7 = o[7];
+                float b8 = o[8], b9 = o[9], b10 = o[10], b11 = o[11], b12 = o[12], b13 = o[13], b14 = o[14], b15 = o[15];
+                for (int j = 0; j < n; j++) {
+                    const float *vg = vl[j] + d0, w = wl[j];
+                    b0 += w * vg[0]; b1 += w * vg[1]; b2 += w * vg[2]; b3 += w * vg[3];
+                    b4 += w * vg[4]; b5 += w * vg[5]; b6 += w * vg[6]; b7 += w * vg[7];
+                    b8 += w * vg[8]; b9 += w * vg[9]; b10 += w * vg[10]; b11 += w * vg[11];
+                    b12 += w * vg[12]; b13 += w * vg[13]; b14 += w * vg[14]; b15 += w * vg[15];
+                }
+                o[0] = b0; o[1] = b1; o[2] = b2; o[3] = b3; o[4] = b4; o[5] = b5; o[6] = b6; o[7] = b7;
+                o[8] = b8; o[9] = b9; o[10] = b10; o[11] = b11; o[12] = b12; o[13] = b13; o[14] = b14; o[15] = b15;
+            }
+        }
+    }
+    for (int r = 0; r < rows; r++) {
+        int32_t *ar = acc + (size_t)r * acc_stride;
+        if (nz[r] < 1024) {
+            for (int d = 0; d < hd; d++) ar[d] = (int32_t)ac[r][d];
+            continue;
+        }
+        const int32_t *si = sc + (size_t)r * T, m = mx[r];
+        for (int d = 0; d < hd; d++) ar[d] = 0;
+        for (int u = 0; u < T; u++) {
+            const uint32_t gap = (uint32_t)(m - si[u]);
+            if (gap >= (uint32_t)lim || !lut[gap]) continue;
+            for (int d = 0; d < hd; d++) ar[d] += lut[gap] * vh[(size_t)u * hd + d];
+        }
+    }
+    tv_prof[TV_P_ATTN_PV] += tv_prof_time() - tp;
 }
 #endif
 
