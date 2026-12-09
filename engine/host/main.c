@@ -153,7 +153,7 @@ int main(int argc, char **argv) {
     if (vocoder_only) {     // golden acoustic + prosody in, compare the waveform sample by sample
         const tv_entry *ae = tv_file_find(&c.test, "acoustic");
         int T = ae->shape[0];
-        const float *ac = tv_file_get(&c.test, "acoustic", TV_F32, T * TV_C);
+        const float *ac = tv_file_get(&c.test, "acoustic", TV_F32, T * model.dims.C);
         const float *pr = tv_file_get(&c.test, "prosody", TV_F32, T * 3);
         float *audio = malloc((size_t)T * TV_HOP * sizeof(float));
         long sat = tv_vocode(&model, ac, pr, T, &opt, audio);

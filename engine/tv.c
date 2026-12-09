@@ -41,6 +41,12 @@ const void *tv_file_get(const tv_file *f, const char *name, uint32_t dtype, uint
     return f->base + e->offset;
 }
 
+// Sizes through the `D` (const tv_dims *) of the function using them.
+#define TV_C (D->C)
+#define TV_HEAD_DIM (D->head_dim)
+#define TV_FF (D->ff)
+#define TV_PRED (D->pred)
+
 // ---------------------------------------------------------------- model loading
 typedef struct {
     tv_model *m;
@@ -105,6 +111,7 @@ static void load_linear(loader *L, tv_linear *lin, const char *base, int N, int 
 static float gelu(float x) { return 0.5f * x * (1.0f + erff(x * (float)M_SQRT1_2)); }
 
 static void load_block(loader *L, tv_block *b, const char *prefix) {
+    const tv_dims *D = &L->m->dims;
     char base[96];
     b->norm1_w = getf(L, "%s.norm1.weight", prefix, TV_C);
     b->norm1_b = getf(L, "%s.norm1.bias", prefix, TV_C);
@@ -154,6 +161,7 @@ static void load_block(loader *L, tv_block *b, const char *prefix) {
 }
 
 static void load_stack(loader *L, tv_stack *s, tv_block *storage, const char *name, int count) {
+    const tv_dims *D = &L->m->dims;
     char prefix[96];
     s->blocks = storage;
     s->count = count;
@@ -173,6 +181,23 @@ int tv_model_init(tv_model *m, const void *data, size_t size) {
         return -1;
     }
     loader L = {m, 0};
+    const tv_dims *D = &m->dims;
+    const tv_entry *te = tv_file_find(&m->file, "tokens.weight");
+    const tv_entry *fe = tv_file_find(&m->file, "encoder.blocks.0.expand.ws");
+    const tv_entry *pe = tv_file_find(&m->file, "duration.conv1.ws");
+    if (!te || te->ndim != 2 || !fe || !pe) {
+        snprintf(m->error, sizeof m->error, "cannot read the layer sizes");
+        return -1;
+    }
+    m->dims.C = (int)te->shape[1];
+    m->dims.head_dim = m->dims.C / TV_HEADS;
+    m->dims.ff = (int)fe->shape[0];
+    m->dims.pred = (int)pe->shape[0];
+    if (TV_C > TV_C_MAX || TV_C % 32 || TV_C % TV_HEADS || TV_HEAD_DIM > TV_HEAD_DIM_MAX || TV_HEAD_DIM % 16 ||
+        TV_FF % 32 || TV_PRED * 3 % 32) {
+        snprintf(m->error, sizeof m->error, "unsupported layer sizes C %d FF %d pred %d", TV_C, TV_FF, TV_PRED);
+        return -1;
+    }
     m->tokens = get(&L, "tokens.weight", TV_F32, 76 * TV_C);
     m->stress = get(&L, "stress.weight", TV_F32, 3 * TV_C);
     const tv_entry *ve = tv_file_find(&m->file, "voices.weight");
@@ -236,6 +261,7 @@ void tv_profile_report(void) {
 typedef struct {
     const tv_options *opt;
     long saturations;
+    const tv_dims *dims;
 } ctx;
 
 static void dbg(ctx *c, const char *name, int dtype, const void *data, int rows, int cols) {
@@ -317,7 +343,7 @@ static void windows3(const float *x, int T, int C, float *y) {
 }
 
 // Rotary tables for positions t0 .. t0+rows-1.
-static void rotary_rows(int t0, int rows, float *cos_t, float *sin_t) {
+static void rotary_rows(const tv_dims *D, int t0, int rows, float *cos_t, float *sin_t) {
     const int half = TV_HEAD_DIM / 2;
     for (int i = 0; i < half; i++) {
         float inv = 1.0f / powf(10000.0f, (float)(2 * i) / (float)TV_HEAD_DIM);
@@ -363,10 +389,12 @@ typedef struct {
     int8_t *i8, *g8;                // tile int8 buffers (matmul input / expand output)
     int32_t *acc;
     dbg_buf d_ln1, d_attn, d_dw, d_pre, d_gelu;
+    const tv_dims *dims;
 } scratch;
 
-static void scratch_alloc(scratch *s, int T) {
+static void scratch_alloc(scratch *s, const tv_dims *D, int T) {
     memset(s, 0, sizeof *s);
+    s->dims = D;
     s->T = T;
     s->nchunks = (T + TV_KCH - 1) / TV_KCH;
     size_t vsize = (size_t)TV_HEADS * s->nchunks * TV_HEAD_DIM * TV_KCH;
@@ -381,7 +409,7 @@ static void scratch_alloc(scratch *s, int T) {
     s->ln2 = xmalloc((size_t)(TV_TILE + 6) * TV_C * sizeof(float));
     s->cos_t = xmalloc((size_t)T * TV_HEAD_DIM / 2 * sizeof(float));
     s->sin_t = xmalloc((size_t)T * TV_HEAD_DIM / 2 * sizeof(float));
-    TV_PROF(TV_P_ROPE, rotary_rows(0, T, s->cos_t, s->sin_t));
+    TV_PROF(TV_P_ROPE, rotary_rows(D, 0, T, s->cos_t, s->sin_t));
     s->i8 = xmalloc((size_t)TV_TILE * TV_FF);
     s->g8 = xmalloc((size_t)TV_TILE * TV_FF);
     s->acc = xmalloc((size_t)TV_TILE * TV_FF * sizeof(int32_t));
@@ -395,11 +423,13 @@ static void scratch_free(scratch *s) {
 }
 
 static inline size_t vt_index(const scratch *s, int h, int t, int d) {
+    const tv_dims *D = s->dims;
     return (((size_t)h * s->nchunks + t / TV_KCH) * TV_HEAD_DIM + d) * TV_KCH + t % TV_KCH;
 }
 
 // Debug views of q/k/v in the golden layout [head][t][dim].
 static void dbg_qkv(ctx *c, const char *prefix, const scratch *s) {
+    const tv_dims *D = s->dims;
     if (!c->opt->debug) return;
     const int T = s->T;
     char name[96];
@@ -429,12 +459,13 @@ typedef struct {
 } attn_job;
 
 static void attn_run(void *arg) {
+    const tv_dims *D = ((attn_job *)arg)->s->dims;
     attn_job *j = arg;
     scratch *s = j->s;
     const tv_block *b = j->b;
     const int T = s->T;
     int32_t *acc = s->vacc[j->set];
-    int32_t mx[TV_TILE], sum[TV_TILE], sc[TV_KCH], o48[TV_HEAD_DIM];
+    int32_t mx[TV_TILE], sum[TV_TILE], sc[TV_KCH], o48[TV_HEAD_DIM_MAX];
     int8_t w[TV_KCH] __attribute__((aligned(16)));
     const uint8_t *lut = b->softmax_lut;
     const uint32_t lim = (uint32_t)b->softmax_n;
@@ -485,6 +516,7 @@ static void attn_run(void *arg) {
 }
 
 static void block_forward(ctx *c, const tv_block *b, const char *prefix, float *x, int T, scratch *s) {
+    const tv_dims *D = s->dims;
     char name[96];
     const int half = TV_HEAD_DIM / 2;
     // ---- pass 1: queries, keys and values of every position
@@ -508,7 +540,7 @@ static void block_forward(ctx *c, const tv_block *b, const char *prefix, float *
                 }
         }
         tv_prof[TV_P_ROPE] += tv_time_us() - t_rope;
-        int8_t kq[TV_C], vq[TV_C];
+        int8_t kq[TV_C_MAX], vq[TV_C_MAX];
         for (int r = 0; r < rows; r++) {
             const float *row = s->qkv + (size_t)r * 3 * TV_C;
             int t = t0 + r;
@@ -571,8 +603,9 @@ static void block_forward(ctx *c, const tv_block *b, const char *prefix, float *
 
 // x [T][C] is the residual input (overwritten); out receives the final LayerNorm (may alias x).
 static void stack_forward(ctx *c, const tv_stack *st, const char *name, float *x, int T, float *out) {
+    const tv_dims *D = c->dims;
     scratch s;
-    scratch_alloc(&s, T);
+    scratch_alloc(&s, c->dims, T);
     char buf[96];
     for (int i = 0; i < st->count; i++) {
         snprintf(buf, sizeof buf, "%s.blocks.%d", name, i);
@@ -590,6 +623,7 @@ static float gelu_f(float x) { return gelu(x); }
 
 static void predict_durations(ctx *c, const tv_model *m, const float *hidden, const int32_t *ids, int N, float speed,
                               int32_t *dur) {
+    const tv_dims *D = &m->dims;
     float *win = xmalloc((size_t)N * 3 * TV_C * sizeof(float));
     float *h1 = xmalloc((size_t)N * TV_PRED * sizeof(float)), *h2 = xmalloc((size_t)N * TV_PRED * sizeof(float));
     int8_t *q = xmalloc((size_t)N * 3 * TV_C);
@@ -631,7 +665,8 @@ static void collect_audio(void *user, const float *x, int n) {
 }
 
 long tv_vocode(const tv_model *m, const float *ac, const float *pros, int T, const tv_options *opt, float *audio) {
-    ctx c = {opt, 0};
+    const tv_dims *D = &m->dims;
+    ctx c = {opt, 0, &m->dims};
     int8_t *q = xmalloc((size_t)T * TV_C);
     quantize(ac, T * TV_C, m->s_voc, q);
     dbg(&c, "voc.in", TV_I8, q, T, TV_C);
@@ -658,7 +693,8 @@ long tv_vocode(const tv_model *m, const float *ac, const float *pros, int T, con
 
 int tv_synthesize(const tv_model *m, const int32_t *ids, const int32_t *stress, int N, int voice,
                   const tv_options *opt, tv_result *res) {
-    ctx c = {opt, 0};
+    const tv_dims *D = &m->dims;
+    ctx c = {opt, 0, &m->dims};
     memset(res, 0, sizeof *res);
     if (N < 1 || voice < 0 || voice >= m->n_voices) return -1;
     // ---- text encoder
