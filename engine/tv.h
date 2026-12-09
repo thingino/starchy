@@ -38,7 +38,7 @@ typedef struct {
     uint32_t count;
 } tv_file;
 
-enum { TV_F32 = 0, TV_I8 = 1, TV_I32 = 2 };
+enum { TV_F32 = 0, TV_I8 = 1, TV_I32 = 2, TV_I4 = 3 };   // I4: two values in [-7, 7] per byte, low nibble first
 
 int tv_file_open(tv_file *f, const void *data, size_t size);       // 0 on success
 const tv_entry *tv_file_find(const tv_file *f, const char *name);
@@ -47,6 +47,7 @@ const void *tv_file_get(const tv_file *f, const char *name, uint32_t dtype, uint
 // ---------------------------------------------------------------- model
 typedef struct {
     const int8_t *wq;       // [Npad/16][K][16]
+    int8_t *wq_owned;       // wq unpacked from TV_I4 at load, else NULL
     const float *ws, *b;    // [N]
     const int32_t *pre;     // [chunks][N] centring preload, or NULL
     float *bias;            // [N] bias used by the epilogue (folded constants included)

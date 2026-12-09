@@ -37,7 +37,7 @@ const tv_entry *tv_file_find(const tv_file *f, const char *name) {
 const void *tv_file_get(const tv_file *f, const char *name, uint32_t dtype, uint32_t nelem) {
     const tv_entry *e = tv_file_find(f, name);
     static const uint32_t size[] = {4, 1, 4};
-    if (!e || e->dtype != dtype || e->nbytes != nelem * size[dtype]) return NULL;
+    if (!e || dtype > TV_I32 || e->dtype != dtype || e->nbytes != nelem * size[dtype]) return NULL;
     return f->base + e->offset;
 }
 
@@ -73,7 +73,20 @@ static void load_linear(loader *L, tv_linear *lin, const char *base, int N, int 
     char name[96];
     int npad = (N + 15) / 16 * 16;
     lin->N = N, lin->K = K, lin->in_scale = in_scale, lin->chunks = 1, lin->pre = NULL;
-    snprintf(name, sizeof name, "%s.wq", base); lin->wq = get(L, name, TV_I8, npad * K);
+    snprintf(name, sizeof name, "%s.wq", base);
+    const tv_entry *we = tv_file_find(&L->m->file, name);
+    lin->wq_owned = NULL;
+    if (we && we->dtype == TV_I4 && we->nbytes == (uint32_t)npad * K / 2) {
+        const uint8_t *src = L->m->file.base + we->offset;
+        lin->wq_owned = malloc((size_t)npad * K);
+        for (size_t i = 0; i < (size_t)npad * K / 2; i++) {
+            lin->wq_owned[2 * i] = (int8_t)(src[i] << 4) >> 4;
+            lin->wq_owned[2 * i + 1] = (int8_t)src[i] >> 4;
+        }
+        lin->wq = lin->wq_owned;
+    } else {
+        lin->wq = get(L, name, TV_I8, npad * K);
+    }
     snprintf(name, sizeof name, "%s.ws", base); lin->ws = get(L, name, TV_F32, N);
     snprintf(name, sizeof name, "%s.b", base); lin->b = get(L, name, TV_F32, N);
     if (chunks > 1) {
@@ -189,7 +202,11 @@ int tv_model_init(tv_model *m, const void *data, size_t size) {
     return L.failed ? -1 : 0;
 }
 
-static void free_linear(tv_linear *l) { tv_linear_release(l); free(l->bias); l->bias = NULL; }
+static void free_linear(tv_linear *l) {
+    tv_linear_release(l);
+    free(l->bias); l->bias = NULL;
+    free(l->wq_owned); l->wq_owned = NULL;
+}
 
 void tv_model_free(tv_model *m) {
     for (int i = 0; i < 11; i++) {

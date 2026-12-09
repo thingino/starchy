@@ -32,11 +32,19 @@ def fq(x, scale, qmax=127):
     return torch.round(x / scale).clamp(-qmax, qmax) * scale
 
 
-def weight_int8(w):
-    """Per-output-channel int8: returns (int8 values as float, scale per row)."""
+# Levels for the transformer-block linears (127 = int8, 7 = 4-bit); other linears stay int8.
+BLOCK_LEVELS = 127
+
+
+def levels_for(base):
+    return BLOCK_LEVELS if ".blocks." in base else 127
+
+
+def weight_int8(w, levels=127):
+    """Per-output-channel symmetric weights on +-levels: (values as float, scale per row)."""
     flat = w.reshape(w.shape[0], -1)
-    scale = (flat.abs().amax(1) / 127).clamp_min(1e-12)
-    return torch.round(flat / scale[:, None]).clamp(-127, 127), scale
+    scale = (flat.abs().amax(1) / levels).clamp_min(1e-12)
+    return torch.round(flat / scale[:, None]).clamp(-levels, levels), scale
 
 
 def conv_as_matrix(w):
@@ -70,7 +78,7 @@ class Golden:
                 continue
             matrix = conv_as_matrix(value) if value.ndim == 3 else value
             if quantize_weights:
-                q, s = weight_int8(matrix)
+                q, s = weight_int8(matrix, levels_for(base))
                 matrix = q * s[:, None]
             self.w[base] = (matrix, sd[base + ".bias"])
 
@@ -213,7 +221,7 @@ class Golden:
         """utterances: [(ids, stress)]; both voices. Returns the scales dict (max|x|)."""
         self.scales, self.observed = None, {}
         for ids, stress in utterances:
-            for voice in (0, 1):
+            for voice in range(self.m.voices.weight.shape[0]):
                 self.synthesize(ids, stress, voice)
         # float32 values: exactly what the export stores, so C and Python round alike
         self.scales = {k: float(torch.tensor(v, dtype=torch.float32)) for k, v in self.observed.items()}

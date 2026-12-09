@@ -148,7 +148,7 @@ int main(int argc, char **argv) {
     const int32_t *voice = tv_file_get(&c.test, "voice", TV_I32, 1);
     const int32_t *golden_dur = tv_file_get(&c.test, "durations", TV_I32, n);
     const tv_entry *noise_e = tv_file_find(&c.test, "noise");
-    tv_options opt = {.speed = 1.0f, .noise = (const float *)(c.test.base + noise_e->offset),
+    tv_options opt = {.speed = 1.0f, .noise = noise_e ? (const float *)(c.test.base + noise_e->offset) : NULL,
                       .force_durations = force ? golden_dur : NULL, .debug = check, .debug_user = &c};
     if (vocoder_only) {     // golden acoustic + prosody in, compare the waveform sample by sample
         const tv_entry *ae = tv_file_find(&c.test, "acoustic");
@@ -168,7 +168,7 @@ int main(int argc, char **argv) {
     int rc = tv_synthesize(&model, ids, stress, n, *voice, &opt, &r);
     double secs = (double)(clock() - t0) / CLOCKS_PER_SEC;
     if (rc) { fprintf(stderr, "synthesize failed: %d\n", rc); return 1; }
-    if (noise_e->nbytes != (uint32_t)r.n_samples * 4) printf("  (noise length %u != %d samples: frame count differs)\n", noise_e->nbytes / 4, r.n_samples);
+    if (noise_e && noise_e->nbytes != (uint32_t)r.n_samples * 4) printf("  (noise length %u != %d samples: frame count differs)\n", noise_e->nbytes / 4, r.n_samples);
     write_wav(argv[3], r.audio, r.n_samples);
     printf("\n%d tokens -> %d frames, %.2f s of audio in %.2f s (host, reference C)\n", n, r.n_frames,
            (double)r.n_samples / TV_SAMPLE_RATE, secs);

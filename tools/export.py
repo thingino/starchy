@@ -25,7 +25,8 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import quant_eval as qe                                       # noqa: E402
-from tvq import Golden, weight_int8, conv_as_matrix           # noqa: E402
+import tvq                                                    # noqa: E402
+from tvq import Golden, weight_int8, conv_as_matrix, levels_for  # noqa: E402
 
 PROJECT_CHUNKS = 2
 DTYPES = {np.float32: 0, np.int8: 1, np.int32: 2}
@@ -37,6 +38,13 @@ def write_container(path, tensors):
     offset = (header + 15) & ~15
     entries, blobs = [], []
     for name in names:
+        if isinstance(tensors[name], Packed4):
+            p4 = tensors[name]
+            shape = list(p4.shape) + [1] * (4 - len(p4.shape))
+            entries.append(struct.pack("<64sII4III", name.encode(), 3, len(p4.shape), *shape, offset, p4.nbytes))
+            blobs.append((offset, p4.raw.tobytes()))
+            offset = (offset + p4.nbytes + 15) & ~15
+            continue
         a = np.ascontiguousarray(tensors[name])
         if a.dtype.type not in DTYPES:
             raise TypeError(f"{name}: unsupported dtype {a.dtype}")
@@ -53,6 +61,21 @@ def write_container(path, tensors):
             f.write(b"\0" * (off - f.tell()))
             f.write(blob)
     return offset
+
+
+class Packed4:
+    """int8 values in [-7, 7] stored two per byte (low nibble first): container dtype 3."""
+    def __init__(self, q):
+        flat = q.reshape(-1).astype(np.int16)
+        assert flat.size % 2 == 0 and np.abs(flat).max() <= 7
+        nib = (flat & 15).astype(np.uint8)
+        self.raw = nib[0::2] | (nib[1::2] << 4)
+        self.shape = q.shape
+        self.nbytes = self.raw.nbytes
+
+
+def pack4(q):
+    return Packed4(q)
 
 
 def tile16(q):
@@ -83,11 +106,19 @@ def main():
     parser.add_argument("--output", default=str(qe.REPO / "out"))
     parser.add_argument("--test-sentence", type=int, default=0)
     parser.add_argument("--test-voice", type=int, default=1)
+    parser.add_argument("--bits", type=int, default=8, choices=(8, 4), help="transformer-block weights")
+    parser.add_argument("--voices", help="comma-separated voice indices to keep, e.g. 2 (renumbered from 0)")
     args = parser.parse_args()
+    tvq.BLOCK_LEVELS = 127 if args.bits == 8 else 7
     out = Path(args.output); out.mkdir(parents=True, exist_ok=True)
 
     lexicon = qe.load_lexicon(args.lexicon)
     model = qe.load_model(args.checkpoint, check_frontend=False)
+    if args.voices:
+        keep = [int(v) for v in args.voices.split(",")]
+        with torch.no_grad():
+            for table in (model.voices, model.frame_voices):
+                table.weight = torch.nn.Parameter(table.weight[keep].clone())
     golden = Golden(model)
     calibration = [qe.phonemize(s, lexicon) for s in qe.CALIBRATION]
     with torch.inference_mode():
@@ -95,7 +126,7 @@ def main():
         # mean GELU code per input channel of every `project`, for the centring preload
         sums, counts = {}, {}
         for p in calibration:
-            for voice in (0, 1):
+            for voice in range(model.voices.weight.shape[0]):
                 golden.synthesize(p.ids, p.stress, voice, dump=True)
                 for name, codes in golden.dump.items():
                     if name.endswith(".gelu") and codes.dtype == torch.int8:
@@ -108,11 +139,11 @@ def main():
     for base in golden.w:
         w = model.state_dict()[base + ".weight"]
         matrix = conv_as_matrix(w) if w.ndim == 3 else w
-        q, scale = weight_int8(matrix)
+        q, scale = weight_int8(matrix, levels_for(base))
         q = q.numpy().astype(np.int8)
         if q.shape[1] % 32:
             raise ValueError(f"{base}: K={q.shape[1]} is not a multiple of 32")
-        tensors[base + ".wq"] = tile16(q)
+        tensors[base + ".wq"] = pack4(tile16(q)) if levels_for(base) <= 7 else tile16(q)
         tensors[base + ".ws"] = scale.numpy().astype(np.float32)
         tensors[base + ".b"] = sd[base + ".bias"]
         if base.endswith(".project"):
@@ -125,7 +156,7 @@ def main():
             continue
         tensors[name] = value.astype(np.float32)
     size = write_container(out / "tvoca.bin", tensors)
-    int8_bytes = sum(v.nbytes for k, v in tensors.items() if k.endswith(".wq"))
+    int8_bytes = sum(v.nbytes for k, v in tensors.items() if k.endswith(".wq"))  # packed bytes for 4-bit
     print(f"tvoca.bin: {size / 1e6:.2f} MB ({int8_bytes / 1e6:.2f} MB int8 weights, {len(tensors)} tensors)")
 
     # ---------------------------------------------------------------- test vector
