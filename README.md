@@ -52,8 +52,8 @@ changes are validated.
 
 The engine reads layer sizes and the voice count from the model file, so a smaller or better
 model trained with [tiny-voca](https://github.com/n4ze3m/tiny-voca) drops in without a rebuild.
-Smaller models (3-bit quantization-aware training, a single-voice student) are the next step for
-flash-constrained cameras.
+Smaller models (a single-voice student, quantization-aware training) are the next step for
+flash-constrained cameras and for real time on SoCs without SIMD: see [docs/TRAINING.md](docs/TRAINING.md).
 
 ## License
 
