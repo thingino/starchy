@@ -27,6 +27,30 @@ typedef v4f32 v4f_ua __attribute__((aligned(1), may_alias));
 #define HARMONIC_LIMIT 0.47
 
 // ---------------------------------------------------------------- fast float math
+#ifndef TV_MXU2
+// rintf without the libm call (a call per exp/sincos on this toolchain): adding and subtracting
+// 1.5 * 2^23 rounds to nearest even exactly like rintf for |x| < 2^22. The empty asm keeps GCC
+// from fusing the caller's multiply into the add (madd.s rounds once, which would change x).
+#if defined(__mips__)
+#define FP_BARRIER(v) __asm__("" : "+f"(v))
+#elif defined(__x86_64__)
+#define FP_BARRIER(v) __asm__("" : "+x"(v))
+#else
+#define FP_BARRIER(v) __asm__("" : "+m"(v))
+#endif
+static inline float rint_inline(float x) {
+#ifndef DSP_NO_RINT
+    if (!(x > -4194304.0f && x < 4194304.0f)) return rintf(x);
+    FP_BARRIER(x);
+    float y = x + 12582912.0f;
+    FP_BARRIER(y);
+    return y - 12582912.0f;
+#else
+    return rintf(x);
+#endif
+}
+#define rintf rint_inline
+#endif
 // exp: Cody-Waite reduction + degree-6 polynomial (~2 ulp). sincos: quadrant reduction + minimax.
 static inline float fast_expf(float x) {
     if (x < -87.0f) x = -87.0f;
@@ -418,12 +442,12 @@ static float pulse_next(pulse_gen *g) {
     float th = 6.28318531f * phase;
     float harmonics = (float)HARMONIC_LIMIT * TV_SAMPLE_RATE / freq;
     if (harmonics < 1) harmonics = 1;
-    float whole = floorf(harmonics);
+    float whole = (float)(int32_t)harmonics;            // floorf: harmonics >= 1
     float s_half, c_half, s_core, c_core, s_top, c_top;
     fast_sincosf(0.5f * th, &s_half, &c_half);
     float u = (whole + 0.5f) * phase, v = (whole + 1.0f) * phase;     // reduce in cycles first
-    fast_sincosf(6.28318531f * (u - floorf(u)), &s_core, &c_core);
-    fast_sincosf(6.28318531f * (v - floorf(v)), &s_top, &c_top);
+    fast_sincosf(6.28318531f * (u - (float)(int32_t)u), &s_core, &c_core);    // floorf: u, v >= 0
+    fast_sincosf(6.28318531f * (v - (float)(int32_t)v), &s_top, &c_top);
     float den = 2.0f * s_half;
     float core = fabsf(den) < 1e-7f ? whole : s_core / den - 0.5f;
     float wave = core + (harmonics - whole) * c_top;
