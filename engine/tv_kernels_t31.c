@@ -472,6 +472,9 @@ typedef struct {
 } t31_attn;
 
 static void *attn_create(int T, int heads, int head_dim) {
+#ifdef TV_MXU2
+    if (head_dim != 32) return NULL;    // the kernels are written for 32: other models keep the generic loop (MXU2 dots)
+#endif
     t31_attn *a = tv_alloc(sizeof *a);
     a->T = T, a->heads = heads, a->hd = head_dim;
     a->G = (((T + 3) / 4 + 3) & ~3) + 4;
