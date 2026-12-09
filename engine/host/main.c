@@ -1,6 +1,7 @@
 // Host runner: synthesize the test vector with the C engine and compare every
 // intermediate tensor with the golden model's dump.
-//   tvhost tvoca.bin test0.bin out.wav [--force-durations] [--quiet]
+//   tvhost tvoca.bin test0.bin out.wav [--force-durations] [--quiet] [--bench]
+// --bench times the production path (no debug hook, fused epilogues) and compares nothing.
 #include "../tv.h"
 #include <math.h>
 #include <stdio.h>
@@ -127,13 +128,14 @@ int main(int argc, char **argv) {
     if (argc < 4) { fprintf(stderr, "usage: %s tvoca.bin test.bin out.wav [--force-durations] [--quiet]\n", argv[0]); return 2; }
     int force = 0, quiet = 0;
     const char *dump = NULL;
-    int vocoder_only = 0, twice = 0;
+    int vocoder_only = 0, twice = 0, bench = 0;
     for (int i = 4; i < argc; i++) {
         if (!strcmp(argv[i], "--force-durations")) force = 1;
         else if (!strcmp(argv[i], "--quiet")) quiet = 1;
         else if (!strcmp(argv[i], "--dump") && i + 1 < argc) dump = argv[++i];
         else if (!strcmp(argv[i], "--vocoder-only")) vocoder_only = 1;
         else if (!strcmp(argv[i], "--twice")) twice = 1;
+        else if (!strcmp(argv[i], "--bench")) bench = 1;
     }
     size_t msize, tsize;
     void *mdata = read_file(argv[1], &msize), *tdata = read_file(argv[2], &tsize);
@@ -149,7 +151,7 @@ int main(int argc, char **argv) {
     const int32_t *golden_dur = tv_file_get(&c.test, "durations", TV_I32, n);
     const tv_entry *noise_e = tv_file_find(&c.test, "noise");
     tv_options opt = {.speed = 1.0f, .noise = noise_e ? (const float *)(c.test.base + noise_e->offset) : NULL,
-                      .force_durations = force ? golden_dur : NULL, .debug = check, .debug_user = &c};
+                      .force_durations = force ? golden_dur : NULL, .debug = bench ? NULL : check, .debug_user = &c};
     if (vocoder_only) {     // golden acoustic + prosody in, compare the waveform sample by sample
         const tv_entry *ae = tv_file_find(&c.test, "acoustic");
         int T = ae->shape[0];
@@ -165,13 +167,15 @@ int main(int argc, char **argv) {
     tv_result r;
     tv_profile_reset();
     clock_t t0 = clock();
+    uint64_t w0 = tv_time_us();
     int rc = tv_synthesize(&model, ids, stress, n, *voice, &opt, &r);
-    double secs = (double)(clock() - t0) / CLOCKS_PER_SEC;
+    double secs = (double)(clock() - t0) / CLOCKS_PER_SEC, wall = (double)(tv_time_us() - w0) / 1e6;
     if (rc) { fprintf(stderr, "synthesize failed: %d\n", rc); return 1; }
     if (noise_e && noise_e->nbytes != (uint32_t)r.n_samples * 4) printf("  (noise length %u != %d samples: frame count differs)\n", noise_e->nbytes / 4, r.n_samples);
     write_wav(argv[3], r.audio, r.n_samples);
     printf("\n%d tokens -> %d frames, %.2f s of audio in %.2f s (host, reference C)\n", n, r.n_frames,
            (double)r.n_samples / TV_SAMPLE_RATE, secs);
+    if (bench) printf("bench: cpu %.3f s, wall %.3f s\n", secs, wall);
     printf("compared %d tensors: int8 %d tensors, %.4f%% of codes off; worst float max|diff|/max %.2e\n", c.compared,
            c.int8_tensors, c.int8_codes ? 100.0 * c.int8_off / c.int8_codes : 0.0, c.worst_float_rel);
     printf("QACC saturations: %ld\n", r.qacc_saturations);
