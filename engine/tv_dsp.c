@@ -50,6 +50,57 @@ static inline void fast_sincosf(float x, float *s, float *c) {
     *c = q == 0 ? cs : q == 1 ? -sn : q == 2 ? -cs : sn;
 }
 
+#ifdef TV_MXU2
+// The same two functions on 4 values: per lane exactly the scalar operations (every Horner step
+// is a fused multiply-add, as GCC compiles the scalar code to madd.s/msub.s; the range reduction
+// is products then subtractions, unfused). rintf becomes a round-to-nearest-even conversion and
+// back, which differs from it only in the sign of a zero that is then multiplied or shifted away.
+#define VC(x) ((v4f32){x, x, x, x})
+#define VFMA __builtin_mxu2_fmadd_w                 // a + b * c, one rounding
+typedef v4i32 v4i_ua __attribute__((aligned(1), may_alias));
+static int dsp_scalar;                              // tests: 1 = use the scalar loops only
+
+static inline __attribute__((always_inline)) v4f32 vexp4(v4f32 x) {
+    x = __builtin_mxu2_fmin_w(__builtin_mxu2_fmax_w(x, VC(-87.0f)), VC(88.0f));
+    v4i32 ni = __builtin_mxu2_vcvtsws(VMUL(x, VC(1.44269504f)));
+    v4f32 n = __builtin_mxu2_vcvtssw(ni);
+    v4f32 r = VSUB(VSUB(x, VMUL(n, VC(0.693145752f))), VMUL(n, VC(1.42860677e-6f)));
+    v4f32 p = VFMA(VC(0.00833333377f), r, VC(0.00138888892f));
+    p = VFMA(VC(0.0416666679f), p, r);
+    p = VFMA(VC(0.166666672f), p, r);
+    p = VFMA(VC(0.5f), p, r);
+    p = VFMA(VC(1.0f), p, r);
+    p = VFMA(VC(1.0f), p, r);
+    return (v4f32)__builtin_mxu2_add_w((v4i32)p, __builtin_mxu2_slli_w(ni, 23));
+}
+
+static inline __attribute__((always_inline)) void vsincos4(v4f32 x, v4f32 *s, v4f32 *c) {
+    v4i32 ki = __builtin_mxu2_vcvtsws(VMUL(x, VC(0.636619772f)));
+    v4f32 k = __builtin_mxu2_vcvtssw(ki);
+    v4f32 r = VSUB(VSUB(VSUB(x, VMUL(k, VC(1.57079601f))), VMUL(k, VC(3.13916473e-07f))), VMUL(k, VC(5.39030253e-15f)));
+    v4f32 r2 = VMUL(r, r);
+    v4f32 sp = VFMA(VC(0.00833330024f), r2, VC(-0.000198409713f));
+    v4f32 cp = VFMA(VC(-0.00138867637f), r2, VC(2.43904487e-05f));
+    v4f32 r3 = VMUL(r, r2);
+    cp = VFMA(VC(0.0416666418f), cp, r2);
+    sp = VFMA(VC(-0.166666657f), sp, r2);
+    cp = VFMA(VC(-0.5f), cp, r2);
+    v4f32 sn = VFMA(r, sp, r3);
+    v4f32 cs = VFMA(VC(1.0f), cp, r2);
+    // quadrant q = k & 3: sin = sn, cs, -sn, -cs and cos = cs, -sn, -cs, sn
+    const v16i8 sign = (v16i8)__builtin_mxu2_mfcpu_w(INT32_MIN);
+    v16i8 odd = (v16i8)__builtin_mxu2_srai_w(__builtin_mxu2_slli_w(ki, 31), 31);
+    v16i8 swap = __builtin_mxu2_andv(__builtin_mxu2_xorv((v16i8)sn, (v16i8)cs), odd);
+    v16i8 sneg = __builtin_mxu2_andv((v16i8)__builtin_mxu2_slli_w(ki, 30), sign);
+    v16i8 cneg = __builtin_mxu2_andv((v16i8)__builtin_mxu2_slli_w(__builtin_mxu2_add_w(ki, __builtin_mxu2_mfcpu_w(1)), 30), sign);
+    *s = (v4f32)__builtin_mxu2_xorv(__builtin_mxu2_xorv((v16i8)sn, swap), sneg);
+    *c = (v4f32)__builtin_mxu2_xorv(__builtin_mxu2_xorv((v16i8)cs, swap), cneg);
+}
+
+// MXU2 code in leaf functions only (vector registers do not survive calls), no memcpy from loops.
+#define DSP_LEAF __attribute__((noinline, optimize("no-tree-loop-distribute-patterns")))
+#endif
+
 // ---------------------------------------------------------------- FFT with cached tables
 // Complex radix-2 FFT of size m (128 or 256) used for real FFTs of size 2m.
 typedef struct {
@@ -291,8 +342,52 @@ static int cep_spectrum(branch *b, const sources *src, int f) {
 
 static inline float clamp_log(float x) { return x < -14 ? -14 : x > 6 ? 6 : x; }
 
+#ifdef TV_MXU2
+// The frame responses for bins 0 .. n-1 (n % 4 == 0), the loops of response() below 4 bins at a time.
+// Harmonic branch; cr/ci NULL: one frame, else the mean of two frames.
+static DSP_LEAF void response_h_mxu2(const float *ar, const float *ai, const float *cr, const float *ci, float g_, int n, float *rr, float *ri) {
+    const v4f32 g = __builtin_mxu2_mffpu_w(g_);
+    for (int k = 0; k < n; k += 4) {
+        v4f32 x, ph, sn, cs;
+        if (cr) {
+            x = VFMA(g, VC(0.5f), VADD(VLD(ar + k), VLD(cr + k)));
+            ph = VMUL(VC(0.5f), VADD(VLD(ai + k), VLD(ci + k)));
+        } else {
+            x = VADD(VLD(ar + k), g);
+            ph = VLD(ai + k);
+        }
+        v4f32 mag = vexp4(__builtin_mxu2_fmin_w(__builtin_mxu2_fmax_w(x, VC(-14.0f)), VC(6.0f)));
+        vsincos4(ph, &sn, &cs);
+        VST(rr + k, VMUL(mag, cs));
+        VST(ri + k, VMUL(mag, sn));
+    }
+}
+
+static DSP_LEAF void response_n_mxu2(const float *ar, const float *ph_cos, const float *ph_sin, float g_, int n, float *rr, float *ri) {
+    const v4f32 g = __builtin_mxu2_mffpu_w(g_);
+    for (int k = 0; k < n; k += 4) {
+        v4f32 mag = vexp4(__builtin_mxu2_fmin_w(__builtin_mxu2_fmax_w(VADD(VLD(ar + k), g), VC(-14.0f)), VC(6.0f)));
+        VST(rr + k, VMUL(mag, VLD(ph_cos + k)));
+        VST(ri + k, VMUL(mag, VLD(ph_sin + k)));
+    }
+}
+
+static DSP_LEAF void phase_mxu2(const float *ai, int n, float *ph_sin, float *ph_cos) {
+    for (int k = 0; k < n; k += 4) {
+        v4f32 sn, cs;
+        vsincos4(VLD(ai + k), &sn, &cs);
+        VST(ph_sin + k, sn);
+        VST(ph_cos + k, cs);
+    }
+}
+#endif
+
 static void response(branch *b, const sources *src, int j) {
     const int T = src->T, bins = b->bins;
+    int k0 = 0;                                         // bins done by the MXU2 loops
+#ifdef TV_MXU2
+    const int vec = dsp_scalar ? 0 : (bins - 1) & ~3;
+#endif
     if (b->harmonic) {
         const int steps = TV_HOP / SYNTH_HOP;
         int sub = j < steps * T - 1 ? j : steps * T - 1;
@@ -301,7 +396,11 @@ static void response(branch *b, const sources *src, int j) {
         int sa = cep_spectrum(b, src, here);
         const float *ar = b->spec_re[sa], *ai = b->spec_im[sa];
         if (next == here) {
-            for (int k = 0; k < bins; k++) {
+#ifdef TV_MXU2
+            response_h_mxu2(ar, ai, NULL, NULL, g, vec, b->rr, b->ri);
+            k0 = vec;
+#endif
+            for (int k = k0; k < bins; k++) {
                 float mag = fast_expf(clamp_log(ar[k] + g)), sn, cs;
                 fast_sincosf(ai[k], &sn, &cs);
                 b->rr[k] = mag * cs; b->ri[k] = mag * sn;
@@ -309,7 +408,11 @@ static void response(branch *b, const sources *src, int j) {
         } else {
             int sc = cep_spectrum(b, src, next);
             const float *cr = b->spec_re[sc], *ci = b->spec_im[sc];
-            for (int k = 0; k < bins; k++) {
+#ifdef TV_MXU2
+            response_h_mxu2(ar, ai, cr, ci, g, vec, b->rr, b->ri);
+            k0 = vec;
+#endif
+            for (int k = k0; k < bins; k++) {
                 float mag = fast_expf(clamp_log(0.5f * (ar[k] + cr[k]) + g)), sn, cs;
                 fast_sincosf(0.5f * (ai[k] + ci[k]), &sn, &cs);
                 b->rr[k] = mag * cs; b->ri[k] = mag * sn;
@@ -322,10 +425,19 @@ static void response(branch *b, const sources *src, int j) {
         int sa = cep_spectrum(b, src, f);
         const float *ar = b->spec_re[sa], *ai = b->spec_im[sa];
         if (b->phase_frame != f) {
-            for (int k = 0; k < bins; k++) fast_sincosf(ai[k], &b->ph_sin[k], &b->ph_cos[k]);
+#ifdef TV_MXU2
+            phase_mxu2(ai, vec, b->ph_sin, b->ph_cos);
+            k0 = vec;
+#endif
+            for (int k = k0; k < bins; k++) fast_sincosf(ai[k], &b->ph_sin[k], &b->ph_cos[k]);
             b->phase_frame = f;
         }
-        for (int k = 0; k < bins; k++) {
+        k0 = 0;
+#ifdef TV_MXU2
+        response_n_mxu2(ar, b->ph_cos, b->ph_sin, g, vec, b->rr, b->ri);
+        k0 = vec;
+#endif
+        for (int k = k0; k < bins; k++) {
             float mag = fast_expf(clamp_log(ar[k] + g));
             b->rr[k] = mag * b->ph_cos[k]; b->ri[k] = mag * b->ph_sin[k];
         }
@@ -335,13 +447,15 @@ static void response(branch *b, const sources *src, int j) {
 // Process the next frame; appends the samples that became final to the fifo.
 static void branch_step(branch *b, sources *src) {
     const int fft_n = b->fft, hop = b->hop, m = b->m;
+    uint64_t t0 = tv_time_us();
     if (m == 0) {
         for (int i = 0; i < fft_n; i++) b->win[i] = next_source(b, src);
     } else {
         memmove(b->win, b->win + hop, (fft_n - hop) * sizeof(float));
         for (int i = fft_n - hop; i < fft_n; i++) b->win[i] = next_source(b, src);
     }
-    uint64_t t0 = tv_time_us();
+    tv_prof[TV_P_VOC_PULSE] += tv_time_us() - t0;
+    t0 = tv_time_us();
     response(b, src, m);
     tv_prof[TV_P_VOC_CEP] += tv_time_us() - t0;
     t0 = tv_time_us();

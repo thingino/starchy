@@ -253,7 +253,7 @@ uint64_t tv_prof[TV_P_COUNT];
 static const char *const prof_names[TV_P_COUNT] = {"matmul (int8)", "matmul epilogue", "attention pass 1 (cpu)",
     "softmax", "attention pass 2 (cpu)",
     "layernorm", "depthwise conv", "quantize", "gelu table", "rotary", "vocoder cepstrum", "vocoder stft filter",
-    "vocoder pulses"};
+    "vocoder sources"};
 void tv_profile_reset(void) { memset(tv_prof, 0, sizeof tv_prof); }
 void tv_profile_report(void) {
     uint64_t total = 0;
