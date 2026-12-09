@@ -502,7 +502,7 @@ long tv_linear_run(const tv_linear *L, const int8_t *x, int T, void *out, const 
                     mm4x4_f(xr[0], xr[1], xr[2], xr[3], wf + (size_t)(n - n0) * K, K, a);
                     for (int r = 0; r < rows; r++)
                         for (int j = 0; j < 4 && n + j < N; j++)
-                            tv_epilogue_put(e, out, (size_t)(t + r) * N + n + j, (float)(int32_t)a[r * 4 + j] * B->scale[n + j] + L->bias[n + j]);
+                            tv_epilogue_put(e, out, (size_t)(t + r) * N + n + j, a[r * 4 + j] * B->scale[n + j] + L->bias[n + j]);
                 }
             }
         }
