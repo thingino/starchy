@@ -469,6 +469,7 @@ long tv_linear_run(const tv_linear *L, const int8_t *x, int T, void *out, const 
 typedef struct {
     int T, heads, hd, G;            // G groups allocated per head
     int8_t *kp, *vp;
+    uint8_t kmax[TV_HEADS * TV_HEAD_DIM_MAX];   // largest |key| per head and dim over the positions put so far
 } t31_attn;
 
 static void *attn_create(int T, int heads, int head_dim) {
@@ -494,9 +495,12 @@ static void attn_destroy(void *p) {
 static void attn_put_kv(void *p, int t, const int8_t *k, const int8_t *v) {
     t31_attn *a = p;
     const int hd = a->hd;
+    if (t == 0) memset(a->kmax, 0, sizeof a->kmax);     // a new set of keys
     for (int h = 0; h < a->heads; h++) {
         size_t base = ((size_t)h * a->G + t / 4) * hd * 4;
         for (int d = 0; d < hd; d++) {
+            int mag = abs(k[h * hd + d]);
+            if (mag > a->kmax[h * hd + d]) a->kmax[h * hd + d] = (uint8_t)mag;
             a->kp[base + (d / 4) * 16 + (t % 4) * 4 + d % 4] = k[h * hd + d];
             a->vp[base + (d / 4) * 16 + (d % 4) * 4 + t % 4] = v[h * hd + d];
         }
@@ -557,6 +561,34 @@ static void attn_head_c(const t31_attn *a, int h, const int8_t *q, int q_stride,
     ATT_DG(0, FIRST, kk + 16, kk + 144); ATT_DG(1, REST, kk + 32, kk + 160); ATT_DG(2, REST, kk + 48, kk + 176); \
     ATT_DG(3, REST, kk + 64, kk + 192); ATT_DG(4, REST, kk + 80, kk + 208); ATT_DG(5, REST, kk + 96, kk + 224); \
     ATT_DG(6, REST, kk + 112, kk + 240); ATT_DG(7, REST, kk + 256, kk + 384)
+// The same scores through int16 lanes: a lane holds a position's products over 2 of every 4 dims,
+// summed over 4 dim groups (8 products) before it is widened, twice. Exact for a query whose
+// |q[d]| * max|k[d]| over those 8 dims fits int16 (att_q16 checks; about 99% of queries do), and
+// 1 cycle per 16 products instead of 3. c0/c1/d0/d1: int16 partials of a0/a1/b0/b1.
+#define ATT_DG16(j, OP, nk0, nk1) \
+    OP(c0, qa##j, k0); OP(d0, qb##j, k0); k0 = LDB(nk0); OP(c1, qa##j, k1); OP(d1, qb##j, k1); k1 = LDB(nk1)
+#define ATT_S16(c, q, k) c = DOT(q, k)
+#define ATT_A16(c, q, k) c = DAH(c, q, k)
+#define ATT_SCORES16(W1, W2) \
+    ATT_DG16(0, ATT_S16, kk + 16, kk + 144); ATT_DG16(1, ATT_A16, kk + 32, kk + 160); \
+    ATT_DG16(2, ATT_A16, kk + 48, kk + 176); ATT_DG16(3, ATT_A16, kk + 64, kk + 192); \
+    W1(a0, c0, ea); W1(a1, c1, ea); W1(b0, d0, eb); W1(b1, d1, eb); \
+    ATT_DG16(4, ATT_S16, kk + 80, kk + 208); ATT_DG16(5, ATT_A16, kk + 96, kk + 224); \
+    ATT_DG16(6, ATT_A16, kk + 112, kk + 240); ATT_DG16(7, ATT_A16, kk + 256, kk + 384); \
+    W2(a0, c0, ea); W2(a1, c1, ea); W2(b0, d0, eb); W2(b1, d1, eb)
+
+// 1 if the int16 kernel is exact for this query (head_dim 32): every lane of both runs stays within int16.
+static int att_q16(const int8_t *q, const uint8_t *kmax) {
+    for (int run = 0; run < 2; run++)
+        for (int c = 0; c < 2; c++) {
+            int bound = 0;
+            for (int dg = 4 * run; dg < 4 * run + 4; dg++)
+                bound += abs(q[4 * dg + 2 * c]) * kmax[4 * dg + 2 * c] + abs(q[4 * dg + 2 * c + 1]) * kmax[4 * dg + 2 * c + 1];
+            if (bound > 32767) return 0;
+        }
+    return 1;
+}
+
 #define ATT_SET(a, h, e) a = DPW(h, one)
 #define ATT_ADD(a, h, e) a = DAW(a, h, one)
 #define ATT_SUB0(a, h, e) a = __builtin_mxu2_dsubs_w(e, h, one)
@@ -569,7 +601,7 @@ static inline void att_masks(int32_t *m, int t0, int T, int32_t valid, int32_t i
 
 // Pass 1: mx[r] = the largest score of query r over all positions. Leaf function: vector
 // registers do not survive calls on this toolchain.
-static TV_KERNEL_FN void attn_max_mxu2(const t31_attn *a, int h, const int8_t *q, int q_stride, int rows, int32_t *mx) {
+static TV_KERNEL_FN void attn_max_mxu2(const t31_attn *a, int h, const int8_t *q, int q_stride, int rows, const uint8_t *q16, int32_t *mx) {
     const v8i16 one = ONE_H;
     const int T = a->T, groups = (T + 3) / 4;
     const int8_t *kp = a->kp + (size_t)h * a->G * 128;
@@ -588,10 +620,19 @@ static TV_KERNEL_FN void attn_max_mxu2(const t31_attn *a, int h, const int8_t *q
             const int8_t *kk = kp + (size_t)g0 * 128;
             v16i8 k0 = LDB(kk), k1 = LDB(kk + 128);
             v8i16 h0, h1, h2, h3;
-            for (int i = 0; i < plain; i++, kk += 256) {
-                ATT_SCORES(ATT_SET, ATT_ADD);
-                ma = __builtin_mxu2_maxs_w(ma, a0); mb = __builtin_mxu2_maxs_w(mb, b0);
-                ma = __builtin_mxu2_maxs_w(ma, a1); mb = __builtin_mxu2_maxs_w(mb, b1);
+            if (q16[r / 2]) {
+                v8i16 c0, c1, d0, d1;
+                for (int i = 0; i < plain; i++, kk += 256) {
+                    ATT_SCORES16(ATT_SET, ATT_ADD);
+                    ma = __builtin_mxu2_maxs_w(ma, a0); mb = __builtin_mxu2_maxs_w(mb, b0);
+                    ma = __builtin_mxu2_maxs_w(ma, a1); mb = __builtin_mxu2_maxs_w(mb, b1);
+                }
+            } else {
+                for (int i = 0; i < plain; i++, kk += 256) {
+                    ATT_SCORES(ATT_SET, ATT_ADD);
+                    ma = __builtin_mxu2_maxs_w(ma, a0); mb = __builtin_mxu2_maxs_w(mb, b0);
+                    ma = __builtin_mxu2_maxs_w(ma, a1); mb = __builtin_mxu2_maxs_w(mb, b1);
+                }
             }
             if (last) {                                 // positions past T must not count
                 const v4i32 m0 = LD4(mask), m1 = LD4(mask + 4);
@@ -613,7 +654,7 @@ static TV_KERNEL_FN void attn_max_mxu2(const t31_attn *a, int h, const int8_t *q
 // mask is set), turned into the addresses of their table entries: lut + min(max - score, lim).
 // ea/eb = lut + the query's max, ez = lut + lim (the shared zero entry).
 static TV_KERNEL_FN void attn_entries_mxu2(const int8_t *kk, const int8_t *q0, const int8_t *q1, int32_t ea_, int32_t eb_, int32_t ez_,
-                                                        int plain, const int32_t *mask, int32_t *oa, int32_t *ob) {
+                                                        int plain, const int32_t *mask, int q16, int32_t *oa, int32_t *ob) {
     const v8i16 one = ONE_H;
     ATT_QREPS(qa, q0);
     ATT_QREPS(qb, q1);
@@ -621,10 +662,19 @@ static TV_KERNEL_FN void attn_entries_mxu2(const int8_t *kk, const int8_t *q0, c
     v4i32 a0, a1, b0, b1;
     v16i8 k0 = LDB(kk), k1 = LDB(kk + 128);
     v8i16 h0, h1, h2, h3;
-    for (int i = 0; i < plain; i++, kk += 256, oa += 8, ob += 8) {
-        ATT_SCORES(ATT_SUB0, ATT_SUB);                  // e - score
-        a0 = __builtin_mxu2_mins_w(a0, ez); b0 = __builtin_mxu2_mins_w(b0, ez); a1 = __builtin_mxu2_mins_w(a1, ez); b1 = __builtin_mxu2_mins_w(b1, ez);
-        ST4(oa, a0); ST4(ob, b0); ST4(oa + 4, a1); ST4(ob + 4, b1);
+    if (q16) {
+        v8i16 c0, c1, d0, d1;
+        for (int i = 0; i < plain; i++, kk += 256, oa += 8, ob += 8) {
+            ATT_SCORES16(ATT_SUB0, ATT_SUB);            // e - score
+            a0 = __builtin_mxu2_mins_w(a0, ez); b0 = __builtin_mxu2_mins_w(b0, ez); a1 = __builtin_mxu2_mins_w(a1, ez); b1 = __builtin_mxu2_mins_w(b1, ez);
+            ST4(oa, a0); ST4(ob, b0); ST4(oa + 4, a1); ST4(ob + 4, b1);
+        }
+    } else {
+        for (int i = 0; i < plain; i++, kk += 256, oa += 8, ob += 8) {
+            ATT_SCORES(ATT_SUB0, ATT_SUB);
+            a0 = __builtin_mxu2_mins_w(a0, ez); b0 = __builtin_mxu2_mins_w(b0, ez); a1 = __builtin_mxu2_mins_w(a1, ez); b1 = __builtin_mxu2_mins_w(b1, ez);
+            ST4(oa, a0); ST4(ob, b0); ST4(oa + 4, a1); ST4(ob + 4, b1);
+        }
     }
     if (mask) {                                         // positions past T get the zero entry
         const v4i32 m0 = LD4(mask), m1 = LD4(mask + 4);
@@ -678,8 +728,8 @@ static TV_KERNEL_FN void attn_wv_mxu2(const int8_t *vv, const uint8_t *wa8, cons
 // L1), then weights . values (values and the sums in L1). acc [ATT_TILE + 1][32] and
 // wts [ATT_TILE + 1][ATT_WROW] are scratch with a spare row for an odd query count.
 #define ATT_WROW (ATT_CH * 4 + 16)
-static void attn_pv_mxu2(const t31_attn *a, int h, const int8_t *q, int q_stride, int rows, const int32_t *mx, const uint8_t *lut, int lim,
-                         int32_t *acc, uint8_t *wts, int32_t *sum) {
+static void attn_pv_mxu2(const t31_attn *a, int h, const int8_t *q, int q_stride, int rows, const uint8_t *q16, const int32_t *mx, const uint8_t *lut,
+                         int lim, int32_t *acc, uint8_t *wts, int32_t *sum) {
     const int T = a->T, groups = (T + 3) / 4;
     const int8_t *kp = a->kp + (size_t)h * a->G * 128, *vp = a->vp + (size_t)h * a->G * 128;
     int32_t total[ATT_TILE + 2][4] __attribute__((aligned(16))), mask[8] __attribute__((aligned(16)));
@@ -694,7 +744,7 @@ static void attn_pv_mxu2(const t31_attn *a, int h, const int8_t *q, int q_stride
         for (int r = 0; r < rows; r += 2) {
             const int8_t *q0 = q + (size_t)r * q_stride + h * 32, *q1 = r + 1 < rows ? q0 + q_stride : q0;
             attn_entries_mxu2(kp + (size_t)g0 * 128, q0, q1, (int32_t)(intptr_t)lut + mx[r], (int32_t)(intptr_t)lut + mx[r + 1 < rows ? r + 1 : r],
-                              zero_entry, plain, last ? mask : NULL, pa, pb);
+                              zero_entry, plain, last ? mask : NULL, q16[r / 2], pa, pb);
             uint8_t *wa8 = wts + (size_t)r * ATT_WROW, *wb8 = wa8 + ATT_WROW;
             for (int t = 0; t < n; t += 4) {
                 const uint8_t *e0 = (const uint8_t *)(intptr_t)pa[t], *e1 = (const uint8_t *)(intptr_t)pa[t + 1];
@@ -748,9 +798,13 @@ static void attn_run(void *p, const int8_t *q, int rows, const uint8_t *lut, int
 #ifdef TV_MXU2
             if (hd == 32) {
                 uint64_t t0 = tv_prof_time();
-                attn_max_mxu2(a, h, qt, C, n, mx);
+                uint8_t q16[ATT_TILE / 2 + 1];              // per pair of queries: both exact in int16 lanes
+                for (int r = 0; r < n; r += 2)
+                    q16[r / 2] = att_q16(qt + (size_t)r * C + h * 32, a->kmax + h * 32) &&
+                                 att_q16(qt + (size_t)(r + 1 < n ? r + 1 : r) * C + h * 32, a->kmax + h * 32);
+                attn_max_mxu2(a, h, qt, C, n, q16, mx);
                 uint64_t t1 = tv_prof_time();
-                attn_pv_mxu2(a, h, qt, C, n, mx, lut, lim, acc, wts, sum);
+                attn_pv_mxu2(a, h, qt, C, n, q16, mx, lut, lim, acc, wts, sum);
 #ifdef TV_KERNEL_CHECK
                 {
                     static long reported;
