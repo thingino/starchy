@@ -147,9 +147,10 @@ static void load_block(loader *L, tv_block *b, const char *prefix) {
     // Attention weights depend only on the integer gap to the row's max dot product.
     double score_scale = (double)b->s_q * b->s_k / sqrt((double)TV_HEAD_DIM);
     b->softmax_n = (int)ceil(log(254.0) / score_scale) + 1;      // 127 * exp(-gap * s) < 0.5 beyond
-    b->softmax_lut = malloc(b->softmax_n);
+    b->softmax_lut = malloc(b->softmax_n + 1);
     double v = 127.0, step = exp(-score_scale);             // 127 * exp(-g * s) by repeated multiplication
     for (int g = 0; g < b->softmax_n; g++, v *= step) b->softmax_lut[g] = (uint8_t)lrint(v);
+    b->softmax_lut[b->softmax_n] = 0;                       // one entry for "gap too large" (tv_attn_ops.run)
     // project reads codes q standing for (q + 128) * s_gelu + GELU_MIN: fold the constant part.
     tv_linear *p = &b->project;
     for (int n = 0; n < p->N; n++) {
@@ -243,6 +244,7 @@ void tv_model_free(tv_model *m) {
 }
 
 // ---------------------------------------------------------------- profiling
+const tv_attn_ops *tv_attn_fast;
 uint64_t tv_prof[TV_P_COUNT];
 static const char *const prof_names[TV_P_COUNT] = {"matmul (int8)", "matmul epilogue", "attention pass 1 (cpu)",
     "softmax", "attention pass 2 (cpu)",
@@ -383,6 +385,8 @@ typedef struct {
     int8_t *q8;                     // [T][192]
     int8_t *kh;                     // [heads][T][48]
     int8_t *vt;                     // [heads][nchunks][48][TV_KCH] values, transposed per key chunk
+    void *attn;                     // backend attention state (keys and values in its layout), or NULL
+    int fill_kv;                    // kh and vt are filled: generic attention, or a debug run
     int32_t *vacc[2];               // [TV_TILE][48] per core: weighted value sums of one head
     float *cos_t, *sin_t;           // [T][24] rotary tables (whole utterance)
     float *h, *qkv, *y, *ln2;       // tile buffers
@@ -398,6 +402,7 @@ static void scratch_alloc(scratch *s, const tv_dims *D, int T) {
     s->T = T;
     s->nchunks = (T + TV_KCH - 1) / TV_KCH;
     size_t vsize = (size_t)TV_HEADS * s->nchunks * TV_HEAD_DIM * TV_KCH;
+    s->attn = tv_attn_fast ? tv_attn_fast->create(T, TV_HEADS, TV_HEAD_DIM) : NULL;
     s->q8 = xmalloc((size_t)T * TV_C);
     s->kh = xmalloc((size_t)TV_HEADS * T * TV_HEAD_DIM);
     s->vt = xmalloc(vsize);
@@ -416,6 +421,7 @@ static void scratch_alloc(scratch *s, const tv_dims *D, int T) {
 }
 
 static void scratch_free(scratch *s) {
+    if (s->attn) tv_attn_fast->destroy(s->attn);
     tv_free(s->q8); tv_free(s->kh); tv_free(s->vt);
     for (int i = 0; i < 2; i++) tv_free(s->vacc[i]);
     tv_free(s->h); tv_free(s->qkv); tv_free(s->y); tv_free(s->ln2); tv_free(s->cos_t); tv_free(s->sin_t);
@@ -547,6 +553,8 @@ static void block_forward(ctx *c, const tv_block *b, const char *prefix, float *
             quantize(row, TV_C, b->s_q, s->q8 + (size_t)t * TV_C);
             quantize(row + TV_C, TV_C, b->s_k, kq);
             quantize(row + 2 * TV_C, TV_C, b->s_v, vq);
+            if (s->attn) tv_attn_fast->put_kv(s->attn, t, kq, vq);
+            if (!s->fill_kv) continue;
             for (int h = 0; h < TV_HEADS; h++) {
                 memcpy(s->kh + ((size_t)h * T + t) * TV_HEAD_DIM, kq + h * TV_HEAD_DIM, TV_HEAD_DIM);
                 for (int d = 0; d < TV_HEAD_DIM; d++) s->vt[vt_index(s, h, t, d)] = vq[h * TV_HEAD_DIM + d];
@@ -557,10 +565,14 @@ static void block_forward(ctx *c, const tv_block *b, const char *prefix, float *
     // ---- pass 2: attention per query tile (heads split over the cores), output projection, residual
     for (int t0 = 0; t0 < T; t0 += TV_TILE) {
         int rows = T - t0 < TV_TILE ? T - t0 : TV_TILE;
-        attn_job ja = {b, s, t0, rows, t0, 0, TV_HEADS / 2, 0, 0, 0, 0}, jb = {b, s, t0, rows, t0, TV_HEADS / 2, TV_HEADS, 1, 0, 0, 0};
-        tv_parallel2(attn_run, &ja, &jb);
-        tv_prof[TV_P_ATTN_DOT] += ja.t_qk + jb.t_qk;     // pass 1
-        tv_prof[TV_P_ATTN_PV] += ja.t_pv + jb.t_pv;      // pass 2: dots again, weights, weights . values
+        if (s->attn) {
+            tv_attn_fast->run(s->attn, s->q8 + (size_t)t0 * TV_C, rows, b->softmax_lut, b->softmax_n, b->s_v, s->y);
+        } else {
+            attn_job ja = {b, s, t0, rows, t0, 0, TV_HEADS / 2, 0, 0, 0, 0}, jb = {b, s, t0, rows, t0, TV_HEADS / 2, TV_HEADS, 1, 0, 0, 0};
+            tv_parallel2(attn_run, &ja, &jb);
+            tv_prof[TV_P_ATTN_DOT] += ja.t_qk + jb.t_qk;     // pass 1
+            tv_prof[TV_P_ATTN_PV] += ja.t_pv + jb.t_pv;      // pass 2: dots again, weights, weights . values
+        }
         quantize(s->y, rows * TV_C, b->s_attn, s->i8);
         snprintf(name, sizeof name, "%s.attn", prefix); dbg_tile(c, &s->d_attn, name, TV_I8, s->i8, t0, rows, TV_C, T);
         linear_add(c, &b->out, s->i8, rows, x + (size_t)t0 * TV_C);
@@ -606,6 +618,7 @@ static void stack_forward(ctx *c, const tv_stack *st, const char *name, float *x
     const tv_dims *D = c->dims;
     scratch s;
     scratch_alloc(&s, c->dims, T);
+    s.fill_kv = !s.attn || c->opt->debug;
     char buf[96];
     for (int i = 0; i < st->count; i++) {
         snprintf(buf, sizeof buf, "%s.blocks.%d", name, i);

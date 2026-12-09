@@ -53,6 +53,20 @@ void tv_parallel2(void (*fn)(void *), void *a, void *b);
 // Exact int32 dot products: out[n] = sum_k x[k] * W[n*K + k]. K % 16 == 0.
 void tv_dot_rows_i8(const int8_t *x, const int8_t *W, int N, int K, int32_t *out);
 
+// Optional fast attention, installed by a backend in tv_kernels_init (NULL: the generic two-pass
+// loop in tv.c over tv_dot_rows_i8). The backend keeps the int8 keys and values of one stack in
+// its own layout. Results are the same integers, so the output is identical.
+typedef struct {
+    void *(*create)(int T, int heads, int head_dim);
+    void (*destroy)(void *a);
+    // keys and values [heads * head_dim] of position t (every t < T before run)
+    void (*put_kv)(void *a, int t, const int8_t *k, const int8_t *v);
+    // queries q[rows][C] (C = heads * head_dim) -> y[rows][C] = sum_k w * v * (s_v / sum_k w) per head,
+    // w = lut[row max - score] for gaps below lim, else 0. lut[lim] must be readable and 0.
+    void (*run)(void *a, const int8_t *q, int rows, const uint8_t *lut, int lim, float s_v, float *y);
+} tv_attn_ops;
+extern const tv_attn_ops *tv_attn_fast;
+
 #ifdef __cplusplus
 }
 #endif

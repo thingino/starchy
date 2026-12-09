@@ -29,7 +29,8 @@ void *tv_alloc(size_t n) {
 
 void tv_free(void *p) { free(p); }
 
-void tv_kernels_init(void) {}
+static const tv_attn_ops attn_ops;
+void tv_kernels_init(void) { tv_attn_fast = &attn_ops; }
 
 // Per-linear data. Weights row-major [N4][K] (N padded to 4 with zero rows); the MXU2 kernels
 // read them interleaved, 4 rows per 16-byte step: [N4/4][K/16][4][16], one sequential stream.
@@ -75,7 +76,6 @@ int tv_linear_prepare(tv_linear *L) {
     tv_free(w);
     B->w = wi;
 #endif
-    if (getenv("TV_DEBUG_RUN")) fprintf(stderr, "linear N %d K %d run %d\n", L->N, L->K, B->run);
     L->backend = B;
     return 0;
 }
@@ -100,6 +100,10 @@ typedef v4f32 v4f32_ua __attribute__((aligned(1), may_alias));
 #define DOT __builtin_mxu2_dotps_h
 #define DAH __builtin_mxu2_dadds_h
 #define DAW __builtin_mxu2_dadds_w
+// GCC's instruction schedulers hoist loads and products far ahead of their uses, which runs these
+// kernels out of the 32 vector registers and spills accumulators inside the loops; source order
+// is already arranged for the pipeline.
+#define TV_KERNEL_FN __attribute__((noinline, optimize("no-schedule-insns", "no-schedule-insns2")))
 
 // shufv(a, b, c)[i] = (c[i] & 1 ? a : b)[c[i] >> 1]: even / odd int32 lanes of a then b.
 static const v16i8 SH_E = {1, 3, 5, 7, 17, 19, 21, 23, 0, 2, 4, 6, 16, 18, 20, 22};
@@ -292,7 +296,7 @@ static inline __attribute__((always_inline)) void linear_run_t(const tv_linear *
 }
 
 #define TV_MM_INSTANCE(name, mode, kind) \
-    static __attribute__((noinline)) void name(const tv_linear *L, const int8_t *x, int T, void *out, const tv_epilogue *e) { \
+    static TV_KERNEL_FN void name(const tv_linear *L, const int8_t *x, int T, void *out, const tv_epilogue *e) { \
         linear_run_t(L, x, T, out, e, mode, kind); \
     }
 TV_MM_INSTANCE(mm_store_k128, TV_EPI_STORE, MM_K128)
@@ -398,6 +402,333 @@ long tv_linear_run(const tv_linear *L, const int8_t *x, int T, void *out, const 
     return 0;
 }
 #endif
+
+// ---------------------------------------------------------------- attention
+// Keys and values of a stack, grouped 4 positions x 4 dims per 16 bytes:
+//   keys   [head][group][dim / 4][4 positions][4 dims]   one position per int32 lane
+//   values [head][group][dim / 4][4 dims][4 positions]   one dim per int32 lane
+// A query's 4 dims (or the weights of 4 positions) repeated in every lane then give, with
+// dotps_h + dadds_w, the scores of 4 positions (or 4 dims of the weighted sum) per vector:
+// no horizontal sums. Groups past T are zero.
+#define ATT_TILE 64                 // queries per call of the kernels
+#define ATT_CH 32                   // key groups per chunk (128 positions): keys, values and weights stay in L1
+
+typedef struct {
+    int T, heads, hd, G;            // G groups allocated per head
+    int8_t *kp, *vp;
+} t31_attn;
+
+static void *attn_create(int T, int heads, int head_dim) {
+    t31_attn *a = tv_alloc(sizeof *a);
+    a->T = T, a->heads = heads, a->hd = head_dim;
+    a->G = (((T + 3) / 4 + 3) & ~3) + 4;
+    size_t size = (size_t)heads * a->G * head_dim * 4;
+    a->kp = tv_alloc(size);
+    a->vp = tv_alloc(size);
+    memset(a->kp, 0, size);
+    memset(a->vp, 0, size);
+    return a;
+}
+
+static void attn_destroy(void *p) {
+    t31_attn *a = p;
+    tv_free(a->kp); tv_free(a->vp); tv_free(a);
+}
+
+static void attn_put_kv(void *p, int t, const int8_t *k, const int8_t *v) {
+    t31_attn *a = p;
+    const int hd = a->hd;
+    for (int h = 0; h < a->heads; h++) {
+        size_t base = ((size_t)h * a->G + t / 4) * hd * 4;
+        for (int d = 0; d < hd; d++) {
+            a->kp[base + (d / 4) * 16 + (t % 4) * 4 + d % 4] = k[h * hd + d];
+            a->vp[base + (d / 4) * 16 + (d % 4) * 4 + t % 4] = v[h * hd + d];
+        }
+    }
+}
+
+// Plain C over the same layout (any head_dim; the reference for the MXU2 kernels).
+static void attn_head_c(const t31_attn *a, int h, const int8_t *q, int q_stride, int rows, const uint8_t *lut, int lim,
+                        int32_t *acc, int acc_stride, int32_t *sum) {
+    const int hd = a->hd, T = a->T;
+    const int8_t *kp = a->kp + (size_t)h * a->G * hd * 4, *vp = a->vp + (size_t)h * a->G * hd * 4;
+    int32_t *sc = malloc((size_t)T * sizeof(int32_t));
+    for (int r = 0; r < rows; r++) {
+        const int8_t *qr = q + (size_t)r * q_stride + h * hd;
+        int32_t *ar = acc + (size_t)r * acc_stride, m = INT32_MIN, total = 0;
+        for (int t = 0; t < T; t++) {
+            const int8_t *kg = kp + (size_t)(t / 4) * hd * 4 + (t % 4) * 4;
+            int32_t x = 0;
+            for (int d = 0; d < hd; d++) x += qr[d] * kg[(d / 4) * 16 + d % 4];
+            sc[t] = x;
+            if (x > m) m = x;
+        }
+        for (int d = 0; d < hd; d++) ar[d] = 0;
+        for (int t = 0; t < T; t++) {
+            uint32_t gap = (uint32_t)(m - sc[t]);
+            int32_t w = gap < (uint32_t)lim ? lut[gap] : 0;
+            if (!w) continue;
+            const int8_t *vg = vp + (size_t)(t / 4) * hd * 4 + t % 4;
+            for (int d = 0; d < hd; d++) ar[d] += w * vg[(d / 4) * 16 + (d % 4) * 4];
+            total += w;
+        }
+        sum[r] = total;
+    }
+    free(sc);
+}
+
+#ifdef TV_MXU2
+#define DPW __builtin_mxu2_dotps_w
+#define ST4(p, v) (*(v4i32_ua *)(p) = (v))
+#define LD4(p) (*(const v4i32_ua *)(p))
+
+// The 8 dim groups of a query row (head_dim 32), each repeated in the 4 lanes.
+#define ATT_QREPS(x, q) \
+    v16i8 x##lo = LDB(q), x##hi = LDB((q) + 16); \
+    const v16i8 x##0 = (v16i8)__builtin_mxu2_repi_w((v4i32)x##lo, 0), x##1 = (v16i8)__builtin_mxu2_repi_w((v4i32)x##lo, 1), \
+                x##2 = (v16i8)__builtin_mxu2_repi_w((v4i32)x##lo, 2), x##3 = (v16i8)__builtin_mxu2_repi_w((v4i32)x##lo, 3), \
+                x##4 = (v16i8)__builtin_mxu2_repi_w((v4i32)x##hi, 0), x##5 = (v16i8)__builtin_mxu2_repi_w((v4i32)x##hi, 1), \
+                x##6 = (v16i8)__builtin_mxu2_repi_w((v4i32)x##hi, 2), x##7 = (v16i8)__builtin_mxu2_repi_w((v4i32)x##hi, 3)
+
+// Scores of 2 queries against the 2 key groups at kk: a0/a1 = query a, b0/b1 = query b, one lane
+// per position. k0/k1 hold the step being multiplied; the next step's vectors are loaded between
+// the products and their accumulation, so neither waits on a load or on a product.
+#define ATT_DG(j, ACC, nk0, nk1) \
+    h0 = DOT(qa##j, k0); h1 = DOT(qa##j, k1); h2 = DOT(qb##j, k0); h3 = DOT(qb##j, k1); \
+    k0 = LDB(nk0); k1 = LDB(nk1); \
+    ACC(a0, h0, ea); ACC(a1, h1, ea); ACC(b0, h2, eb); ACC(b1, h3, eb)
+#define ATT_SCORES(FIRST, REST) \
+    ATT_DG(0, FIRST, kk + 16, kk + 144); ATT_DG(1, REST, kk + 32, kk + 160); ATT_DG(2, REST, kk + 48, kk + 176); \
+    ATT_DG(3, REST, kk + 64, kk + 192); ATT_DG(4, REST, kk + 80, kk + 208); ATT_DG(5, REST, kk + 96, kk + 224); \
+    ATT_DG(6, REST, kk + 112, kk + 240); ATT_DG(7, REST, kk + 256, kk + 384)
+#define ATT_SET(a, h, e) a = DPW(h, one)
+#define ATT_ADD(a, h, e) a = DAW(a, h, one)
+#define ATT_SUB0(a, h, e) a = __builtin_mxu2_dsubs_w(e, h, one)
+#define ATT_SUB(a, h, e) a = __builtin_mxu2_dsubs_w(a, h, one)
+
+// Lane masks for the 8 positions from t0: `valid` where t < T, else `invalid`.
+static inline void att_masks(int32_t *m, int t0, int T, int32_t valid, int32_t invalid) {
+    for (int i = 0; i < 8; i++) m[i] = t0 + i < T ? valid : invalid;
+}
+
+// Pass 1: mx[r] = the largest score of query r over all positions. Leaf function: vector
+// registers do not survive calls on this toolchain.
+static TV_KERNEL_FN void attn_max_mxu2(const t31_attn *a, int h, const int8_t *q, int q_stride, int rows, int32_t *mx) {
+    const v8i16 one = ONE_H;
+    const int T = a->T, groups = (T + 3) / 4;
+    const int8_t *kp = a->kp + (size_t)h * a->G * 128;
+    int32_t best[ATT_TILE + 2][4] __attribute__((aligned(16))), mask[8] __attribute__((aligned(16)));
+    const v4i32 lowest = __builtin_mxu2_mfcpu_w(INT32_MIN);
+    for (int r = 0; r < rows + 1; r++) ST4(best[r], lowest);
+    for (int g0 = 0; g0 < groups; g0 += ATT_CH) {
+        const int last = g0 + ATT_CH >= groups, gn = last ? groups - g0 : ATT_CH;
+        const int iters = (gn + 1) / 2, plain = last ? iters - 1 : iters;
+        if (last) att_masks(mask, (g0 + 2 * plain) * 4, T, INT32_MAX, INT32_MIN);
+        for (int r = 0; r < rows; r += 2) {
+            const int8_t *q0 = q + (size_t)r * q_stride + h * 32, *q1 = r + 1 < rows ? q0 + q_stride : q0;
+            ATT_QREPS(qa, q0);
+            ATT_QREPS(qb, q1);
+            v4i32 ma = LD4(best[r]), mb = LD4(best[r + 1]), a0, a1, b0, b1;
+            const int8_t *kk = kp + (size_t)g0 * 128;
+            v16i8 k0 = LDB(kk), k1 = LDB(kk + 128);
+            v8i16 h0, h1, h2, h3;
+            for (int i = 0; i < plain; i++, kk += 256) {
+                ATT_SCORES(ATT_SET, ATT_ADD);
+                ma = __builtin_mxu2_maxs_w(ma, a0); mb = __builtin_mxu2_maxs_w(mb, b0);
+                ma = __builtin_mxu2_maxs_w(ma, a1); mb = __builtin_mxu2_maxs_w(mb, b1);
+            }
+            if (last) {                                 // positions past T must not count
+                const v4i32 m0 = LD4(mask), m1 = LD4(mask + 4);
+                ATT_SCORES(ATT_SET, ATT_ADD);
+                ma = __builtin_mxu2_maxs_w(ma, __builtin_mxu2_mins_w(a0, m0)); mb = __builtin_mxu2_maxs_w(mb, __builtin_mxu2_mins_w(b0, m0));
+                ma = __builtin_mxu2_maxs_w(ma, __builtin_mxu2_mins_w(a1, m1)); mb = __builtin_mxu2_maxs_w(mb, __builtin_mxu2_mins_w(b1, m1));
+            }
+            ST4(best[r], ma); ST4(best[r + 1], mb);
+        }
+    }
+    for (int r = 0; r < rows; r++) {
+        int32_t m = best[r][0];
+        for (int i = 1; i < 4; i++) m = best[r][i] > m ? best[r][i] : m;
+        mx[r] = m;
+    }
+}
+
+// Pass 2a (leaf): scores of 2 queries against `plain` pairs of key groups (+ one masked pair when
+// mask is set), turned into the addresses of their table entries: lut + min(max - score, lim).
+// ea/eb = lut + the query's max, ez = lut + lim (the shared zero entry).
+static TV_KERNEL_FN void attn_entries_mxu2(const int8_t *kk, const int8_t *q0, const int8_t *q1, int32_t ea_, int32_t eb_, int32_t ez_,
+                                                        int plain, const int32_t *mask, int32_t *oa, int32_t *ob) {
+    const v8i16 one = ONE_H;
+    ATT_QREPS(qa, q0);
+    ATT_QREPS(qb, q1);
+    const v4i32 ea = __builtin_mxu2_mfcpu_w(ea_), eb = __builtin_mxu2_mfcpu_w(eb_), ez = __builtin_mxu2_mfcpu_w(ez_);
+    v4i32 a0, a1, b0, b1;
+    v16i8 k0 = LDB(kk), k1 = LDB(kk + 128);
+    v8i16 h0, h1, h2, h3;
+    for (int i = 0; i < plain; i++, kk += 256, oa += 8, ob += 8) {
+        ATT_SCORES(ATT_SUB0, ATT_SUB);                  // e - score
+        a0 = __builtin_mxu2_mins_w(a0, ez); b0 = __builtin_mxu2_mins_w(b0, ez); a1 = __builtin_mxu2_mins_w(a1, ez); b1 = __builtin_mxu2_mins_w(b1, ez);
+        ST4(oa, a0); ST4(ob, b0); ST4(oa + 4, a1); ST4(ob + 4, b1);
+    }
+    if (mask) {                                         // positions past T get the zero entry
+        const v4i32 m0 = LD4(mask), m1 = LD4(mask + 4);
+        ATT_SCORES(ATT_SUB0, ATT_SUB);
+#define ATT_TAIL(d, m) __builtin_mxu2_mins_w(__builtin_mxu2_maxs_w(d, m), ez)
+        ST4(oa, ATT_TAIL(a0, m0)); ST4(ob, ATT_TAIL(b0, m0));
+        ST4(oa + 4, ATT_TAIL(a1, m1)); ST4(ob + 4, ATT_TAIL(b1, m1));
+#undef ATT_TAIL
+    }
+}
+
+// Pass 2b (leaf): ar/br[32] += weights . values over `quads` x 16 positions for 2 queries, and
+// ta/tb[4] += the weights (lane sums). A weight quad repeated in every lane against
+// [4 dims][4 positions] gives 4 dims per vector.
+#define ATT_VPAIR(next, NEXT_W, A0, A1, B0, B1) \
+    t0 = DOT(wa, v0); t1 = DOT(wb, v0); t2 = DOT(wa, v1); t3 = DOT(wb, v1); \
+    NEXT_W; v0 = LDB(vv + (next)); v1 = LDB(vv + (next) + 16); \
+    A0 = DAW(A0, t0, one); B0 = DAW(B0, t1, one); A1 = DAW(A1, t2, one); B1 = DAW(B1, t3, one)
+#define ATT_W(i) wa = (v16i8)__builtin_mxu2_repi_w(wva, i); wb = (v16i8)__builtin_mxu2_repi_w(wvb, i)
+// One group of 4 positions; the weights of the next group are set up behind the last products.
+#define ATT_VGROUP(NEXT_W) \
+    ATT_VPAIR(32, , A0, A1, B0, B1); ATT_VPAIR(64, , A2, A3, B2, B3); ATT_VPAIR(96, , A4, A5, B4, B5); ATT_VPAIR(128, NEXT_W, A6, A7, B6, B7); vv += 128
+
+static TV_KERNEL_FN void attn_wv_mxu2(const int8_t *vv, const uint8_t *wa8, const uint8_t *wb8, int quads, int32_t *ar, int32_t *br,
+                                                   int32_t *ta, int32_t *tb) {
+    const v8i16 one = ONE_H;
+    {
+        const v16i8 ones = (v16i8)__builtin_mxu2_li_b(1);
+        v8i16 sa = DOT(LDB(wa8), ones), sb = DOT(LDB(wb8), ones);     // 16 x 127 per lane at most over a chunk
+        for (int j = 1; j < quads; j++) {
+            sa = DAH(sa, LDB(wa8 + 16 * j), ones);
+            sb = DAH(sb, LDB(wb8 + 16 * j), ones);
+        }
+        ST4(ta, DAW(LD4(ta), sa, one));
+        ST4(tb, DAW(LD4(tb), sb, one));
+    }
+    v4i32 A0 = LD4(ar), A1 = LD4(ar + 4), A2 = LD4(ar + 8), A3 = LD4(ar + 12), A4 = LD4(ar + 16), A5 = LD4(ar + 20), A6 = LD4(ar + 24), A7 = LD4(ar + 28);
+    v4i32 B0 = LD4(br), B1 = LD4(br + 4), B2 = LD4(br + 8), B3 = LD4(br + 12), B4 = LD4(br + 16), B5 = LD4(br + 20), B6 = LD4(br + 24), B7 = LD4(br + 28);
+    v16i8 v0 = LDB(vv), v1 = LDB(vv + 16), wa, wb;
+    v8i16 t0, t1, t2, t3;
+    for (int j = 0; j < quads; j++) {
+        const v4i32 wva = (v4i32)LDB(wa8 + 16 * j), wvb = (v4i32)LDB(wb8 + 16 * j);
+        ATT_W(0);
+        ATT_VGROUP(ATT_W(1)); ATT_VGROUP(ATT_W(2)); ATT_VGROUP(ATT_W(3)); ATT_VGROUP();
+    }
+    ST4(ar, A0); ST4(ar + 4, A1); ST4(ar + 8, A2); ST4(ar + 12, A3); ST4(ar + 16, A4); ST4(ar + 20, A5); ST4(ar + 24, A6); ST4(ar + 28, A7);
+    ST4(br, B0); ST4(br + 4, B1); ST4(br + 8, B2); ST4(br + 12, B3); ST4(br + 16, B4); ST4(br + 20, B5); ST4(br + 24, B6); ST4(br + 28, B7);
+}
+
+// Pass 2: per chunk of keys, first the weights of every query (keys and the weight table in
+// L1), then weights . values (values and the sums in L1). acc [ATT_TILE + 1][32] and
+// wts [ATT_TILE + 1][ATT_WROW] are scratch with a spare row for an odd query count.
+#define ATT_WROW (ATT_CH * 4 + 16)
+static void attn_pv_mxu2(const t31_attn *a, int h, const int8_t *q, int q_stride, int rows, const int32_t *mx, const uint8_t *lut, int lim,
+                         int32_t *acc, uint8_t *wts, int32_t *sum) {
+    const int T = a->T, groups = (T + 3) / 4;
+    const int8_t *kp = a->kp + (size_t)h * a->G * 128, *vp = a->vp + (size_t)h * a->G * 128;
+    int32_t total[ATT_TILE + 2][4] __attribute__((aligned(16))), mask[8] __attribute__((aligned(16)));
+    int32_t pa[ATT_CH * 4 + 8] __attribute__((aligned(16))), pb[ATT_CH * 4 + 8] __attribute__((aligned(16)));
+    const int32_t zero_entry = (int32_t)(intptr_t)(lut + lim);
+    memset(total, 0, sizeof total);
+    memset(acc, 0, (size_t)(rows + 1) * 32 * sizeof(int32_t));
+    for (int g0 = 0; g0 < groups; g0 += ATT_CH) {
+        const int last = g0 + ATT_CH >= groups, gn = last ? groups - g0 : ATT_CH;
+        const int iters = (gn + 1) / 2, plain = last ? iters - 1 : iters, quads = (iters + 1) / 2, n = iters * 8;
+        if (last) att_masks(mask, (g0 + 2 * plain) * 4, T, 0, zero_entry);
+        for (int r = 0; r < rows; r += 2) {
+            const int8_t *q0 = q + (size_t)r * q_stride + h * 32, *q1 = r + 1 < rows ? q0 + q_stride : q0;
+            attn_entries_mxu2(kp + (size_t)g0 * 128, q0, q1, (int32_t)(intptr_t)lut + mx[r], (int32_t)(intptr_t)lut + mx[r + 1 < rows ? r + 1 : r],
+                              zero_entry, plain, last ? mask : NULL, pa, pb);
+            uint8_t *wa8 = wts + (size_t)r * ATT_WROW, *wb8 = wa8 + ATT_WROW;
+            for (int t = 0; t < n; t += 4) {
+                const uint8_t *e0 = (const uint8_t *)(intptr_t)pa[t], *e1 = (const uint8_t *)(intptr_t)pa[t + 1];
+                const uint8_t *e2 = (const uint8_t *)(intptr_t)pa[t + 2], *e3 = (const uint8_t *)(intptr_t)pa[t + 3];
+                const uint8_t *f0 = (const uint8_t *)(intptr_t)pb[t], *f1 = (const uint8_t *)(intptr_t)pb[t + 1];
+                const uint8_t *f2 = (const uint8_t *)(intptr_t)pb[t + 2], *f3 = (const uint8_t *)(intptr_t)pb[t + 3];
+                uint8_t x0 = *e0, x1 = *e1, x2 = *e2, x3 = *e3, y0 = *f0, y1 = *f1, y2 = *f2, y3 = *f3;
+                wa8[t] = x0; wa8[t + 1] = x1; wa8[t + 2] = x2; wa8[t + 3] = x3;
+                wb8[t] = y0; wb8[t + 1] = y1; wb8[t + 2] = y2; wb8[t + 3] = y3;
+            }
+            if (n & 8) memset(wa8 + n, 0, 8), memset(wb8 + n, 0, 8);    // the values loop takes 16 positions at a time
+        }
+        for (int r = 0; r < rows; r += 2)
+            attn_wv_mxu2(vp + (size_t)g0 * 128, wts + (size_t)r * ATT_WROW, wts + (size_t)(r + 1) * ATT_WROW, quads, acc + (size_t)r * 32,
+                         acc + (size_t)(r + 1) * 32, total[r], total[r + 1]);
+    }
+    for (int r = 0; r < rows; r++) sum[r] = total[r][0] + total[r][1] + total[r][2] + total[r][3];
+}
+
+// y[r][d] = (float)acc[r][d] * f[r], 32 dims.
+static __attribute__((noinline)) void attn_scale_mxu2(const int32_t *acc, const float *f, int rows, float *y, int y_stride) {
+    for (int r = 0; r < rows; r++) {
+        const int32_t *ar = acc + (size_t)r * 32;
+        float *yr = y + (size_t)r * y_stride;
+        const v4f32 fv = __builtin_mxu2_mffpu_w(f[r]);
+        v4f32 c0 = __builtin_mxu2_vcvtssw(LD4(ar)), c1 = __builtin_mxu2_vcvtssw(LD4(ar + 4)), c2 = __builtin_mxu2_vcvtssw(LD4(ar + 8)), c3 = __builtin_mxu2_vcvtssw(LD4(ar + 12));
+        v4f32 c4 = __builtin_mxu2_vcvtssw(LD4(ar + 16)), c5 = __builtin_mxu2_vcvtssw(LD4(ar + 20)), c6 = __builtin_mxu2_vcvtssw(LD4(ar + 24)), c7 = __builtin_mxu2_vcvtssw(LD4(ar + 28));
+        c0 = __builtin_mxu2_fmul_w(c0, fv); c1 = __builtin_mxu2_fmul_w(c1, fv); c2 = __builtin_mxu2_fmul_w(c2, fv); c3 = __builtin_mxu2_fmul_w(c3, fv);
+        c4 = __builtin_mxu2_fmul_w(c4, fv); c5 = __builtin_mxu2_fmul_w(c5, fv); c6 = __builtin_mxu2_fmul_w(c6, fv); c7 = __builtin_mxu2_fmul_w(c7, fv);
+        *(v4f32_ua *)yr = c0; *(v4f32_ua *)(yr + 4) = c1; *(v4f32_ua *)(yr + 8) = c2; *(v4f32_ua *)(yr + 12) = c3;
+        *(v4f32_ua *)(yr + 16) = c4; *(v4f32_ua *)(yr + 20) = c5; *(v4f32_ua *)(yr + 24) = c6; *(v4f32_ua *)(yr + 28) = c7;
+    }
+}
+#endif
+
+static void attn_run(void *p, const int8_t *q, int rows, const uint8_t *lut, int lim, float s_v, float *y) {
+    const t31_attn *a = p;
+    const int hd = a->hd, C = a->heads * hd;
+    int32_t *acc = tv_alloc((size_t)(ATT_TILE + 1) * hd * sizeof(int32_t));
+#ifdef TV_MXU2
+    uint8_t *wts = tv_alloc((size_t)(ATT_TILE + 1) * ATT_WROW);
+#endif
+    int32_t mx[ATT_TILE + 1], sum[ATT_TILE + 1];
+    float f[ATT_TILE];
+    (void)mx; (void)f;
+    for (int r0 = 0; r0 < rows; r0 += ATT_TILE) {
+        const int n = rows - r0 < ATT_TILE ? rows - r0 : ATT_TILE;
+        const int8_t *qt = q + (size_t)r0 * C;
+        for (int h = 0; h < a->heads; h++) {
+            float *yh = y + (size_t)r0 * C + h * hd;
+#ifdef TV_MXU2
+            if (hd == 32) {
+                uint64_t t0 = tv_time_us();
+                attn_max_mxu2(a, h, qt, C, n, mx);
+                uint64_t t1 = tv_time_us();
+                attn_pv_mxu2(a, h, qt, C, n, mx, lut, lim, acc, wts, sum);
+#ifdef TV_KERNEL_CHECK
+                {
+                    static long reported;
+                    int32_t *ref = malloc((size_t)n * hd * sizeof(int32_t)), rsum[ATT_TILE];
+                    attn_head_c(a, h, qt, C, n, lut, lim, ref, hd, rsum);
+                    for (int r = 0; r < n; r++)
+                        if ((rsum[r] != sum[r] || memcmp(ref + (size_t)r * hd, acc + (size_t)r * hd, hd * sizeof(int32_t))) && reported++ < 10)
+                            fprintf(stderr, "ATTENTION CHECK: T %d head %d row %d (of %d): sum %d ref %d, acc[0] %d ref %d\n", a->T, h, r0 + r, rows,
+                                    (int)sum[r], (int)rsum[r], (int)acc[(size_t)r * hd], (int)ref[(size_t)r * hd]);
+                    free(ref);
+                }
+#endif
+                for (int r = 0; r < n; r++) f[r] = s_v / (float)sum[r];
+                attn_scale_mxu2(acc, f, n, yh, C);
+                uint64_t t2 = tv_time_us();
+                tv_prof[TV_P_ATTN_DOT] += t1 - t0;
+                tv_prof[TV_P_ATTN_PV] += t2 - t1;
+                continue;
+            }
+#endif
+            uint64_t t0 = tv_time_us();
+            attn_head_c(a, h, qt, C, n, lut, lim, acc, hd, sum);
+            for (int r = 0; r < n; r++)
+                for (int d = 0; d < hd; d++) yh[(size_t)r * C + d] = (float)acc[(size_t)r * hd + d] * (s_v / (float)sum[r]);
+            tv_prof[TV_P_ATTN_PV] += tv_time_us() - t0;
+        }
+    }
+    tv_free(acc);
+#ifdef TV_MXU2
+    tv_free(wts);
+#endif
+}
+
+static const tv_attn_ops attn_ops = {attn_create, attn_destroy, attn_put_kv, attn_run};
 
 void tv_parallel2(void (*fn)(void *), void *a, void *b) { fn(a); fn(b); }
 
