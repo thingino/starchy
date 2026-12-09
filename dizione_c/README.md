@@ -39,14 +39,18 @@ Each file follows its C++ counterpart function by function, so the two read side
 
 What differs from the C++ port, on purpose:
 
-- **Memory.** Results live in a scratch arena emptied at the end of each `dz_phonemize`; what the
-  phonemizer keeps (tables, word cache) is in its own arena. No reference counting, no frees.
+- **Memory.** Results live in a scratch arena emptied at the end of each `dz_phonemize` (each
+  rewriting pass, word and clause also gives back what it used); what the phonemizer keeps
+  (tables, word cache) is in its own arena. No reference counting, no frees one by one.
 - **Errors.** The C++ exceptions are a `longjmp` to the public function, with the same message.
 - **Phones** are symbol ids, not strings (every rule gives phones of the inventory).
 - **The unknown-word model** turns its int8 weights into float at the first unknown word, not
   at start (1.8 MB that most texts never need). The arithmetic is the same, float for float.
 - **Not ported:** the user's own pronunciation list (`add_overrides`), and the unpacked data
   (`lexicon.tsv`, `g2p.npz`): the container must be the `--compact` one.
+
+The JSON files are read with `strtod`, so the numeric locale must be "C" (it is unless the
+program calls `setlocale`).
 
 Build with `-ffp-contract=off` (as ISO C++ compiles the reference): the float sums of the
 unknown-word model must not be fused into multiply-adds.
