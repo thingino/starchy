@@ -1,7 +1,7 @@
 # dizione in C
 
 English text to phoneme ids and stress for the tiny-voca engine: the phonemizer of
-`third_party/dizione` (C++17) ported to C11 (GNU extensions; libc and libm only), so that a
+`tests/reference/dizione_cpp` (C++17) ported to C11 (GNU extensions; libc and libm only), so that a
 camera binary needs no C++ runtime. For the same data it gives the same ids and stress, and the
 same error messages, as the C++ port: `tests/gate.sh` checks that, input by input.
 

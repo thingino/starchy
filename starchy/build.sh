@@ -3,6 +3,7 @@
 #
 #   starchy/build.sh host OUT          x86 and the like: gcc, engine/tv_kernels_t31.c in plain C
 #   TC=/path/to/toolchain/bin starchy/build.sh t31 OUT      Ingenic T31: static, MXU2 kernels, stripped
+#   TC=/path/to/toolchain/bin starchy/build.sh mips OUT     any Ingenic (T21/T23 have no MXU2): static, plain C
 #
 # OPT (default -O2) is the optimization of the phonemizer and the command; the engine is
 # always -O2. The phonemizer and starchy.c are built with -ffp-contract=off: their float
@@ -15,16 +16,17 @@ OPT=${OPT:--O2}
 case $target in
 host) cc=${CC:-gcc}; engine_flags=""; link="" ;;
 t31) cc=$TC/mipsel-linux-gcc; engine_flags="-mmxu2 -DTV_MXU2"; link="-static" ;;
+mips) cc=$TC/mipsel-linux-gcc; engine_flags=""; link="-static" ;;
 *) echo "unknown target $target"; exit 2 ;;
 esac
 obj=$out.obj; mkdir -p "$obj"
-for f in engine/tv.c engine/tv_dsp.c engine/tv_kernels_t31.c firmware/main/sentences.c; do
-    $cc -O2 -std=gnu11 $engine_flags -ffunction-sections -fdata-sections -Iengine -Ifirmware/main -c $f -o "$obj/$(basename $f .c).o"
+for f in engine/tv.c engine/tv_dsp.c engine/tv_kernels_t31.c starchy/sentences.c; do
+    $cc -O2 -std=gnu11 $engine_flags -ffunction-sections -fdata-sections -Iengine -Istarchy -c $f -o "$obj/$(basename $f .c).o"
 done
 for f in dizione_c/*.c starchy/starchy.c; do
-    $cc $OPT -std=gnu11 -ffp-contract=off -ffunction-sections -fdata-sections -Wall -Wextra -Iengine -Ifirmware/main -Idizione_c -c $f -o "$obj/$(basename $f .c).o"
+    $cc $OPT -std=gnu11 -ffp-contract=off -ffunction-sections -fdata-sections -Wall -Wextra -Iengine -Istarchy -Idizione_c -c $f -o "$obj/$(basename $f .c).o"
 done
 $cc $link -Wl,--gc-sections "$obj"/*.o -o "$out" -lm -lpthread
-[ $target = t31 ] && $TC/mipsel-linux-strip "$out"
+[ $target = host ] || $TC/mipsel-linux-strip "$out"
 rm -r "$obj"
 ls -l "$out"

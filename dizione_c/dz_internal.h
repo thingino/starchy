@@ -1,6 +1,6 @@
 // Shared by the files of the C port of dizione. Not a public header.
 //
-// The port follows third_party/dizione file by file and function by function, so the two can
+// The port follows tests/reference/dizione_cpp file by file and function by function, so the two can
 // be read side by side; comments here only say what differs from the C++.
 //
 // Memory: results live in a scratch arena (dz_talloc) that dz_phonemize empties when it

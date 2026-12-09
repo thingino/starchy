@@ -6,7 +6,7 @@
 // 16 kHz by default: rac on raptor plays 24 kHz PCM silently.
 //
 // Plain C (the phonemizer is dizione_c), so the camera binary carries no C++ runtime. It does
-// what starchy.cpp does, sample for sample.
+// what tests/reference/starchy.cpp does, sample for sample.
 #include "dz.h"
 #include "sentences.h"
 #include "tv.h"

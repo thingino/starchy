@@ -1,6 +1,6 @@
 // dizione in C: English text to phoneme ids and stress, for the tiny-voca engine.
 //
-// A port of the C++ dizione port in third_party/dizione (itself a port of
+// A port of the C++ dizione port in tests/reference/dizione_cpp (itself a port of
 // https://github.com/n4ze3m/dizione): for the same data it gives the same ids and stress for
 // every text (dizione_c/tests/gate.sh checks that). C11 with GNU extensions, libc and libm only.
 //

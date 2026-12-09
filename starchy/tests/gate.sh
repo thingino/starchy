@@ -1,5 +1,5 @@
 #!/bin/bash
-# starchy in C (starchy.c + dizione_c) against starchy in C++ (starchy.cpp + third_party/dizione):
+# starchy in C (starchy.c + dizione_c) against starchy in C++ (starchy.cpp + tests/reference/dizione_cpp):
 # the same PCM, byte for byte, for every text of texts.txt at both rates and a few options.
 # Output goes to files, not pipes: a pipe turns the real-time padding on.
 #
@@ -12,8 +12,8 @@ ST_OUT=${ST_OUT:-out/starchy_gate}
 ST_MODEL=${ST_MODEL:-out/starchy.tvq}
 ST_PHON=${ST_PHON:-out/phonemizer.bin}
 T=starchy/tests
-ENGINE="engine/tv.c engine/tv_dsp.c engine/tv_kernels_t31.c firmware/main/sentences.c"
-INC="-Iengine -Ifirmware/main"
+ENGINE="engine/tv.c engine/tv_dsp.c engine/tv_kernels_t31.c starchy/sentences.c"
+INC="-Iengine -Istarchy"
 mkdir -p "$ST_OUT"
 
 # build NAME CC CXX [flags...]: the two commands as $ST_OUT/NAME_c and $ST_OUT/NAME_cpp
@@ -21,7 +21,7 @@ build() {
     name=$1 cc=$2 cxx=$3; shift 3
     o="$ST_OUT/obj_$name"; mkdir -p "$o"
     for f in $ENGINE; do $cc -O2 -std=gnu11 "$@" $INC -c "$f" -o "$o/$(basename "$f" .c).o" & done
-    for f in third_party/dizione/*.cpp starchy/starchy.cpp; do $cxx -O2 -std=c++17 "$@" $INC -Ithird_party/dizione -c "$f" -o "$o/$(basename "$f" .cpp).oo" & done
+    for f in tests/reference/dizione_cpp/*.cpp tests/reference/starchy.cpp; do $cxx -O2 -std=c++17 "$@" $INC -Itests/reference/dizione_cpp -c "$f" -o "$o/$(basename "$f" .cpp).oo" & done
     wait
     $cxx -O2 "$@" "$o"/*.o "$o"/*.oo -o "$ST_OUT/${name}_cpp" -lm -lpthread
     $cc -O2 -std=gnu11 -ffp-contract=off "$@" $INC -Idizione_c starchy/starchy.c dizione_c/*.c "$o"/*.o -o "$ST_OUT/${name}_c" -lm -lpthread

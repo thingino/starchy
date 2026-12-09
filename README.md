@@ -1,61 +1,60 @@
-# tiny-voca on the ESP32-S3
+# starchy
 
-https://github.com/user-attachments/assets/30e705c4-ce2c-4228-a7ed-4b96ea30050a
+Text to speech on an Ingenic camera, on the camera. A small neural voice
+([micro-voca](https://huggingface.co/oddadmix/micro-voca-english), 2.3M parameters, 4-bit
+weights), a phonemizer that reads numbers, dates, times, money, IP addresses and unknown words,
+and one static C binary that streams 16 kHz PCM to the speaker as it speaks.
 
-Type a sentence, hear it. [tiny-voca](https://github.com/n4ze3m/tiny-voca), a 4.5M-parameter English
-text-to-speech model, running entirely on an ESP32-S3: phonemizer, neural network and speaker.
-No cloud, no computer once it is flashed.
-
-## Supported boards
-
-| Board | `BOARD` | Status |
-|---|---|---|
-| [Waveshare ESP32-S3-AUDIO-Board](https://www.waveshare.com/wiki/ESP32-S3-AUDIO-Board) | `waveshare_s3_audio` | Works |
-
-## Quick start
-
-Just one thing: a supported board and a USB-C cable. The firmware and the model are prebuilt on
-[Hugging Face](https://huggingface.co/ngxson/tiny-voca-esp32s3).
-
-```bash
-pip install esptool huggingface_hub pyserial
-git clone https://github.com/ngxson/tiny-voca-esp32s3 && cd tiny-voca-esp32s3
-hf download ngxson/tiny-voca-esp32s3 --local-dir out
-esptool write-flash 0x0 out/waveshare_s3_audio/firmware.bin 0x210000 out/tvoca.bin 0x910000 out/phonemizer.bin
-./monitor.sh
+```sh
+starchy "Motion detected at the front door at 3:45 PM." | play -s -r 16000
 ```
 
+Runs about six times faster than real time on a T31 while the camera streams video, and needs
+about 2.5 MB of flash (model 1.18 MB, phonemizer data 1.12 MB, binary 0.25 MB, xz) and 8-11 MB
+of RAM while speaking.
+
+## Usage
+
 ```
-tts> Hello! This is tiny voca, speaking from the little board on your desk.
+starchy [-m model] [-p phonemizer] [-v voice] [-s speed] [-r 16000|24000] [text...]
 ```
 
-## Commands
+Text comes from the arguments, or from stdin when there are none. Output is raw PCM16 LE mono on
+stdout. Defaults: `/usr/share/starchy/starchy.tvq`, `/usr/share/starchy/phonemizer.bin`, voice 0,
+speed 1.0, 16 kHz. `STARCHY_TIMING=1` prints per-sentence timings to stderr.
 
-| Command | What it does |
+starchy phonemizes the whole text first, then holds playback just long enough that synthesis
+never falls behind the speaker (when it would, it pads with silence rather than lose audio).
+
+## Supported SoCs
+
+| SoC | Status |
 |---|---|
-| any text | Speak it |
-| `voice F2` / `voice M2` | Female / male voice |
-| `vol 50` | Speaker volume, 0 to 100 |
-| `beep` | Test the speaker |
-| `prof` | Print where the time goes after each sentence |
+| T31X | Tested (MXU2 kernels) |
+| T31N, T31A, T31L (with its licence key) | Should work with the T31 build, untested |
+| T10, T20, T30, T32 (XBurst1 with MXU2) | Should work with the T31 build, untested |
+| T21, T23 (no MXU2) | Needs a build without `-DTV_MXU2` (plain C, slower), untested; the MXU2 build kills the process there |
+| T40, T41, A1 (XBurst2) | Plain C build for now, untested; MXU3 kernels later |
 
-A short sentence starts playing after about a second, a long one after a few seconds. One sentence
-can be up to about 15 seconds long; longer ones are split at commas.
+## Building
 
-## Building the firmware
-
-With [ESP-IDF](https://docs.espressif.com/projects/esp-idf/) v6.1, after the Quick start (the model
-files in `out/` stay as they are):
-
-```bash
-cd firmware
-. $IDF_PATH/export.sh
-idf.py -B build/waveshare_s3_audio -DBOARD=waveshare_s3_audio build flash
+```sh
+starchy/build.sh host out/starchy                                       # this machine, plain C
+TC=/path/to/mipsel-thingino-linux-uclibc_sdk-buildroot/bin starchy/build.sh t31 out/starchy    # MXU2
+TC=/path/to/mipsel-thingino-linux-uclibc_sdk-buildroot/bin starchy/build.sh mips out/starchy   # no MXU2
 ```
 
-Technical details, including how to export the model yourself, are in [AGENTS.md](AGENTS.md).
+The model and phonemizer files are exported from micro-voca; see "Exporting the model" in
+[AGENTS.md](AGENTS.md), which also documents the engine, the numerics, the T31 kernels and how
+changes are validated.
+
+## Training better voices
+
+The engine reads layer sizes and the voice count from the model file, so a smaller or better
+model trained with [tiny-voca](https://github.com/n4ze3m/tiny-voca) drops in without a rebuild.
+Smaller models (3-bit quantization-aware training, a single-voice student) are the next step for
+flash-constrained cameras.
 
 ## License
 
-Apache-2.0, see [LICENSE](LICENSE). `third_party/dizione` is from
-[audio.cpp](https://github.com/0xShug0/audio.cpp) (Apache-2.0). The model comes from tiny-voca (Apache-2.0).
+Apache-2.0, see [LICENSE](LICENSE) and [NOTICE](NOTICE) for the works starchy is built from.

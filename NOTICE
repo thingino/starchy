@@ -1,0 +1,30 @@
+starchy
+Copyright 2026 the thingino contributors
+
+starchy is built from the following works, used under their licenses and modified here:
+
+- The inference engine (engine/, tools/), from tiny-voca-esp32s3 by Xuan Son Nguyen
+  (https://github.com/ngxson/tiny-voca-esp32s3), Apache License 2.0. Modified: an Ingenic T31
+  backend (engine/tv_kernels_t31.c), layer sizes and voice count read from the model file, 4-bit
+  weights, a faster vocoder; the ESP32-S3 firmware, kernels and board code are not included.
+
+- The phonemizer: dizione by n4ze3m (https://github.com/n4ze3m/dizione), through its C++17 port
+  in audio.cpp by ShugoAI LLC (https://github.com/0xShug0/audio.cpp, Copyright 2026 ShugoAI LLC),
+  Apache License 2.0. The C++ port is kept in tests/reference/dizione_cpp with its LICENSE and
+  PROVENANCE.md; dizione_c/ is a C translation of it. The packed dictionary and 8-bit model
+  formats are additions.
+
+- dizione_c/unicode_tables.inc and tests/reference/dizione_cpp/unicode_tables.inc hold character
+  properties generated from the Unicode Character Database 15.0.0 (Unicode License v3,
+  https://www.unicode.org/license.txt).
+
+- The model code read by tools/export.py is tiny-voca by n4ze3m (https://github.com/n4ze3m/tiny-voca),
+  Apache License 2.0. The default model, micro-voca-english by oddadmix
+  (https://huggingface.co/oddadmix/micro-voca-english), Apache License 2.0, is not in this
+  repository; the files exported from it are.
+
+- Phonemizer data packed by tools/pack_phonemizer.py comes from the model's phonemizer directory:
+  the CMU Pronouncing Dictionary (Copyright 1993-2015 Carnegie Mellon University, BSD-style
+  license) and dizione's homograph data, each under the license shipped with it
+  (LICENSE.cmudict, LICENSE.homograph-data). Keep those licenses with any phonemizer.bin you
+  distribute.

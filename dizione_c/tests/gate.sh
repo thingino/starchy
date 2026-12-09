@@ -1,5 +1,5 @@
 #!/bin/bash
-# Equivalence gate: the C phonemizer (dizione_c) against the C++ port (third_party/dizione).
+# Equivalence gate: the C phonemizer (dizione_c) against the C++ port (tests/reference/dizione_cpp).
 # Both probes read one input per line and print one result per line; any differing line fails.
 #
 #   dizione_c/tests/gate.sh [stage...]      stages: text re rewrite tokens word ids fuzz (default: all)
@@ -25,12 +25,12 @@ T=dizione_c/tests
 mkdir -p "$DZ_OUT/ref" "$DZ_OUT/c" "$DZ_OUT/obj"
 
 [ -f "$DZ_PHON" ] || $PYTHON tools/pack_phonemizer.py "$DZ_DATA" "$DZ_PHON" --compact
-[ -f "$DZ_CORPUS/sentences.txt" ] || $PYTHON $T/gen_corpus.py "$DZ_DATA" third_party/dizione "$DZ_CORPUS"
+[ -f "$DZ_CORPUS/sentences.txt" ] || $PYTHON $T/gen_corpus.py "$DZ_DATA" tests/reference/dizione_cpp "$DZ_CORPUS"
 
 # the reference probe (C++), built once
 if [ ! -x "$DZ_OUT/ref_probe" ] || [ $T/ref_probe.cpp -nt "$DZ_OUT/ref_probe" ]; then
-    for f in third_party/dizione/*.cpp $T/ref_probe.cpp; do
-        $CXX -O2 -std=c++17 -Ithird_party/dizione -Iengine -c "$f" -o "$DZ_OUT/obj/$(basename "$f" .cpp).o" &
+    for f in tests/reference/dizione_cpp/*.cpp $T/ref_probe.cpp; do
+        $CXX -O2 -std=c++17 -Itests/reference/dizione_cpp -Iengine -c "$f" -o "$DZ_OUT/obj/$(basename "$f" .cpp).o" &
     done
     $CC -O2 -std=gnu11 -Iengine -c engine/tv.c -o "$DZ_OUT/obj/tv.o" &
     $CC -O2 -std=gnu11 -Iengine -c engine/tv_dsp.c -o "$DZ_OUT/obj/tv_dsp.o" &

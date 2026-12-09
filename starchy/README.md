@@ -5,9 +5,9 @@ static binary, PCM16 mono on stdout.
 
     starchy [-m model] [-p phonemizer] [-v voice] [-s speed] [-r 16000|24000] [text...]
 
-`starchy.c` is the command, in C with `dizione_c` as its phonemizer. `starchy.cpp` is the
-earlier C++ version (with `third_party/dizione`), kept as the reference the C one is tested
-against: both give the same PCM, byte for byte.
+`starchy.c` is the command, in C with `dizione_c` as its phonemizer. `tests/reference/starchy.cpp` is the
+earlier C++ version (with `tests/reference/dizione_cpp`), kept only as the reference the C one is
+tested against: both give the same PCM, byte for byte. It is not part of the camera build.
 
 ## Build
 
@@ -27,7 +27,7 @@ Sizes for the T31 (mipsel, uClibc, GCC 16.2, 2026-12-09), `xz -9e` in 256 KB blo
 
 | Build | Stripped | xz |
 |---|---|---|
-| C++ (`starchy.cpp`, `third_party/dizione`) | 1,518,984 | 441,212 |
+| C++ (`tests/reference/starchy.cpp`, `tests/reference/dizione_cpp`) | 1,518,984 | 441,212 |
 | C (`starchy/build.sh t31`) | 725,640 | 225,284 |
 | C, `OPT=-Os` | 660,364 | 210,876 |
 

@@ -1,43 +1,41 @@
 # AGENTS.md
 
-Technical notes for working on this repo. The user-facing guide is [README.md](README.md).
+Technical notes for working on starchy. The user-facing guide is [README.md](README.md).
 
 ## What this is
 
-A from-scratch inference engine for tiny-voca on the ESP32-S3 (240 MHz dual-core Xtensa LX7 with
-PIE SIMD, 8 MB octal PSRAM, 16 MB quad flash), with int8 weights and activations (W8A8), plus the
-whole text-to-speaker path on the board: sentence splitting, the dizione phonemizer, synthesis and
-the ES8311 speaker codec.
+A small neural text-to-speech for Ingenic camera SoCs running thingino (uClibc, static binaries,
+a few MB of flash): the dizione phonemizer, a tiny-voca/micro-voca engine with int8 weights and
+activations, and the `starchy` command that streams PCM to the camera's speaker. All C (C11 with
+GNU extensions, libc and libm only). Target today: the T31 (XBurst1, MXU2); the engine also runs
+on any host in plain C.
 
-Users flash prebuilt files from [Hugging Face](https://huggingface.co/ngxson/tiny-voca-esp32s3)
-(`hf download ngxson/tiny-voca-esp32s3 --local-dir out`): the merged firmware per board, `tvoca.bin`,
-`phonemizer.bin` and the test vector. Only exporting or evaluating the model needs the tiny-voca
-source: the tools read `TINY_VOCA_DIR` (a tiny-voca checkout, default: this repo's parent folder) and
-`TINY_VOCA_WEIGHTS` (default: `$TINY_VOCA_DIR/weights`, else `$TINY_VOCA_DIR/../models/tiny-voca`),
-and write to this repo's `out/`.
+The engine started as [ngxson/tiny-voca-esp32s3](https://github.com/ngxson/tiny-voca-esp32s3)
+(ESP32-S3; its PIE kernels, firmware and board code are not carried here). The phonemizer is a C
+port of the C++ port of [dizione](https://github.com/n4ze3m/dizione) from
+[audio.cpp](https://github.com/0xShug0/audio.cpp). The default model is
+[oddadmix/micro-voca-english](https://huggingface.co/oddadmix/micro-voca-english), news female voice,
+4-bit block weights. See [NOTICE](NOTICE).
+
+The export tools read `TINY_VOCA_DIR` (a checkout of [n4ze3m/tiny-voca](https://github.com/n4ze3m/tiny-voca),
+the model code) and write to `out/`.
 
 ## Layout
 
 | Path | What |
 |---|---|
+| `engine/` | The engine in C: `tv.c` model, `tv_dsp.c` vocoder, `tv_kernels.h` backend interface |
+| `engine/tv_kernels_t31.c` | Ingenic T31 backend: int32 C, or MXU2 with `-mmxu2 -DTV_MXU2` |
+| `engine/tv_kernels_ref.c` | Portable reference backend; emulates the ESP32-S3 accumulator (20-bit saturating lanes) |
+| `engine/host/` | `tvhost`: runs the engine on a test vector and compares every tensor with the golden dump |
+| `dizione_c/` | The phonemizer in C (text normalization, dictionary, morphology, homographs, unknown-word GRU) |
+| `starchy/` | The command (`starchy.c`), sentence splitting (`sentences.c`), `build.sh`, PCM gate |
 | `tools/tvq.py` | **Golden model**: the exact int8 numerics the engine implements. This is the spec. |
-| `tools/quant_eval.py` | Renders quantization variants and measures them against fp32 (mel L1, F0 cents, voicing, durations) |
-| `tools/export.py` | Calibrates static scales, writes `out/tvoca.bin` and test vectors `out/test0.bin` / `out/test0_dev.bin` |
-| `tools/pack_phonemizer.py` | Packs dizione's data files into `out/phonemizer.bin` |
+| `tools/export.py` | Calibrates static scales, writes the model (`--bits 4`, `--voices`) and test vectors |
+| `tools/quant_eval.py` | Renders quantization variants and measures them against fp32 |
+| `tools/pack_phonemizer.py` | Packs dizione's data into `phonemizer.bin` (`--compact`: what starchy reads) |
 | `tools/compare_dump.py` | Audio-level distance between two dumps (prosody + audio) |
-| `tools/serial_dump.py` | Reads the console, decodes `TVDUMP` base64 blocks into a dump; can send a command (`TEST`) |
-| `tools/console.py` | Sends console lines and prints replies up to the next `READY` |
-| `tools/speak_s3.py`, `tools/dizione_cli.cpp` | Mac phonemizes, board synthesizes (`SYN` command), WAV back |
-| `engine/` | Portable C engine (`tv.c` model, `tv_dsp.c` vocoder, `tv_kernels.h` backend interface) |
-| `engine/tv_kernels_ref.c` | Host backend: plain C, **emulates the S3 QACC exactly** (20-bit saturation) |
-| `engine/tv_kernels_t31.c` | Ingenic T31 backend (MXU2), also builds as plain C on the host |
-| `engine/host/` | `tvhost`: runs the engine on the host and compares every tensor with the golden dump |
-| `firmware/main/` | ESP-IDF app: S3 kernels (`kernels_s3.S`, `tv_kernels_s3.c`), console (`main.c`), phonemizer glue, `board.h` |
-| `firmware/boards/<name>/` | One folder per board: `board.c`, `sdkconfig.defaults` (flash, PSRAM), `partitions.csv` |
-| `firmware/drivers/` | Hardware code shared by boards: ES8311 codec, I2S player (with a level tap), WS2812 LEDs |
-| `bench/` | Microbenchmarks of the S3 (SIMD kernels, memory bandwidth, libm) |
-| `third_party/dizione` | C++17 port of the dizione phonemizer, from audio.cpp PR #1311, with small patches (`PROVENANCE.md`) |
-| `monitor.sh` | Serial monitor that forwards stdin to the board |
+| `tests/reference/` | The C++ dizione port and the C++ starchy: references for the equivalence gates only |
 
 ## Numerics (the spec, `tools/tvq.py`)
 
@@ -59,13 +57,16 @@ and write to this repo's `out/`.
 - Measured against fp32 on the test sentences: mel L1 1.20 dB, F0 11 cents, 97% of durations equal.
   For scale: fp32 with another noise seed differs by 1.41 dB.
 
-## Model file (`out/tvoca.bin`, TVQ1 container)
+## Model file (`starchy.tvq` / `out/tvoca.bin`, TVQ1 container)
 
 Header `"TVQ1"`, version 1, count; 96-byte entries `{name[64], dtype, ndim, shape[4], offset, nbytes}`;
-data 16-byte aligned. dtype 0 f32, 1 i8, 2 i32. Per int8 linear `<base>`: `.wq` i8 `[Npad/16][K][16]`
+data 16-byte aligned. dtype 0 f32, 1 i8, 2 i32, 3 i4 (two values in [-7, 7] per byte, low nibble
+first; `export.py --bits 4` uses it for the transformer-block linears, unpacked at load). Per int8 linear `<base>`: `.wq` i8 `[Npad/16][K][16]`
 (16 output channels interleaved, the QACC kernel layout), `.ws` f32 per-channel scale, `.b` f32 bias,
 `.pre` i32 `[chunks][N]` (project only). Activation scales are `<point>.max` f32 scalars. The same
-container format is used for the test vectors, the phonemizer data and dumps.
+container format is used for the test vectors, the phonemizer data and dumps. Layer sizes
+(channels, head width, feed-forward, duration predictor) and the voice count come from tensor
+shapes, so one binary runs tiny-voca and micro-voca (`tv_model.dims`, `n_voices`).
 
 ## Engine
 
@@ -80,34 +81,21 @@ vocoder heads (int8), source-filter vocoder (float).
   added into the residual. Only the residual and the int8 Q/K/V span the whole utterance.
 - **Attention** is two passes over key chunks of 128 with no score matrix: pass 1 finds each query's
   max dot product, pass 2 recomputes the dots, maps them to weights and accumulates weights times
-  values. Integer sums, so it equals the one-pass result exactly. Heads are split over the two cores.
+  values. Integer sums, so it equals the one-pass result exactly. A backend may install a faster
+  attention (`tv_attn_fast`, the T31 one) with the same integer results.
 - **Streaming vocoder.** Harmonic (FFT 512, hop 128) and noise (FFT 256, hop 64) branches are
   streaming STFT filters: frame responses computed when needed, samples final after their last frame,
-  arithmetic order equal to `torch.stft`/`istft`. The two branches run on the two cores in blocks of
-  8192 samples. Output goes to `tv_options.on_audio` (the console streams it to the speaker).
+  arithmetic order equal to `torch.stft`/`istft`. Each model frame's cepstrum spectrum is computed
+  once and reused by its sub-frames (the per-sub-frame gain only shifts its real part). The branches
+  advance in blocks of 8192 samples (`tv_parallel2` runs them on two cores where there are two).
+  Output goes to `tv_options.on_audio`.
 - **Epilogues** are fused into the matmul (`tv_linear_run`): store float, add into the residual, or
   quantize to int8 through a table (expand writes final GELU codes). LayerNorm1 and the depthwise
   conv write int8 directly. When a debug hook is set, expand runs unfused so the pre-activation codes
-  can be checked; both paths must give bit-identical audio (`tvhost --twice`, firmware `TEST`).
+  can be checked; both paths must give bit-identical audio (`tvhost --twice`).
 - **Memory:** about 2.7 KB per frame at the peak plus ~0.7 MB of fixed buffers. `tv_options.max_frames`
-  makes `tv_synthesize` return `TV_TOO_LONG` before allocating; the console computes the budget from
-  free PSRAM (~1,400 frames, 15 s) and falls back to splitting at commas.
-
-## S3 kernels (`firmware/main/kernels_s3.S`)
-
-- `qacc_mm_s8`: 16 outputs per call with `ee.vsmulas.s8.qacc.ld.incp` (one input value broadcast
-  against 16 weights). Weights are loaded 3 instructions ahead (q1..q4 rotate), inputs one chunk ahead.
-  The accumulator starts from a 64-byte raw state (zero, bias or centring preload) and is stored raw;
-  `unpack_qacc` reads the 2 x 8 lanes of 20 bits. 12.6 MAC/cycle kernel-only in the benchmark.
-- `dot_rows_s8_accx` / `dot48_rows_accx`: exact dot products in the 40-bit ACCX, for attention
-  (Q.K over 48 dims and weights.V could overflow 20 bits).
-- QACC lanes **saturate** at +-2^19 (no wrap). `ee.srcmb.s8.qacc` shifts and writes back into QACC;
-  `ee.srcmb.s16.qacc` is garbage in 8-bit mode. The host backend emulates saturation and counts it;
-  the board flags a lane sitting exactly on the rail. Any saturation is a bug.
-- Pointers must be 16-byte aligned; kernels read up to 48 bytes past their inputs (`tv_alloc` adds slack).
-- Windowed ABI: never write the top 16 bytes of your own frame from assembly (it is the caller's
-  register spill area); this once corrupted a return address.
-- `tv_parallel2(fn, a, b)` runs two jobs on the two cores (the worker task on core 1 has an 8 KB stack).
+  makes `tv_synthesize` return `TV_TOO_LONG` before allocating; `starchy` uses 3000 frames (30 s)
+  and falls back to splitting at commas.
 
 ## T31 backend (`engine/tv_kernels_t31.c`, `-mmxu2 -DTV_MXU2`)
 
@@ -133,8 +121,10 @@ Rules that each cost a wrong result or a 2x slowdown (details in `tv_kernels.h`)
 - GCC's schedulers spill the accumulators of a kernel that uses ~30 vector registers:
   `TV_KERNEL_FN` turns them off; write the code in the order it should run (latencies are 4-16
   cycles, a load about 3, a lane to a CPU register about 7).
-- Float: `madd.s`/`fmadd_w` are fused and GCC forms them from `a * b + c`; it also fuses a vector
-  `c - a * b` into `fmsubw`, which the scalar build does not. Read the scalar build's assembly for
+- Float: GCC forms `madd.s` from `a * b + c`. On XBurst1 `madd.s` is fused only when FCSR.MAC2008
+  is set (the vendor 3.10 kernel starts processes with it set, the 7.x kernel clears it); MXU2
+  `fmadd_w` is always fused. GCC 16 (thingino toolchain as of 2026-12) also fuses a vector
+  `c - a * b` built from the explicit builtins into `fmsubw`, which the scalar build does not. Read the scalar build's assembly for
   what is fused at that spot and match it (`VSUBMUL` keeps a subtraction unfused). A `v4f32`
   `{0.0f, ...}` literal is miscompiled (register left unset) and a `{s, s, s, s}` from a scalar
   crashes the compiler: use `mfcpu_w(0)` / `mffpu_w(s)`.
@@ -143,113 +133,66 @@ Checks: `-DTV_KERNEL_CHECK` repeats every matmul and attention head in scalar co
 `tvhost ... --bench` times the production path, `--profile` adds the breakdown; the output WAV
 of a build must have the md5 of the previous build's for the same input.
 
-## Phonemizer
+## Phonemizer (`dizione_c/`)
 
-`third_party/dizione` is used unchanged except for the patches listed in its `PROVENANCE.md`: the
-3.3 MB lexicon is read from mapped flash (`Lexicon::external`), `parse_npz` reads the model from
-memory, and the unknown-word GRU is faster (weight rows read once per word, the two directions on
-both cores, dot lanes in registers, memoized words), with identical results. Dictionary words cost
-about 0.2 ms each, unknown words about 0.3 s. Setup takes 3.5 s at boot.
+A function-by-function C port of the C++ dizione port (kept in `tests/reference/dizione_cpp`).
+`dizione_c/tests/gate.sh` compares the two on every dictionary word (three forms), ~26,000
+sentences (numbers, dates, money, units, IP addresses, URLs, Unicode, homographs), unknown words,
+error cases and fuzzed text: zero differences required. `starchy/tests/gate.sh` does the same for
+the command's PCM output.
 
-## Boards
-
-The app talks to the hardware only through `firmware/main/board.h`: `board_init`, `board_play`
-(24 kHz mono, takes ownership), `board_set_volume`, `board_beep`, and `board_show_text` (the text being
-spoken; boards without a screen ignore it). The board is chosen at build time:
-
-```bash
-idf.py -B build/<board> -DBOARD=<board> build flash     # configuration kept in sdkconfig.<board>
-```
-
-`firmware/sdkconfig.defaults` holds the settings every board shares; `boards/<board>/sdkconfig.defaults`
-adds flash size and mode, PSRAM mode and the partition table path.
-
-To add a board: copy `boards/waveshare_s3_audio`, change the pins and the amplifier/power glue in
-`board.c`, set flash and PSRAM in its `sdkconfig.defaults`, and size `partitions.csv` to the flash.
-Shared hardware code goes to `drivers/`. Current needs: about 11.4 MB of flash (app 1.2 MB, model
-4.85 MB, phonemizer data 5.4 MB, test vector 0.3 MB) and 8 MB of PSRAM (phonemizer ~2.9 MB,
-synthesis ~0.7 MB + 2.7 KB per frame; octal PSRAM, quad is slower).
-
-### Waveshare ESP32-S3-AUDIO-Board (`waveshare_s3_audio`)
-
-I2C SDA 11, SCL 10; I2S MCLK 12, BCLK 13, WS 14, DOUT 16 (DIN 15 for the mics, unused). ES8311 at
-0x18 (chip id 0x83 0x11 at 0xFD/0xFE), set up as an I2S slave with MCLK = 256 x 24 kHz, 16-bit
-(register values from Espressif's es8311 driver). The NS4150B amplifier is enabled by pin 8 of the
-TCA9555 expander (0x20): only port 1 bit 0 is ever written, with read-modify-write. **Never drive
-expander port 0**: pins 6/7 are the USB/camera mux and the wrong level kills USB.
-The ring of 7 WS2812B LEDs on GPIO 38 is a sound level meter (`meter()` in `board.c`): the I2S
-player reports the RMS of each 10 ms piece as it is heard (levels delayed by the 4-piece DMA depth),
-mapped from -45 to -9 dB onto the LEDs, green, yellow, red, instant rise and a ~0.35 s fall.
-
-Flash: app 2 MB at 0x10000, `model` 6 MB at 0x210000, `testvec` 1 MB at 0x810000, `phonemizer` 6 MB
-at 0x910000 (`boards/waveshare_s3_audio/partitions.csv`). The model is memory-mapped from flash;
-PSRAM holds the phonemizer (~2.9 MB) and activations.
-
-### Waveshare ESP32-S3-ePaper-1.54 (not supported yet)
-
-Checked 2026-11-17 against [the Waveshare docs](https://docs.waveshare.com/ESP32-S3-ePaper-1.54) and
-[demo code](https://github.com/waveshareteam/ESP32-S3-ePaper-1.54). Same ES8311 codec, a 200 x 200
-e-paper screen for `board_show_text`. Two versions, and their example code is not interchangeable:
-V1 is an ESP32-S3FH4R2 (4 MB flash, 2 MB quad PSRAM): the int8 model alone (4.85 MB) is larger
-than the flash, so it would need int4 weights (~2.4 MB) and the Mac doing the phonemizing.
-V2 ("V2" printed top-left on the PCB, since Nov 2025) is an ESP32-S3-PICO-1-N8R8 (8 MB flash, 8 MB
-PSRAM): it needs the phonemizer data compacted (the 3.3 MB lexicon text, float G2P weights) to fit.
+Data (`pack_phonemizer.py --compact`): `lexicon.lxc` (the dictionary sorted, front-coded in blocks
+of 32, one byte per phone, read in place: nothing to index at startup) and `g2p.q8` (the
+unknown-word GRU with int8 rows; 0.74% of words predicted differently from float32), plus the
+small JSON files. 1.12 MB on flash (xz) for micro-voca's data.
 
 ## Exporting the model
 
 ```bash
-git clone https://github.com/n4ze3m/tiny-voca ../tiny-voca && pip install -e "../tiny-voca"
-hf download n4ze3m/tiny-voca --local-dir ../tiny-voca/weights
+git clone https://github.com/n4ze3m/tiny-voca ../tiny-voca
+hf download oddadmix/micro-voca-english --local-dir ../micro-voca-english
 export TINY_VOCA_DIR=../tiny-voca
-python tools/export.py              # calibrates scales; out/tvoca.bin, out/test0.bin, out/test0_dev.bin
-python tools/pack_phonemizer.py ../tiny-voca/weights/phonemizer out/phonemizer.bin
+python tools/export.py --checkpoint ../micro-voca-english/micro-voca-english.pt \
+    --lexicon ../micro-voca-english/phonemizer/lexicon.tsv --voices 2 --test-voice 0 --bits 4 --output out
+cp out/tvoca.bin out/starchy.tvq
+python tools/pack_phonemizer.py ../micro-voca-english/phonemizer out/phonemizer.bin --compact
 ```
 
-Calibration is deterministic, so the same checkpoint gives the same `tvoca.bin`.
-
-## Releasing prebuilt files
-
-```bash
-cd firmware && idf.py -B build/release -DBOARD=<board> build
-cd build/release && esptool --chip esp32s3 merge-bin -o ../../../out/hf/<board>/firmware.bin @flash_args
-```
-
-`out/hf/` also holds `tvoca.bin`, `phonemizer.bin`, `test0_dev.bin`, `licenses/` (tiny-voca,
-CMUdict and homograph data, whose contents are inside `phonemizer.bin`) and the model card
-`README.md`. Flash the exact files once before uploading (`hf upload ngxson/tiny-voca-esp32s3 out/hf .`),
-then run `TEST` and compare with the host.
+`--voices 2` keeps micro-voca's news female voice (`nf2`) only; `--bits 4` stores the
+transformer-block linears with 4 bits (the duration and vocoder heads stay int8). Calibration is
+deterministic, so the same checkpoint gives the same file.
 
 ## Validation workflow
 
-Order of trust: fp32 PyTorch, golden model (`tvq.py`), host engine, board.
+Order of trust: fp32 PyTorch, golden model (`tvq.py`), host engine, camera.
 
 ```bash
-python tools/export.py                                  # also writes the golden dump test0.bin
-make -C engine/host
-engine/host/tvhost out/tvoca.bin out/test0.bin out/c.wav --quiet --twice --dump out/c.bin
-python tools/serial_dump.py /dev/cu.usbmodem1201 180 out/dev.bin TEST
-python tools/compare_dump.py out/c.bin out/dev.bin       # board vs host: must be 0.00 dB, 0 cents
-python tools/compare_dump.py out/test0.bin out/dev.bin   # vs golden: ~0.9-1.0 dB, ~2 cents
+gcc -O2 -std=gnu11 engine/host/main.c engine/tv.c engine/tv_dsp.c engine/tv_kernels_t31.c -lm -o out/tvhost
+out/tvhost out/tvoca.bin out/test0.bin out/c.wav --twice     # per-tensor diff against the golden dump
 ```
 
-- Host refactors must keep the host output **bit-identical** (`cmp` of the dumps or `np.array_equal`).
+- Engine changes must keep the host output **bit-identical** and the `tvhost` summary lines
+  unchanged (`compared 110 tensors ...`, `audio ... corr ...`, `production path ... bit-identical`).
+- On the camera, a new build's output WAV must have the same md5 as the previous build's for the
+  same input. `-DTV_KERNEL_CHECK` repeats every MXU2 matmul and attention head in scalar code.
 - Host vs golden is not bit-exact: tiny float differences flip int8 codes near rounding boundaries
   and spread through the hard thresholds (rounding, voicing, durations). The golden model nudged by
-  1e-6 diverges from itself just as much (~0.94 dB, ~3.7 cents); that is the noise floor.
+  1e-6 diverges from itself just as much; that is the noise floor. Host and camera differ at the
+  rounding level where the camera's FPU fuses multiply-adds (about 0.2 dB mel, same pitch).
 - Waveform SNR/correlation is meaningless across versions: a few cents of pitch drift the pulse phase.
 
-## Performance (board)
+## Performance (T31, camera streaming video)
 
-A 3.3 s test sentence: 4.4 s (RTF ~0.75). A 9.25 s sentence: first sound after 10.9 s, then it plays
-without gaps (the vocoder alone is faster than real time). Main costs: int8 matmuls (~700 MMAC/s:
-weights in flash cost about 2x, see the `mmbench` console command), attention pass 2, vocoder.
-The obvious next step is moving the weights to PSRAM, at the cost of the sentence-length budget.
+micro-voca, news female, 4 bits: a 5.5 s sentence synthesizes in 0.95 s (about 0.17 x real time).
+`starchy`: ready after ~0.15 s, first sound after ~0.4 s for a short first sentence; it phonemizes
+all text first and holds playback until the queued audio covers the remaining sentences' compute.
+Flash (xz): model 1.18 MB, phonemizer data 1.12 MB, binary 0.25 MB. Peak RSS 8-11 MB.
 
 ## Working rules
 
-- Every build, flash and serial read runs under a hard timeout (macOS has no `timeout`:
-  `perl -e 'alarm shift; exec @ARGV' SECS cmd`); serial readers stop on panic and reboot too.
-- ESP-IDF's Python has no numpy: run `compare_dump.py` and the export tools with the project's Python.
-- If flashing says the port is busy, check `lsof /dev/cu.usbmodem*` (a monitor may hold it).
-- The firmware build uses `-Werror`; `tv.h` and `tv_kernels.h` have `extern "C"` guards for the C++ glue.
+- `-std=gnu11` on Linux (POSIX and `M_PI`); the T31 build is static (`starchy/build.sh t31`).
+- MXU2 must never run on a T21/T23 (no MXU2: the first instruction kills the process); a T31L
+  needs the vendor licence key first.
+- Never use `std::thread`/`std::mutex`-style C++ threading in static uClibc binaries (it crashed);
+  `starchy.c` uses raw pthreads.
 - Commit messages: imperative subject, body explaining what and why; no co-author lines.
