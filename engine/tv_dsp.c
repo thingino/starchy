@@ -284,6 +284,36 @@ static void cfft(const fft_plan *p, float *re, float *im, int inverse) {
             continue;
         }
 #endif
+#ifndef TV_MXU2
+        // Plain C: two stages per pass over the data (each element loaded and stored once for both),
+        // twiddles from the per-stage tables (st_imc = -tw_im is the conjugate, exactly). Every
+        // butterfly computes exactly what the one-stage loop below does, so the bits are the same.
+        if (2 * len <= m) {
+            const float *w1r = p->st_re + half - 1, *w1i = (inverse ? p->st_imc : p->st_im) + half - 1;
+            const float *w2r = p->st_re + len - 1, *w2i = (inverse ? p->st_imc : p->st_im) + len - 1;
+            for (int k = 0; k < half; k++) {
+                const float ar_ = w1r[k], ai_ = w1i[k], br_ = w2r[k], bi_ = w2i[k], cr_ = w2r[k + half], ci_ = w2i[k + half];
+                for (int i = 0; i < m; i += 2 * len) {
+                    float *r0 = re + i + k, *i0 = im + i + k;
+                    float x0r = r0[0], x0i = i0[0], x1r = r0[half], x1i = i0[half];
+                    float x2r = r0[len], x2i = i0[len], x3r = r0[len + half], x3i = i0[len + half];
+                    float tr, ti;
+                    // stage 1: (x0, x1) and (x2, x3) with the same twiddle
+                    tr = x1r * ar_ - x1i * ai_; ti = x1r * ai_ + x1i * ar_;
+                    x1r = x0r - tr; x1i = x0i - ti; x0r += tr; x0i += ti;
+                    tr = x3r * ar_ - x3i * ai_; ti = x3r * ai_ + x3i * ar_;
+                    x3r = x2r - tr; x3i = x2i - ti; x2r += tr; x2i += ti;
+                    // stage 2: (x0, x2) with twiddle k, (x1, x3) with twiddle k + half
+                    tr = x2r * br_ - x2i * bi_; ti = x2r * bi_ + x2i * br_;
+                    r0[len] = x0r - tr; i0[len] = x0i - ti; r0[0] = x0r + tr; i0[0] = x0i + ti;
+                    tr = x3r * cr_ - x3i * ci_; ti = x3r * ci_ + x3i * cr_;
+                    r0[len + half] = x1r - tr; i0[len + half] = x1i - ti; r0[half] = x1r + tr; i0[half] = x1i + ti;
+                }
+            }
+            len <<= 1, step >>= 1;
+            continue;
+        }
+#endif
         for (int i = 0; i < m; i += len)
             for (int k = 0; k < half; k++) {
                 float wr = p->tw_re[k * step], wi = sign * p->tw_im[k * step];
@@ -314,7 +344,7 @@ static void rfft(const float *x, int n, float *re, float *im, float *zr, float *
     }
     for (int k = 0; k <= m; k++) {
         if (k == k0) k = k1;
-        int a = k % m, b = (m - k) % m;
+        int a = k == m ? 0 : k, b = k == 0 ? 0 : m - k;    // k % m, (m - k) % m
         float er = 0.5f * (zr[a] + zr[b]), ei = 0.5f * (zi[a] - zi[b]);      // (Z[k] + conj Z[m-k]) / 2
         float orr = 0.5f * (zi[a] + zi[b]), oi = -0.5f * (zr[a] - zr[b]);    // (Z[k] - conj Z[m-k]) / 2i
         float wr = p->rw_re[k], wi = p->rw_im[k];
