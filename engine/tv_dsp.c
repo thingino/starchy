@@ -114,6 +114,8 @@ typedef struct {
     float *rw_re, *rw_im;       // exp(-2 pi i k / 2m), k <= m (real-FFT split)
     float *st_re, *st_im, *st_imc;  // per stage (half h at offset h - 1): tw[k * m / 2h], k < h; imc = -im
     uint16_t *rev;
+    uint16_t *swaps;            // pairs (i, j = rev[i]) with i < j
+    int n_swaps;
 } fft_plan;
 
 static fft_plan plans[2];
@@ -140,6 +142,10 @@ static const fft_plan *plan_for(int n) {           // n = real size (256 or 512)
         for (int b = 0; b < bits; b++) r |= ((i >> b) & 1) << (bits - 1 - b);
         p->rev[i] = (uint16_t)r;
     }
+    p->swaps = malloc(m * sizeof(uint16_t));
+    p->n_swaps = 0;
+    for (int i = 0; i < m; i++)
+        if (i < p->rev[i]) { p->swaps[2 * p->n_swaps] = (uint16_t)i; p->swaps[2 * p->n_swaps + 1] = p->rev[i]; p->n_swaps++; }
     p->m = m;
     return p;
 }
@@ -243,12 +249,10 @@ static DSP_LEAF void irfft_join_mxu2(const float *zr, const float *zi, int m, fl
 // In place, unscaled; inverse uses conjugate twiddles.
 static void cfft(const fft_plan *p, float *re, float *im, int inverse) {
     int m = p->m;
-    for (int i = 0; i < m; i++) {
-        int j = p->rev[i];
-        if (i < j) {
-            float t = re[i]; re[i] = re[j]; re[j] = t;
-            t = im[i]; im[i] = im[j]; im[j] = t;
-        }
+    for (int s = 0; s < p->n_swaps; s++) {
+        int i = p->swaps[2 * s], j = p->swaps[2 * s + 1];
+        float t = re[i]; re[i] = re[j]; re[j] = t;
+        t = im[i]; im[i] = im[j]; im[j] = t;
     }
     const float sign = inverse ? -1.0f : 1.0f;
     int len = 2, step = m / 2;

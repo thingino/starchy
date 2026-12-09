@@ -332,8 +332,15 @@ static inline __attribute__((always_inline)) void linear_run_t(const tv_linear *
                     for (int r = 0; r < rows; r++) {
                         int8_t *o8 = (int8_t *)out + (size_t)(t + r) * N + nb;
                         const int32_t *c = codes[r];
-                        if (e->lut) for (int j = 0; j < count; j++) o8[j] = *(const int8_t *)(intptr_t)c[j];
-                        else for (int j = 0; j < count; j++) o8[j] = (int8_t)c[j];
+                        int j = 0;
+                        if (e->lut)
+                            for (; j + 4 <= count; j += 4) {    // addresses first, then the bytes: no load waits on a load
+                                const int8_t *p0 = (const int8_t *)(intptr_t)c[j], *p1 = (const int8_t *)(intptr_t)c[j + 1];
+                                const int8_t *p2 = (const int8_t *)(intptr_t)c[j + 2], *p3 = (const int8_t *)(intptr_t)c[j + 3];
+                                int8_t v0 = *p0, v1 = *p1, v2 = *p2, v3 = *p3;
+                                o8[j] = v0; o8[j + 1] = v1; o8[j + 2] = v2; o8[j + 3] = v3;
+                            }
+                        for (; j < count; j++) o8[j] = e->lut ? *(const int8_t *)(intptr_t)c[j] : (int8_t)c[j];
                     }
                 }
             }
