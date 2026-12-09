@@ -36,7 +36,10 @@ long tv_linear_run(const tv_linear *L, const int8_t *x, int T, void *out, const 
 static inline int8_t tv_quant(float x, float inv) {
     float q = x * inv;
     q = q > 127.0f ? 127.0f : q < -127.0f ? -127.0f : q;
-    return (int8_t)((int32_t)(q + 12582912.0f) - 12582912);
+    // q + 1.5 * 2^23 holds round(q) in its low mantissa bits: read them instead of a float->int
+    // conversion (slow on XBurst1). Same value as (int32_t)(q + 12582912.0f) - 12582912.
+    union { float f; int32_t i; } u = {q + 12582912.0f};
+    return (int8_t)(u.i - 0x4B400000);
 }
 
 static inline void tv_epilogue_put(const tv_epilogue *e, void *out, size_t at, float y) {
