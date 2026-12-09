@@ -10,6 +10,8 @@ extern "C" {
 }
 #include "tv.h"
 #include <cmath>
+#include <deque>
+#include <pthread.h>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -39,7 +41,58 @@ struct Mapped {
     }
 };
 
-bool write_pcm(const int16_t *p, size_t n) { return fwrite(p, 2, n, stdout) == n; }
+// Output goes through an unbounded queue drained by a writer thread: a pipe holds only ~2 s of
+// audio, and the player drops what arrives late, so synthesis must be free to run ahead of it
+// while the next sentence's transformer pass (no audio yet) is computed.
+struct Output {
+    // pthread primitives directly: std::thread/std::mutex crash in static uClibc binaries.
+    pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
+    std::deque<std::vector<int16_t>> q;
+    bool done = false, failed = false;
+    pthread_t th;
+    static void *run(void *self) {
+        static_cast<Output *>(self)->drain();
+        return nullptr;
+    }
+    bool start() { return pthread_create(&th, nullptr, run, this) == 0; }
+    void drain() {
+        for (;;) {
+            pthread_mutex_lock(&mu);
+            while (!done && q.empty()) pthread_cond_wait(&cv, &mu);
+            if (q.empty()) { pthread_mutex_unlock(&mu); return; }
+            std::vector<int16_t> b = std::move(q.front());
+            q.pop_front();
+            pthread_mutex_unlock(&mu);
+            if (fwrite(b.data(), 2, b.size(), stdout) != b.size() || fflush(stdout)) {
+                pthread_mutex_lock(&mu);
+                failed = true;
+                q.clear();
+                pthread_mutex_unlock(&mu);
+                return;
+            }
+        }
+    }
+    bool push(const int16_t *p, size_t n) {
+        pthread_mutex_lock(&mu);
+        bool ok = !failed;
+        if (ok && n) q.emplace_back(p, p + n);
+        pthread_cond_signal(&cv);
+        pthread_mutex_unlock(&mu);
+        return ok;
+    }
+    bool finish() {
+        pthread_mutex_lock(&mu);
+        done = true;
+        pthread_cond_signal(&cv);
+        pthread_mutex_unlock(&mu);
+        pthread_join(th, nullptr);
+        return !failed;
+    }
+};
+Output g_out;
+
+bool write_pcm(const int16_t *p, size_t n) { return g_out.push(p, n); }
 
 int16_t to_pcm(float v) {
     v = v > 0.99f ? 0.99f : v < -0.99f ? -0.99f : v;
@@ -99,7 +152,7 @@ void on_audio(void *user, const float *x, int n) {
     s->pcm.clear();
     if (s->rate == 24000) for (int i = 0; i < n; i++) s->pcm.push_back(to_pcm(x[i]));
     else s->rs.push(x, n, s->pcm, false);
-    if (!write_pcm(s->pcm.data(), s->pcm.size()) || fflush(stdout)) s->ok = false;
+    if (!write_pcm(s->pcm.data(), s->pcm.size())) s->ok = false;
 }
 
 struct Speaker {
@@ -210,9 +263,11 @@ int main(int argc, char **argv) {
     std::vector<char *> parts(256);
     int k = tv_split_sentences(buf.data(), parts.data(), (int)parts.size());
     const std::vector<int16_t> gap((size_t)sp.stream.rate / 4, 0);    // 250 ms between sentences
-    for (int s = 0; s < k; s++) {
-        if (s && !write_pcm(gap.data(), gap.size())) return 1;
-        if (!sp.say(parts[s], 0)) return 1;
+    if (!g_out.start()) { fprintf(stderr, "starchy: cannot start the writer\n"); return 1; }
+    bool ok = true;
+    for (int s = 0; s < k && ok; s++) {
+        if (s) ok = write_pcm(gap.data(), gap.size());
+        if (ok) ok = sp.say(parts[s], 0);
     }
-    return fflush(stdout) ? 1 : 0;
+    return g_out.finish() && ok ? 0 : 1;
 }
