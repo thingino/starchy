@@ -33,7 +33,8 @@ never falls behind the speaker (when it would, it pads with silence rather than 
 | T31X | Tested (MXU2 kernels) |
 | T31N, T31A, T31L (with its licence key) | Should work with the T31 build, untested |
 | T10, T20, T30, T32 (XBurst1 with MXU2) | Should work with the T31 build, untested |
-| T21, T23 (no MXU2) | Needs a build without `-DTV_MXU2` (plain C, slower), untested; the MXU2 build kills the process there |
+| T23N | Tested with the `mips` build (plain C): about 1.1x real time while the camera streams video, so starchy waits a few seconds before it speaks; the MXU2 build kills the process there |
+| T21 | `mips` build, untested |
 | T40, T41, A1 (XBurst2) | Plain C build for now, untested; MXU3 kernels later |
 
 ## Building

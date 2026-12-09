@@ -133,6 +133,19 @@ Checks: `-DTV_KERNEL_CHECK` repeats every matmul and attention head in scalar co
 `tvhost ... --bench` times the production path, `--profile` adds the breakdown; the output WAV
 of a build must have the md5 of the previous build's for the same input.
 
+## Plain C (T21, T23, XBurst2 for now: `tv_kernels_t31.c` without `TV_MXU2`)
+
+The T23 has no MXU at all. Its integer multiply costs 4-7 cycles per multiply-add and `madd.s`
+about 2.4-3, so the int8 matmul and attention sum in float: products of two int8 are exact and
+the sums stay below 2^24 (K <= 1024, head width <= 64, fewer than 1024 non-zero attention
+weights per query; otherwise an integer loop), so the results are the same integers and the
+output the same bits as every other build. Matmul: a 4x4 `madd.s` kernel on blocks converted to
+float. Attention: keys and values int8 per head (as float they spill the T23's 16 KB L1 and 64 KB
+L2), converted 32 positions at a time for all the call's queries; the weighted sum visits only
+non-zero weights. Build with `-funroll-loops` (`build.sh mips`: -10%; `-O3` changes the output).
+T23N (camera streaming), 5.47 s sentence: 11.9 s before, 6.0 s CPU now; FPU bound (matmul
+~45%, attention ~30%, vocoder ~20%). The kernel alone runs at 2.4 ns per multiply-add in L1.
+
 ## Phonemizer (`dizione_c/`)
 
 A function-by-function C port of the C++ dizione port (kept in `tests/reference/dizione_cpp`).
