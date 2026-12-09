@@ -54,6 +54,7 @@ static uint32_t read_u32(const uint8_t *p) { return (uint32_t)p[0] | (uint32_t)p
 
 static const uint8_t *blob(const uint8_t *data, size_t size, const char *name, size_t *blob_size) {
     const uint32_t count = read_u32(data + 8);
+    *blob_size = 0;
     for (uint32_t i = 0; i < count; i++) {
         const uint8_t *entry = data + 16 + 96 * (size_t)i;
         if (strncmp((const char *)entry, name, 64) != 0) continue;
@@ -62,7 +63,6 @@ static const uint8_t *blob(const uint8_t *data, size_t size, const char *name, s
         *blob_size = nbytes;
         return data + offset;
     }
-    *blob_size = 0;
     return NULL;
 }
 
@@ -505,9 +505,10 @@ static void build(dz_phonemizer *p, const uint8_t *data, size_t size) {
     const uint8_t *g2p = blob(data, size, "g2p.json", &g2p_size);
     const uint8_t *q8 = blob(data, size, "g2p.q8", &q8_size);
     const uint8_t *homographs = blob(data, size, "homographs.json", &homographs_size);
-    if (!lexicon || lexicon_size == 0 || !align || align_size == 0) {
-        dz_throw(DZ_VALUE_ERROR, "phonemizer data incomplete (lexicon.lxc and align.json are needed: tools/pack_phonemizer.py --compact)");
+    if (!lexicon || lexicon_size == 0) {
+        dz_throw(DZ_VALUE_ERROR, "no lexicon.lxc in the phonemizer file: pack it with tools/pack_phonemizer.py --compact");
     }
+    if (!align || align_size == 0) dz_throw(DZ_VALUE_ERROR, "no align.json in the phonemizer file");
     lexicon_open(p, lexicon, lexicon_size);
     if (p->n_words == 0) dz_throw(DZ_VALUE_ERROR, "no phonemizer data: the dictionary (lexicon.tsv) is missing");
     p->aligner = aligner_new(&p->arena, json_parse((const char *)align, align_size));
