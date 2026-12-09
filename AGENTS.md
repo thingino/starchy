@@ -30,6 +30,7 @@ and write to this repo's `out/`.
 | `tools/speak_s3.py`, `tools/dizione_cli.cpp` | Mac phonemizes, board synthesizes (`SYN` command), WAV back |
 | `engine/` | Portable C engine (`tv.c` model, `tv_dsp.c` vocoder, `tv_kernels.h` backend interface) |
 | `engine/tv_kernels_ref.c` | Host backend: plain C, **emulates the S3 QACC exactly** (20-bit saturation) |
+| `engine/tv_kernels_t31.c` | Ingenic T31 backend (MXU2), also builds as plain C on the host |
 | `engine/host/` | `tvhost`: runs the engine on the host and compares every tensor with the golden dump |
 | `firmware/main/` | ESP-IDF app: S3 kernels (`kernels_s3.S`, `tv_kernels_s3.c`), console (`main.c`), phonemizer glue, `board.h` |
 | `firmware/boards/<name>/` | One folder per board: `board.c`, `sdkconfig.defaults` (flash, PSRAM), `partitions.csv` |
@@ -107,6 +108,40 @@ vocoder heads (int8), source-filter vocoder (float).
 - Windowed ABI: never write the top 16 bytes of your own frame from assembly (it is the caller's
   register spill area); this once corrupted a return address.
 - `tv_parallel2(fn, a, b)` runs two jobs on the two cores (the worker task on core 1 has an 8 KB stack).
+
+## T31 backend (`engine/tv_kernels_t31.c`, `-mmxu2 -DTV_MXU2`)
+
+Ingenic T31: one XBurst1 core at 1.4 GHz, in-order, 32 KB L1, 128 KB L2, 128-bit MXU2. The same
+integers as the reference backend and, on the camera, the same float bits as the scalar build.
+
+- **Matmul:** weights interleaved 4 rows per 16-byte step, walked in chunks that fit L1 together
+  with the input rows. 4 rows x 4 outputs per kernel call in int16 lanes (`dadds_h`) when
+  `128 * sum|w|` per lane fits int16 (checked at load: true for the 4-bit models), else 2 x 4 in
+  int32 lanes. Sums reduced with `shufv`, epilogue in vectors.
+- **Attention** (`tv_attn_fast`, head_dim 32): keys and values packed 4 positions x 4 dims per
+  vector, so scores and weighted sums come out one position (or dim) per int32 lane. Pass 1 keeps
+  the row max in vectors; pass 2 turns gaps into addresses of weight-table entries in vectors,
+  fetches the bytes in scalar code, then does weights . values per 128-key chunk. Scores go
+  through int16 lanes for queries whose bound allows it (`att_q16`).
+- **Float loops** (`tv.c`, `tv_dsp.c`): LayerNorm (4 rows side by side, so each row keeps its
+  summation order), depthwise conv, quantize, rotary, the vocoder's exp/sincos (`vexp4`,
+  `vsincos4`), pulse train, first FFT stages and rfft/irfft loops.
+
+Rules that each cost a wrong result or a 2x slowdown (details in `tv_kernels.h`):
+- Vector registers do not survive calls and GCC assumes they do: MXU2 code in leaf functions only,
+  no calls (nor a GCC-made `memcpy`) while vectors are live. `la1q`/`sa1q` are illegal instructions.
+- GCC's schedulers spill the accumulators of a kernel that uses ~30 vector registers:
+  `TV_KERNEL_FN` turns them off; write the code in the order it should run (latencies are 4-16
+  cycles, a load about 3, a lane to a CPU register about 7).
+- Float: `madd.s`/`fmadd_w` are fused and GCC forms them from `a * b + c`; it also fuses a vector
+  `c - a * b` into `fmsubw`, which the scalar build does not. Read the scalar build's assembly for
+  what is fused at that spot and match it (`VSUBMUL` keeps a subtraction unfused). A `v4f32`
+  `{0.0f, ...}` literal is miscompiled (register left unset) and a `{s, s, s, s}` from a scalar
+  crashes the compiler: use `mfcpu_w(0)` / `mffpu_w(s)`.
+
+Checks: `-DTV_KERNEL_CHECK` repeats every matmul and attention head in scalar code on the device;
+`tvhost ... --bench` times the production path, `--profile` adds the breakdown; the output WAV
+of a build must have the md5 of the previous build's for the same input.
 
 ## Phonemizer
 
