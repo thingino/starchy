@@ -129,7 +129,7 @@ integers as the reference backend and, on the camera, the same float bits as the
 
 Rules that each cost a wrong result or a 2x slowdown (details in `tv_kernels.h`):
 - Vector registers do not survive calls and GCC assumes they do: MXU2 code in leaf functions only,
-  no calls (nor a GCC-made `memcpy`) while vectors are live. `la1q`/`sa1q` are illegal instructions.
+  no calls (nor a GCC-made `memcpy`) while vectors are live. `la1q`/`sa1q` work (aligned addresses only; misaligned gives SIGBUS).
 - GCC's schedulers spill the accumulators of a kernel that uses ~30 vector registers:
   `TV_KERNEL_FN` turns them off; write the code in the order it should run (latencies are 4-16
   cycles, a load about 3, a lane to a CPU register about 7).
