@@ -119,6 +119,9 @@ static void load_block(loader *L, tv_block *b, const char *prefix) {
     b->norm2_b = getf(L, "%s.norm2.bias", prefix, TV_C);
     b->dw_w = getf(L, "%s.depthwise.weight", prefix, TV_C * TV_KERNEL);
     b->dw_b = getf(L, "%s.depthwise.bias", prefix, TV_C);
+    b->dw_wt = calloc((size_t)TV_C * TV_KERNEL, sizeof(float));         // [k][C]: a tap of all channels in a row
+    for (int ch = 0; b->dw_w && ch < TV_C; ch++)
+        for (int k = 0; k < TV_KERNEL; k++) b->dw_wt[k * TV_C + ch] = b->dw_w[ch * TV_KERNEL + k];
     b->s_ln1 = scale_of(L, prefix, "ln1");
     b->s_q = scale_of(L, prefix, "q");
     b->s_k = scale_of(L, prefix, "k");
@@ -239,6 +242,7 @@ void tv_model_free(tv_model *m) {
         tv_block *b = &m->block_storage[i];
         free_linear(&b->qkv); free_linear(&b->out); free_linear(&b->expand); free_linear(&b->project);
         free(b->softmax_lut); b->softmax_lut = NULL;
+        free(b->dw_wt); b->dw_wt = NULL;
     }
     free_linear(&m->dur1); free_linear(&m->dur2); free_linear(&m->harmonic); free_linear(&m->noise);
 }
@@ -259,6 +263,144 @@ void tv_profile_report(void) {
     printf("  %-22s %9.1f ms\n", "(sum of the above)", total / 1000.0);
 }
 
+// ---------------------------------------------------------------- MXU2 versions of the float loops (T31)
+// Each does exactly the operations of the scalar loop it stands in for, in the same order per
+// element (fused where the scalar code compiles to madd.s), so the results are bit-identical.
+#ifdef TV_MXU2
+#include <mxu2.h>
+typedef v4f32 v4f_ua __attribute__((aligned(1), may_alias));
+typedef v16i8 v16b_ua __attribute__((aligned(1), may_alias));
+#define FLD(p) (*(const v4f_ua *)(p))
+#define FST(p, v) (*(v4f_ua *)(p) = (v))
+#define SHUF(a, b, c) __builtin_mxu2_shufv((v16i8)(a), (v16i8)(b), c)
+// shufv(a, b, c)[i] = (c[i] & 1 ? a : b)[c[i] >> 1]
+static const v16i8 SH_ILVL = {1, 3, 5, 7, 0, 2, 4, 6, 9, 11, 13, 15, 8, 10, 12, 14};            // a0 b0 a1 b1
+static const v16i8 SH_ILVH = {17, 19, 21, 23, 16, 18, 20, 22, 25, 27, 29, 31, 24, 26, 28, 30};  // a2 b2 a3 b3
+static const v16i8 SH_LO = {1, 3, 5, 7, 9, 11, 13, 15, 0, 2, 4, 6, 8, 10, 12, 14};              // a0 a1 b0 b1
+static const v16i8 SH_HI = {17, 19, 21, 23, 25, 27, 29, 31, 16, 18, 20, 22, 24, 26, 28, 30};    // a2 a3 b2 b3
+static const v16i8 SH_EVEN = {1, 3, 5, 7, 17, 19, 21, 23, 0, 2, 4, 6, 16, 18, 20, 22};          // a0 a2 b0 b2
+static const v16i8 SH_ODD = {9, 11, 13, 15, 25, 27, 29, 31, 8, 10, 12, 14, 24, 26, 28, 30};     // a1 a3 b1 b3
+static const v16i8 SH_BYTE0 = {1, 9, 17, 25, 0, 8, 16, 24, 0, 0, 0, 0, 0, 0, 0, 0};             // low bytes of a's, then b's lanes
+
+// 16 floats -> 16 codes: tv_quant on 4 vectors, level by level.
+#define QUANT16(f0, f1, f2, f3, inv, dst) do { \
+    const v4f32 q_lo = {-127.0f, -127.0f, -127.0f, -127.0f}, q_hi = {127.0f, 127.0f, 127.0f, 127.0f}; \
+    f0 = __builtin_mxu2_fmul_w(f0, inv); f1 = __builtin_mxu2_fmul_w(f1, inv); f2 = __builtin_mxu2_fmul_w(f2, inv); f3 = __builtin_mxu2_fmul_w(f3, inv); \
+    f0 = __builtin_mxu2_fmax_w(f0, q_lo); f1 = __builtin_mxu2_fmax_w(f1, q_lo); f2 = __builtin_mxu2_fmax_w(f2, q_lo); f3 = __builtin_mxu2_fmax_w(f3, q_lo); \
+    f0 = __builtin_mxu2_fmin_w(f0, q_hi); f1 = __builtin_mxu2_fmin_w(f1, q_hi); f2 = __builtin_mxu2_fmin_w(f2, q_hi); f3 = __builtin_mxu2_fmin_w(f3, q_hi); \
+    v4i32 q_0 = __builtin_mxu2_vcvtsws(f0), q_1 = __builtin_mxu2_vcvtsws(f1), q_2 = __builtin_mxu2_vcvtsws(f2), q_3 = __builtin_mxu2_vcvtsws(f3); \
+    v16i8 q_a = SHUF(q_0, q_1, pk), q_b = SHUF(q_2, q_3, pk); \
+    *(v16b_ua *)(dst) = SHUF(q_a, q_b, lo64); \
+} while (0)
+
+static TV_KERNEL_FN void quantize_mxu2(const float *x, int n, float inv_, int8_t *q) {       // n % 16 == 0
+    const v16i8 pk = SH_BYTE0, lo64 = SH_LO;
+    const v4f32 inv = __builtin_mxu2_mffpu_w(inv_);
+    for (int i = 0; i < n; i += 16) {
+        v4f32 f0 = FLD(x + i), f1 = FLD(x + i + 4), f2 = FLD(x + i + 8), f3 = FLD(x + i + 12);
+        QUANT16(f0, f1, f2, f3, inv, q + i);
+    }
+}
+
+// 4 rows side by side, one row per lane: element i of the 4 rows as a vector (4 elements per step).
+#define LN_COLUMNS(i) \
+    v4f32 r0 = FLD(x + (i)), r1 = FLD(x + stride + (i)), r2 = FLD(x + 2 * stride + (i)), r3 = FLD(x + 3 * stride + (i)); \
+    v4f32 u0 = (v4f32)SHUF(r0, r1, il), u1 = (v4f32)SHUF(r0, r1, ih), u2 = (v4f32)SHUF(r2, r3, il), u3 = (v4f32)SHUF(r2, r3, ih); \
+    v4f32 c0 = (v4f32)SHUF(u0, u2, lo), c1 = (v4f32)SHUF(u0, u2, hi), c2 = (v4f32)SHUF(u1, u3, lo), c3 = (v4f32)SHUF(u1, u3, hi)
+
+// sum[j] = x[j][0] + x[j][1] + ... in this order, for 4 rows (the order is the result).
+static TV_KERNEL_FN void ln_sum4_mxu2(const float *x, size_t stride, int C, float *sum) {
+    const v16i8 il = SH_ILVL, ih = SH_ILVH, lo = SH_LO, hi = SH_HI;
+    v4f32 acc = (v4f32)__builtin_mxu2_mfcpu_w(0);     // a {0.0f, ...} literal is miscompiled (register left unset)
+    for (int i = 0; i < C; i += 4) {
+        LN_COLUMNS(i);
+        acc = __builtin_mxu2_fadd_w(acc, c0); acc = __builtin_mxu2_fadd_w(acc, c1);
+        acc = __builtin_mxu2_fadd_w(acc, c2); acc = __builtin_mxu2_fadd_w(acc, c3);
+    }
+    FST(sum, acc);
+}
+
+// var[j] = sum over i, in order, of (x[j][i] - mean[j])^2 accumulated with fused multiply-add.
+static TV_KERNEL_FN void ln_var4_mxu2(const float *x, size_t stride, int C, const float *mean, float *var) {
+    const v16i8 il = SH_ILVL, ih = SH_ILVH, lo = SH_LO, hi = SH_HI;
+    const v4f32 m = FLD(mean);
+    v4f32 acc = (v4f32)__builtin_mxu2_mfcpu_w(0);     // a {0.0f, ...} literal is miscompiled (register left unset)
+    for (int i = 0; i < C; i += 4) {
+        LN_COLUMNS(i);
+        c0 = __builtin_mxu2_fsub_w(c0, m); c1 = __builtin_mxu2_fsub_w(c1, m); c2 = __builtin_mxu2_fsub_w(c2, m); c3 = __builtin_mxu2_fsub_w(c3, m);
+        acc = __builtin_mxu2_fmadd_w(acc, c0, c0); acc = __builtin_mxu2_fmadd_w(acc, c1, c1);
+        acc = __builtin_mxu2_fmadd_w(acc, c2, c2); acc = __builtin_mxu2_fmadd_w(acc, c3, c3);
+    }
+    FST(var, acc);
+}
+
+// y = (x - mean) * inv * w + b for `rows` rows (C % 16 == 0); to float, or with qinv to int8 codes.
+#define LN_OUT16(i) \
+    v4f32 f0 = FLD(xr + (i)), f1 = FLD(xr + (i) + 4), f2 = FLD(xr + (i) + 8), f3 = FLD(xr + (i) + 12); \
+    f0 = __builtin_mxu2_fsub_w(f0, m); f1 = __builtin_mxu2_fsub_w(f1, m); f2 = __builtin_mxu2_fsub_w(f2, m); f3 = __builtin_mxu2_fsub_w(f3, m); \
+    f0 = __builtin_mxu2_fmul_w(f0, s); f1 = __builtin_mxu2_fmul_w(f1, s); f2 = __builtin_mxu2_fmul_w(f2, s); f3 = __builtin_mxu2_fmul_w(f3, s); \
+    f0 = __builtin_mxu2_fmadd_w(FLD(b + (i)), f0, FLD(w + (i))); f1 = __builtin_mxu2_fmadd_w(FLD(b + (i) + 4), f1, FLD(w + (i) + 4)); \
+    f2 = __builtin_mxu2_fmadd_w(FLD(b + (i) + 8), f2, FLD(w + (i) + 8)); f3 = __builtin_mxu2_fmadd_w(FLD(b + (i) + 12), f3, FLD(w + (i) + 12))
+
+static TV_KERNEL_FN void ln_out_mxu2(const float *x, int rows, int C, const float *mean, const float *inv, const float *w, const float *b, float *y) {
+    for (int r = 0; r < rows; r++) {
+        const float *xr = x + (size_t)r * C;
+        float *yr = y + (size_t)r * C;
+        const v4f32 m = __builtin_mxu2_mffpu_w(mean[r]), s = __builtin_mxu2_mffpu_w(inv[r]);
+        for (int i = 0; i < C; i += 16) {
+            LN_OUT16(i);
+            FST(yr + i, f0); FST(yr + i + 4, f1); FST(yr + i + 8, f2); FST(yr + i + 12, f3);
+        }
+    }
+}
+
+static TV_KERNEL_FN void ln_outq_mxu2(const float *x, int rows, int C, const float *mean, const float *inv, const float *w, const float *b, float qinv_,
+                                      int8_t *q) {
+    const v16i8 pk = SH_BYTE0, lo64 = SH_LO;
+    const v4f32 qinv = __builtin_mxu2_mffpu_w(qinv_);
+    for (int r = 0; r < rows; r++) {
+        const float *xr = x + (size_t)r * C;
+        int8_t *qr = q + (size_t)r * C;
+        const v4f32 m = __builtin_mxu2_mffpu_w(mean[r]), s = __builtin_mxu2_mffpu_w(inv[r]);
+        for (int i = 0; i < C; i += 16) {
+            LN_OUT16(i);
+            QUANT16(f0, f1, f2, f3, qinv, qr + i);
+        }
+    }
+}
+
+// Depthwise conv row with all TV_KERNEL taps in range, then tv_quant: 16 channels at a time,
+// v = bias, then v += w[k] * x[k] (fused) for k = 0 .. 6. x: the row 3 positions back; wt: [k][C].
+static TV_KERNEL_FN void dw_row_mxu2(const float *x, size_t stride, int C, const float *wt, const float *bias, float inv_, int8_t *q) {
+    const v16i8 pk = SH_BYTE0, lo64 = SH_LO;
+    const v4f32 inv = __builtin_mxu2_mffpu_w(inv_);
+    for (int i = 0; i < C; i += 16) {
+        v4f32 f0 = FLD(bias + i), f1 = FLD(bias + i + 4), f2 = FLD(bias + i + 8), f3 = FLD(bias + i + 12);
+        const float *xk = x + i, *wk = wt + i;
+        for (int k = 0; k < TV_KERNEL; k++, xk += stride, wk += C) {
+            f0 = __builtin_mxu2_fmadd_w(f0, FLD(wk), FLD(xk)); f1 = __builtin_mxu2_fmadd_w(f1, FLD(wk + 4), FLD(xk + 4));
+            f2 = __builtin_mxu2_fmadd_w(f2, FLD(wk + 8), FLD(xk + 8)); f3 = __builtin_mxu2_fmadd_w(f3, FLD(wk + 12), FLD(xk + 12));
+        }
+        QUANT16(f0, f1, f2, f3, inv, q + i);
+    }
+}
+
+// Rotary on `n` consecutive (even, odd) pairs of z with n cos/sin values (n % 4 == 0):
+// z[2i] = a * cs - b * sn, z[2i+1] = a * sn + b * cs, each as one product then a fused multiply-add.
+static TV_KERNEL_FN void rotary_mxu2(float *z, const float *cs, const float *sn, int n) {
+    const v16i8 ev = SH_EVEN, od = SH_ODD, il = SH_ILVL, ih = SH_ILVH;
+    const v16i8 sign = (v16i8)__builtin_mxu2_mfcpu_w(INT32_MIN);
+    for (int i = 0; i < n; i += 4) {
+        v4f32 z0 = FLD(z + 2 * i), z1 = FLD(z + 2 * i + 4), c = FLD(cs + i), s = FLD(sn + i);
+        v4f32 a = (v4f32)SHUF(z0, z1, ev), b = (v4f32)SHUF(z0, z1, od);
+        v4f32 bs = __builtin_mxu2_fmul_w(b, s), bc = __builtin_mxu2_fmul_w(b, c);
+        bs = (v4f32)__builtin_mxu2_xorv((v16i8)bs, sign);                 // a * cs - bs = a * cs + (-bs)
+        v4f32 e = __builtin_mxu2_fmadd_w(bs, a, c), o = __builtin_mxu2_fmadd_w(bc, a, s);
+        FST(z + 2 * i, (v4f32)SHUF(e, o, il)); FST(z + 2 * i + 4, (v4f32)SHUF(e, o, ih));
+    }
+}
+#endif
+
 // ---------------------------------------------------------------- ops
 typedef struct {
     const tv_options *opt;
@@ -276,7 +418,12 @@ static void dbg(ctx *c, const char *name, int dtype, const void *data, int rows,
 static void quantize(const float *x, int n, float scale, int8_t *q) {
     uint64_t t0 = tv_time_us();
     const float inv = 1.0f / scale;
-    for (int i = 0; i < n; i++) q[i] = tv_quant(x[i], inv);
+    int i = 0;
+#ifdef TV_MXU2
+    quantize_mxu2(x, n & ~15, inv, q);
+    i = n & ~15;
+#endif
+    for (; i < n; i++) q[i] = tv_quant(x[i], inv);
     tv_prof[TV_P_QUANT] += tv_time_us() - t0;
 }
 
@@ -303,7 +450,19 @@ static void linear_q8(ctx *c, const tv_linear *L, const int8_t *x, int T, int8_t
 static void layer_norm_q8(const float *x, int T, int C, const float *w, const float *b, float scale, int8_t *q) {
     uint64_t t0 = tv_time_us();
     const float qinv = 1.0f / scale;
-    for (int t = 0; t < T; t++) {
+    int t = 0;
+#ifdef TV_MXU2
+    for (; C % 16 == 0 && t + 4 <= T; t += 4) {
+        const float *xt = x + (size_t)t * C;
+        float mean[4] __attribute__((aligned(16))), var[4] __attribute__((aligned(16))), inv[4];
+        ln_sum4_mxu2(xt, C, C, mean);
+        for (int j = 0; j < 4; j++) mean[j] /= C;
+        ln_var4_mxu2(xt, C, C, mean, var);
+        for (int j = 0; j < 4; j++) inv[j] = 1.0f / sqrtf(var[j] / C + 1e-5f);
+        ln_outq_mxu2(xt, 4, C, mean, inv, w, b, qinv, q + (size_t)t * C);
+    }
+#endif
+    for (; t < T; t++) {
         const float *xt = x + (size_t)t * C;
         int8_t *qt = q + (size_t)t * C;
         float mean = 0, var = 0;
@@ -321,7 +480,19 @@ static void layer_norm_q8(const float *x, int T, int C, const float *w, const fl
 
 static void layer_norm(const float *x, int T, int C, const float *w, const float *b, float *y) {
     uint64_t t0 = tv_time_us();
-    for (int t = 0; t < T; t++) {
+    int t = 0;
+#ifdef TV_MXU2
+    for (; C % 16 == 0 && t + 4 <= T; t += 4) {
+        const float *xt = x + (size_t)t * C;
+        float mean[4] __attribute__((aligned(16))), var[4] __attribute__((aligned(16))), inv[4];
+        ln_sum4_mxu2(xt, C, C, mean);
+        for (int j = 0; j < 4; j++) mean[j] /= C;
+        ln_var4_mxu2(xt, C, C, mean, var);
+        for (int j = 0; j < 4; j++) inv[j] = 1.0f / sqrtf(var[j] / C + 1e-5f);
+        ln_out_mxu2(xt, 4, C, mean, inv, w, b, y + (size_t)t * C);
+    }
+#endif
+    for (; t < T; t++) {
         const float *xt = x + (size_t)t * C;
         float *yt = y + (size_t)t * C;
         float mean = 0, var = 0;
@@ -538,6 +709,12 @@ static void block_forward(ctx *c, const tv_block *b, const char *prefix, float *
             for (int part = 0; part < 2; part++)
                 for (int h = 0; h < TV_HEADS; h++) {
                     float *z = row + part * TV_C + h * TV_HEAD_DIM;
+#ifdef TV_MXU2
+                    if (half % 4 == 0) {
+                        rotary_mxu2(z, cos_t + r * half, sin_t + r * half, half);
+                        continue;
+                    }
+#endif
                     for (int i = 0; i < half; i++) {
                         float a = z[2 * i], bb = z[2 * i + 1], cs = cos_t[r * half + i], sn = sin_t[r * half + i];
                         z[2 * i] = a * cs - bb * sn;
@@ -588,7 +765,13 @@ static void block_forward(ctx *c, const tv_block *b, const char *prefix, float *
         if (t0 + rows < T) memcpy(carry, s->ln2 + (size_t)rows * TV_C, sizeof carry);  // positions t0+rows-3 ..
         uint64_t t_dw = tv_time_us();
         const float dw_inv = 1.0f / b->s_dw;
-        for (int r = 0; r < rows; r++)
+        for (int r = 0; r < rows; r++) {
+#ifdef TV_MXU2
+            if (t0 + r >= TV_KERNEL / 2 && t0 + r + TV_KERNEL / 2 < T && TV_C % 16 == 0) {
+                dw_row_mxu2(s->ln2 + (size_t)r * TV_C, TV_C, TV_C, b->dw_wt, b->dw_b, dw_inv, s->i8 + (size_t)r * TV_C);
+                continue;
+            }
+#endif
             for (int ch = 0; ch < TV_C; ch++) {
                 float v = b->dw_b[ch];
                 for (int k = 0; k < TV_KERNEL; k++) {
@@ -597,6 +780,7 @@ static void block_forward(ctx *c, const tv_block *b, const char *prefix, float *
                 }
                 s->i8[(size_t)r * TV_C + ch] = tv_quant(v, dw_inv);
             }
+        }
         tv_prof[TV_P_DW] += tv_time_us() - t_dw;
         snprintf(name, sizeof name, "%s.dw", prefix); dbg_tile(c, &s->d_dw, name, TV_I8, s->i8, t0, rows, TV_C, T);
         int8_t *g = s->g8;

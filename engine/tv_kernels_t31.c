@@ -100,10 +100,6 @@ typedef v4f32 v4f32_ua __attribute__((aligned(1), may_alias));
 #define DOT __builtin_mxu2_dotps_h
 #define DAH __builtin_mxu2_dadds_h
 #define DAW __builtin_mxu2_dadds_w
-// GCC's instruction schedulers hoist loads and products far ahead of their uses, which runs these
-// kernels out of the 32 vector registers and spills accumulators inside the loops; source order
-// is already arranged for the pipeline.
-#define TV_KERNEL_FN __attribute__((noinline, optimize("no-schedule-insns", "no-schedule-insns2", "no-tree-loop-distribute-patterns")))
 
 // shufv(a, b, c)[i] = (c[i] & 1 ? a : b)[c[i] >> 1]: even / odd int32 lanes of a then b.
 static const v16i8 SH_E = {1, 3, 5, 7, 17, 19, 21, 23, 0, 2, 4, 6, 16, 18, 20, 22};

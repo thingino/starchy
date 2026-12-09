@@ -53,6 +53,20 @@ void tv_parallel2(void (*fn)(void *), void *a, void *b);
 // Exact int32 dot products: out[n] = sum_k x[k] * W[n*K + k]. K % 16 == 0.
 void tv_dot_rows_i8(const int8_t *x, const int8_t *W, int N, int K, int32_t *out);
 
+#ifdef TV_MXU2
+// Rules for MXU2 code on the T31 with this GCC (each one was a wrong result or a 2x slowdown):
+// - Vector registers do not survive a function call, and GCC assumes they do: MXU2 code lives in
+//   leaf functions, with no calls (not even a memcpy GCC makes out of a copy loop) while vectors
+//   are live.
+// - GCC's instruction schedulers hoist loads and products far ahead of their uses, which runs a
+//   kernel out of the 32 vector registers and spills its accumulators: schedulers off, and the
+//   source order is the schedule (the core is in-order with 4-16 cycle latencies: write level by
+//   level so that nothing sits right behind its producer).
+// - madd.s and fmadd_w are fused, and GCC merges a * b + c into them: a vector loop must use
+//   the same fused operations as the scalar code it replaces to give the same bits.
+#define TV_KERNEL_FN __attribute__((noinline, optimize("no-schedule-insns", "no-schedule-insns2", "no-tree-loop-distribute-patterns")))
+#endif
+
 // Optional fast attention, installed by a backend in tv_kernels_init (NULL: the generic two-pass
 // loop in tv.c over tv_dot_rows_i8). The backend keeps the int8 keys and values of one stack in
 // its own layout. Results are the same integers, so the output is identical.

@@ -54,6 +54,7 @@ typedef struct {
 
 typedef struct {
     const float *norm1_w, *norm1_b, *norm2_w, *norm2_b, *dw_w, *dw_b;
+    float *dw_wt;           // dw_w transposed to [TV_KERNEL][C]
     tv_linear qkv, out, expand, project;
     float s_ln1, s_q, s_k, s_v, s_attn, s_dw, s_pre, s_gelu;  // int8 scales (gelu: asymmetric step)
     int8_t gelu_lut[256];   // pre code (-127..127) + 128 -> gelu code (-128..127)
