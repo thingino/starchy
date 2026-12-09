@@ -55,7 +55,8 @@ struct Output {
     pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     pthread_cond_t cv;
     std::deque<std::vector<int16_t>> q;
-    bool done = false, failed = false, started = false, live = true;
+    bool done = false, failed = false, started = false, live = true, held = true;
+    long pushed = 0;            // samples queued so far
     int rate = 16000;
     long written = 0;           // samples handed to stdout
     double t0 = 0;              // when the first sample was written
@@ -89,6 +90,7 @@ struct Output {
         const double margin = 0.3;                                  // seconds kept queued at the speaker
         for (;;) {
             pthread_mutex_lock(&mu);
+            while (held && !done) pthread_cond_wait(&cv, &mu);
             while (q.empty() && !done) {
                 double lead = started && live ? (double)written / rate - (now() - t0) : 1e9;
                 if (lead < margin) break;
@@ -115,14 +117,27 @@ struct Output {
     bool push(const int16_t *p, size_t n) {
         pthread_mutex_lock(&mu);
         bool ok = !failed;
-        if (ok && n) q.emplace_back(p, p + n);
+        if (ok && n) { q.emplace_back(p, p + n); pushed += (long)n; }
         pthread_cond_signal(&cv);
         pthread_mutex_unlock(&mu);
         return ok;
     }
+    void release() {
+        pthread_mutex_lock(&mu);
+        held = false;
+        pthread_cond_signal(&cv);
+        pthread_mutex_unlock(&mu);
+    }
+    double queued_seconds() {
+        pthread_mutex_lock(&mu);
+        double s = (double)pushed / rate;
+        pthread_mutex_unlock(&mu);
+        return s;
+    }
     bool finish() {
         pthread_mutex_lock(&mu);
         done = true;
+        held = false;
         pthread_cond_signal(&cv);
         pthread_mutex_unlock(&mu);
         pthread_join(th, nullptr);
@@ -226,6 +241,7 @@ struct Stream {
     Trimmer trim;
     std::vector<int16_t> pcm, out;
     bool ok = true;
+    double t_first = 0;         // when the current sentence produced its first audio
     void send() {
         out.clear();
         trim.push(pcm, out);
@@ -235,6 +251,7 @@ struct Stream {
 
 void on_audio(void *user, const float *x, int n) {
     Stream *s = static_cast<Stream *>(user);
+    if (s->t_first == 0) s->t_first = Output::now();
     s->pcm.clear();
     if (s->rate == 24000) for (int i = 0; i < n; i++) s->pcm.push_back(to_pcm(x[i]));
     else s->rs.push(x, n, s->pcm, false);
@@ -248,17 +265,20 @@ struct Speaker {
     float speed = 1.0f;
     Stream stream;
 
-    // One sentence; split at clauses once when it is too long for one pass.
-    bool say(char *text, int depth) {
-        std::vector<int32_t> ids, stress;
+    bool phonemize(const char *text, std::vector<int32_t> &ids, std::vector<int32_t> &stress) {
         try {
             dizione::Phonemized p = phonemizer->phonemize(text);
             ids.assign(p.ids.begin(), p.ids.end());
             stress.assign(p.stress.begin(), p.stress.end());
+            return true;
         } catch (const std::exception &e) {
             fprintf(stderr, "starchy: cannot phonemize \"%s\": %s\n", text, e.what());
-            return true;                                // skip it, keep speaking
+            return false;
         }
+    }
+
+    // One sentence; split at clauses once when it is too long for one pass.
+    bool say(char *text, int depth, std::vector<int32_t> ids, std::vector<int32_t> stress) {
         tv_options opt = {};
         opt.speed = speed;
         opt.max_frames = 3000;
@@ -285,7 +305,10 @@ struct Speaker {
             char *parts[64];
             int k = tv_split_clauses(text, parts, 64);
             if (k > 1) {
-                for (int i = 0; i < k; i++) if (!say(parts[i], 1)) return false;
+                for (int i = 0; i < k; i++) {
+                    std::vector<int32_t> ci, cs;
+                    if (phonemize(parts[i], ci, cs) && !say(parts[i], 1, ci, cs)) return false;
+                }
                 return true;
             }
         }
@@ -302,6 +325,7 @@ std::string_view blob(const tv_file &f, const char *name) {
 } // namespace
 
 int main(int argc, char **argv) {
+    const double t_start = Output::now();
     const char *model_path = "/usr/share/starchy/starchy.tvq", *phon_path = "/usr/share/starchy/phonemizer.bin";
     static Speaker sp;
     sp.stream.rate = 16000;
@@ -355,9 +379,47 @@ int main(int argc, char **argv) {
     std::vector<char *> parts(256);
     int k = tv_split_sentences(buf.data(), parts.data(), (int)parts.size());
     if (!g_out.start(sp.stream.rate)) { fprintf(stderr, "starchy: cannot start the writer\n"); return 1; }
+    // Phonemize everything first: the phoneme counts drive when playback may start.
+    std::vector<std::vector<int32_t>> ids(k), stress(k);
+    std::vector<int> skip(k, 0);
+    for (int s = 0; s < k; s++) skip[s] = !sp.phonemize(parts[s], ids[s], stress[s]);
+
+    // Each sentence computes for a while before its first audio. Playback is held until the
+    // audio already queued outlasts every remaining sentence's wait to within STALL seconds,
+    // judged by the rates measured so far (per phoneme: time to first audio, total time,
+    // seconds of audio); or until 8 s are queued. STALL trades a slightly longer pause for an
+    // earlier start; the writer's silence padding covers it and any misjudgment.
+    const double STALL = 0.5;
+    double n_sum = 0, first_sum = 0, total_sum = 0, audio_sum = 0;
+    const bool timing = getenv("STARCHY_TIMING") != nullptr;
+    if (timing) fprintf(stderr, "starchy: ready after %.2f s\n", Output::now() - t_start);
     bool ok = true;
     for (int s = 0; s < k && ok; s++) {
-        ok = sp.say(parts[s], 0);
+        if (skip[s]) continue;
+        const double before = g_out.queued_seconds(), t0 = Output::now();
+        sp.stream.t_first = 0;
+        ok = sp.say(parts[s], 0, ids[s], stress[s]);
+        const double t1 = Output::now();
+        n_sum += (double)ids[s].size();
+        first_sum += (sp.stream.t_first ? sp.stream.t_first : t1) - t0;
+        total_sum += t1 - t0;
+        audio_sum += g_out.queued_seconds() - before;
+        if (timing)
+            fprintf(stderr, "starchy: %3zu phonemes  first audio %5.2f s  done %5.2f s  audio %5.2f s  queued %5.2f s%s\n",
+                    ids[s].size(), (sp.stream.t_first ? sp.stream.t_first : t1) - t0, t1 - t0,
+                    g_out.queued_seconds() - before, g_out.queued_seconds(), g_out.held ? "  (held)" : "");
+        if (!g_out.held) continue;
+        const double first = first_sum / n_sum, total = total_sum / n_sum, audio = audio_sum / n_sum;
+        double avail = g_out.queued_seconds(), elapsed = 0;
+        bool enough = true;
+        for (int j = s + 1; j < k && enough; j++) {
+            if (skip[j]) continue;
+            const double n = (double)ids[j].size();
+            if (avail + STALL < elapsed + first * n + 0.2) enough = false;
+            elapsed += total * n;
+            avail += audio * n;
+        }
+        if (enough || g_out.queued_seconds() >= 8.0) g_out.release();
     }
     return g_out.finish() && ok ? 0 : 1;
 }
