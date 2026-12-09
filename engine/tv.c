@@ -406,6 +406,8 @@ typedef struct {
     const tv_options *opt;
     long saturations;
     const tv_dims *dims;
+    float *rot_cos, *rot_sin;       // rotary tables for positions 0 .. rot_rows-1, shared by the stacks of a call
+    int rot_rows;
 } ctx;
 
 static void dbg(ctx *c, const char *name, int dtype, const void *data, int rows, int cols) {
@@ -559,7 +561,7 @@ typedef struct {
     void *attn;                     // backend attention state (keys and values in its layout), or NULL
     int fill_kv;                    // kh and vt are filled: generic attention, or a debug run
     int32_t *vacc[2];               // [TV_TILE][48] per core: weighted value sums of one head
-    float *cos_t, *sin_t;           // [T][24] rotary tables (whole utterance)
+    const float *cos_t, *sin_t;     // [T][24] rotary tables (whole utterance), owned by the ctx
     float *h, *qkv, *y, *ln2;       // tile buffers
     int8_t *i8, *g8;                // tile int8 buffers (matmul input / expand output)
     int32_t *acc;
@@ -567,7 +569,24 @@ typedef struct {
     const tv_dims *dims;
 } scratch;
 
-static void scratch_alloc(scratch *s, const tv_dims *D, int T) {
+// Rotary tables for T positions: rows already computed for a shorter stack are kept (a row
+// depends on its position only), so the three stacks of an utterance compute each row once.
+static void rotary_tables(ctx *c, int T) {
+    const tv_dims *D = c->dims;
+    const int half = TV_HEAD_DIM / 2;
+    if (T <= c->rot_rows) return;
+    float *cs = xmalloc((size_t)T * half * sizeof(float)), *sn = xmalloc((size_t)T * half * sizeof(float));
+    if (c->rot_rows) {
+        memcpy(cs, c->rot_cos, (size_t)c->rot_rows * half * sizeof(float));
+        memcpy(sn, c->rot_sin, (size_t)c->rot_rows * half * sizeof(float));
+        tv_free(c->rot_cos); tv_free(c->rot_sin);
+    }
+    TV_PROF(TV_P_ROPE, rotary_rows(D, c->rot_rows, T - c->rot_rows, cs + (size_t)c->rot_rows * half, sn + (size_t)c->rot_rows * half));
+    c->rot_cos = cs, c->rot_sin = sn, c->rot_rows = T;
+}
+
+static void scratch_alloc(scratch *s, ctx *c, int T) {
+    const tv_dims *D = c->dims;
     memset(s, 0, sizeof *s);
     s->dims = D;
     s->T = T;
@@ -583,9 +602,8 @@ static void scratch_alloc(scratch *s, const tv_dims *D, int T) {
     s->qkv = xmalloc((size_t)TV_TILE * 3 * TV_C * sizeof(float));
     s->y = xmalloc((size_t)TV_TILE * TV_C * sizeof(float));
     s->ln2 = xmalloc((size_t)(TV_TILE + 6) * TV_C * sizeof(float));
-    s->cos_t = xmalloc((size_t)T * TV_HEAD_DIM / 2 * sizeof(float));
-    s->sin_t = xmalloc((size_t)T * TV_HEAD_DIM / 2 * sizeof(float));
-    TV_PROF(TV_P_ROPE, rotary_rows(D, 0, T, s->cos_t, s->sin_t));
+    rotary_tables(c, T);
+    s->cos_t = c->rot_cos, s->sin_t = c->rot_sin;
     s->i8 = xmalloc((size_t)TV_TILE * TV_FF);
     s->g8 = xmalloc((size_t)TV_TILE * TV_FF);
     s->acc = xmalloc((size_t)TV_TILE * TV_FF * sizeof(int32_t));
@@ -595,7 +613,7 @@ static void scratch_free(scratch *s) {
     if (s->attn) tv_attn_fast->destroy(s->attn);
     tv_free(s->q8); tv_free(s->kh); tv_free(s->vt);
     for (int i = 0; i < 2; i++) tv_free(s->vacc[i]);
-    tv_free(s->h); tv_free(s->qkv); tv_free(s->y); tv_free(s->ln2); tv_free(s->cos_t); tv_free(s->sin_t);
+    tv_free(s->h); tv_free(s->qkv); tv_free(s->y); tv_free(s->ln2);
     tv_free(s->i8); tv_free(s->g8); tv_free(s->acc);
 }
 
@@ -801,7 +819,7 @@ static void block_forward(ctx *c, const tv_block *b, const char *prefix, float *
 static void stack_forward(ctx *c, const tv_stack *st, const char *name, float *x, int T, float *out) {
     const tv_dims *D = c->dims;
     scratch s;
-    scratch_alloc(&s, c->dims, T);
+    scratch_alloc(&s, c, T);
     s.fill_kv = !s.attn || c->opt->debug;
     char buf[96];
     for (int i = 0; i < st->count; i++) {
@@ -863,7 +881,7 @@ static void collect_audio(void *user, const float *x, int n) {
 
 long tv_vocode(const tv_model *m, const float *ac, const float *pros, int T, const tv_options *opt, float *audio) {
     const tv_dims *D = &m->dims;
-    ctx c = {opt, 0, &m->dims};
+    ctx c = {opt, 0, &m->dims, NULL, NULL, 0};
     int8_t *q = xmalloc((size_t)T * TV_C);
     quantize(ac, T * TV_C, m->s_voc, q);
     dbg(&c, "voc.in", TV_I8, q, T, TV_C);
@@ -891,7 +909,7 @@ long tv_vocode(const tv_model *m, const float *ac, const float *pros, int T, con
 int tv_synthesize(const tv_model *m, const int32_t *ids, const int32_t *stress, int N, int voice,
                   const tv_options *opt, tv_result *res) {
     const tv_dims *D = &m->dims;
-    ctx c = {opt, 0, &m->dims};
+    ctx c = {opt, 0, &m->dims, NULL, NULL, 0};
     memset(res, 0, sizeof *res);
     if (N < 1 || voice < 0 || voice >= m->n_voices) return -1;
     // ---- text encoder
@@ -907,10 +925,10 @@ int tv_synthesize(const tv_model *m, const int32_t *ids, const int32_t *stress, 
     dbg(&c, "durations", TV_I32, dur, 1, N);
     int T = 0;
     for (int t = 0; t < N; t++) T += dur[t];
-    if (T < 1) { tv_free(x); tv_free(hidden); tv_free(dur); return -2; }
+    if (T < 1) { tv_free(x); tv_free(hidden); tv_free(dur); tv_free(c.rot_cos); tv_free(c.rot_sin); return -2; }
     if (opt->max_frames > 0 && T > opt->max_frames) {
         res->n_frames = T;
-        tv_free(x); tv_free(hidden); tv_free(dur);
+        tv_free(x); tv_free(hidden); tv_free(dur); tv_free(c.rot_cos); tv_free(c.rot_sin);
         return TV_TOO_LONG;
     }
     // ---- repeat token states by duration, add position-in-token and voice
@@ -964,5 +982,6 @@ int tv_synthesize(const tv_model *m, const int32_t *ids, const int32_t *stress, 
     res->durations = dur;
     res->qacc_saturations = c.saturations;
     tv_free(x); tv_free(hidden); tv_free(frames); tv_free(ph); tv_free(vowel); tv_free(pros);
+    tv_free(c.rot_cos); tv_free(c.rot_sin);
     return 0;
 }
