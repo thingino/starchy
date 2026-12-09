@@ -266,6 +266,87 @@ static float gaussian(uint64_t *state) {     // xorshift64* + Box-Muller (the en
     return sqrtf(-2.0f * logf(u[0])) * cosf(6.2831853f * u[1]);
 }
 
+#ifdef TV_MXU2
+// pulse_next for a run of samples inside one frame, in stages over arrays: frequencies (vector),
+// phase accumulation and harmonic counts (scalar: a double recurrence and a division), the three
+// sines/cosines (vector), the final divisions and square root (scalar). Each value goes through
+// the operations of pulse_next in the same order; (harmonics - whole) * c_top is rounded before
+// it is added, as in the scalar code.
+#define PULSE_BLOCK 128
+
+static DSP_LEAF void pulse_freq_mxu2(float k0_, float dk_, int i0, int n, float *freq, float *inc) {
+    const v4f32 k0 = __builtin_mxu2_mffpu_w(k0_), dk = __builtin_mxu2_mffpu_w(dk_);
+    const v4i32 four = __builtin_mxu2_mfcpu_w(4);
+    v4i32 iv = __builtin_mxu2_add_w(__builtin_mxu2_mfcpu_w(i0), (v4i32){0, 1, 2, 3});
+    for (int j = 0; j < n; j += 4) {
+        v4f32 w = VMUL(__builtin_mxu2_vcvtssw(iv), VC(1.0f / TV_HOP));
+        v4f32 f = vexp4(VFMA(k0, w, dk));
+        VST(freq + j, f);
+        VST(inc + j, VMUL(f, VC(1.0f / TV_SAMPLE_RATE)));
+        iv = __builtin_mxu2_add_w(iv, four);
+    }
+}
+
+static inline __attribute__((always_inline)) v4f32 vfloor_pos(v4f32 x) {     // floorf for 0 <= x < 2^31
+    return __builtin_mxu2_vcvtssw(__builtin_mxu2_vtruncsws(x));
+}
+
+static DSP_LEAF void pulse_trig_mxu2(const float *phase, const float *harm, const float *whole, int n, float *den, float *s_core, float *prod) {
+    for (int j = 0; j < n; j += 4) {
+        v4f32 ph = VLD(phase + j), wh = VLD(whole + j), s_half, c_half, sc, cc, s_top, c_top;
+        v4f32 th = VMUL(VC(6.28318531f), ph);
+        vsincos4(VMUL(VC(0.5f), th), &s_half, &c_half);
+        v4f32 u = VMUL(VADD(wh, VC(0.5f)), ph), v = VMUL(VADD(wh, VC(1.0f)), ph);
+        u = VSUB(u, vfloor_pos(u));
+        v = VSUB(v, vfloor_pos(v));
+        vsincos4(VMUL(VC(6.28318531f), u), &sc, &cc);
+        vsincos4(VMUL(VC(6.28318531f), v), &s_top, &c_top);
+        VST(den + j, VADD(s_half, s_half));
+        VST(s_core + j, sc);
+        VST(prod + j, VMUL(VSUB(VLD(harm + j), wh), c_top));
+    }
+}
+#endif
+
+static void pulse_fill(pulse_gen *g, float *out, int n) {
+    while (n > 0) {
+#ifdef TV_MXU2
+        int i = g->s % TV_HOP, run = TV_HOP - i < n ? TV_HOP - i : n;
+        run = dsp_scalar ? 0 : run > PULSE_BLOCK ? PULSE_BLOCK : run & ~3;
+        if (run) {
+            float freq[PULSE_BLOCK], inc[PULSE_BLOCK], phase[PULSE_BLOCK], harm[PULSE_BLOCK], whole[PULSE_BLOCK];
+            float den[PULSE_BLOCK], s_core[PULSE_BLOCK], prod[PULSE_BLOCK];
+            if (i == 0) {
+                const float *f0 = g->f0;
+                int f = g->s / TV_HOP, nx = f + 1 < g->T ? f + 1 : g->T - 1;
+                g->k0 = logf(f0[f] < 1 ? 1.0f : f0[f]);
+                g->k1 = logf(f0[nx] < 1 ? 1.0f : f0[nx]);
+            }
+            pulse_freq_mxu2(g->k0, g->k1 - g->k0, i, run, freq, inc);
+            for (int j = 0; j < run; j++) {
+                g->cycles += inc[j];
+                if (g->cycles >= 1.0) g->cycles -= 1.0;
+                phase[j] = (float)g->cycles;
+                float harmonics = (float)HARMONIC_LIMIT * TV_SAMPLE_RATE / freq[j];
+                if (harmonics < 1) harmonics = 1;
+                harm[j] = harmonics;
+                whole[j] = (float)(int32_t)harmonics;           // floorf of a value >= 1
+            }
+            pulse_trig_mxu2(phase, harm, whole, run, den, s_core, prod);
+            for (int j = 0; j < run; j++) {
+                float core = fabsf(den[j]) < 1e-7f ? whole[j] : s_core[j] / den[j] - 0.5f;
+                float wave = core + prod[j];
+                out[j] = wave * sqrtf(2.0f / harm[j]);
+            }
+            g->s += run; out += run; n -= run;
+            continue;
+        }
+#endif
+        *out++ = pulse_next(g);
+        n--;
+    }
+}
+
 // ---------------------------------------------------------------- streaming STFT filter
 // One branch of the source-filter head: torch.stft (center=True, constant padding) of a source
 // followed by fft/2 zeros, frame m multiplied by its response, torch.istft, first S samples.
@@ -319,6 +400,21 @@ static float next_source(branch *b, sources *src) {
     if (b->harmonic) return pulse_next(&src->pulses);
     src->noise_pos++;
     return src->noise ? src->noise[i] : gaussian(&src->rng);
+}
+
+// The next n source samples (what n calls of next_source give): pulses are generated in runs.
+static void fill_sources(branch *b, sources *src, float *dst, int n) {
+    for (int k = 0; k < n;) {
+        int i = b->pos - b->P;
+        if (!b->harmonic || i < 0 || i >= b->S) {
+            dst[k++] = next_source(b, src);
+            continue;
+        }
+        int run = n - k < b->S - i ? n - k : b->S - i;
+        pulse_fill(&src->pulses, dst + k, run);
+        k += run;
+        b->pos += run;
+    }
 }
 
 // Spectrum of model frame f's liftered cepstrum (gain term excluded), cached by frame.
@@ -449,10 +545,10 @@ static void branch_step(branch *b, sources *src) {
     const int fft_n = b->fft, hop = b->hop, m = b->m;
     uint64_t t0 = tv_time_us();
     if (m == 0) {
-        for (int i = 0; i < fft_n; i++) b->win[i] = next_source(b, src);
+        fill_sources(b, src, b->win, fft_n);
     } else {
         memmove(b->win, b->win + hop, (fft_n - hop) * sizeof(float));
-        for (int i = fft_n - hop; i < fft_n; i++) b->win[i] = next_source(b, src);
+        fill_sources(b, src, b->win + fft_n - hop, hop);
     }
     tv_prof[TV_P_VOC_PULSE] += tv_time_us() - t0;
     t0 = tv_time_us();
