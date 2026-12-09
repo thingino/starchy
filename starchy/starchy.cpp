@@ -15,6 +15,7 @@ extern "C" {
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <fcntl.h>
 #include <memory>
 #include <string>
@@ -44,27 +45,64 @@ struct Mapped {
 // Output goes through an unbounded queue drained by a writer thread: a pipe holds only ~2 s of
 // audio, and the player drops what arrives late, so synthesis must be free to run ahead of it
 // while the next sentence's transformer pass (no audio yet) is computed.
+// Output goes through a queue drained by a writer thread, and the speaker is never left
+// without data: rac drops audio that arrives after the device ran dry, so when synthesis
+// falls behind (a sentence's transformer pass produces no audio for a few seconds) the writer
+// keeps it fed with silence, turning the stall into a longer pause instead of lost words.
+// pthread primitives directly: std::thread/std::mutex crash in static uClibc binaries.
 struct Output {
-    // pthread primitives directly: std::thread/std::mutex crash in static uClibc binaries.
     pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
-    pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
+    pthread_cond_t cv;
     std::deque<std::vector<int16_t>> q;
-    bool done = false, failed = false;
+    bool done = false, failed = false, started = false, live = true;
+    int rate = 16000;
+    long written = 0;           // samples handed to stdout
+    double t0 = 0;              // when the first sample was written
     pthread_t th;
+    static double now() {
+        struct timespec ts;
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        return ts.tv_sec + ts.tv_nsec * 1e-9;
+    }
     static void *run(void *self) {
         static_cast<Output *>(self)->drain();
         return nullptr;
     }
-    bool start() { return pthread_create(&th, nullptr, run, this) == 0; }
+    bool start(int r) {
+        rate = r;
+        struct stat st;
+        live = fstat(1, &st) || !S_ISREG(st.st_mode);              // a file needs no padding
+        pthread_condattr_t ca;
+        pthread_condattr_init(&ca);
+        pthread_condattr_setclock(&ca, CLOCK_MONOTONIC);
+        pthread_cond_init(&cv, &ca);
+        return pthread_create(&th, nullptr, run, this) == 0;
+    }
+    bool emit(const int16_t *p, size_t n) {
+        if (!started) { started = true; t0 = now(); }
+        written += (long)n;
+        return fwrite(p, 2, n, stdout) == n && fflush(stdout) == 0;
+    }
     void drain() {
+        const std::vector<int16_t> pad((size_t)rate / 20, 0);      // 50 ms
+        const double margin = 0.3;                                  // seconds kept queued at the speaker
         for (;;) {
             pthread_mutex_lock(&mu);
-            while (!done && q.empty()) pthread_cond_wait(&cv, &mu);
-            if (q.empty()) { pthread_mutex_unlock(&mu); return; }
-            std::vector<int16_t> b = std::move(q.front());
-            q.pop_front();
+            while (q.empty() && !done) {
+                double lead = started && live ? (double)written / rate - (now() - t0) : 1e9;
+                if (lead < margin) break;
+                struct timespec ts;
+                clock_gettime(CLOCK_MONOTONIC, &ts);
+                ts.tv_nsec += 20000000;
+                if (ts.tv_nsec >= 1000000000) { ts.tv_sec++; ts.tv_nsec -= 1000000000; }
+                pthread_cond_timedwait(&cv, &mu, &ts);
+            }
+            if (q.empty() && done) { pthread_mutex_unlock(&mu); return; }
+            std::vector<int16_t> b;
+            if (!q.empty()) { b = std::move(q.front()); q.pop_front(); }
             pthread_mutex_unlock(&mu);
-            if (fwrite(b.data(), 2, b.size(), stdout) != b.size() || fflush(stdout)) {
+            bool ok = b.empty() ? emit(pad.data(), pad.size()) : emit(b.data(), b.size());
+            if (!ok) {
                 pthread_mutex_lock(&mu);
                 failed = true;
                 q.clear();
@@ -263,7 +301,7 @@ int main(int argc, char **argv) {
     std::vector<char *> parts(256);
     int k = tv_split_sentences(buf.data(), parts.data(), (int)parts.size());
     const std::vector<int16_t> gap((size_t)sp.stream.rate / 4, 0);    // 250 ms between sentences
-    if (!g_out.start()) { fprintf(stderr, "starchy: cannot start the writer\n"); return 1; }
+    if (!g_out.start(sp.stream.rate)) { fprintf(stderr, "starchy: cannot start the writer\n"); return 1; }
     bool ok = true;
     for (int s = 0; s < k && ok; s++) {
         if (s) ok = write_pcm(gap.data(), gap.size());
