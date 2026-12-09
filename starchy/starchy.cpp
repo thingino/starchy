@@ -9,6 +9,7 @@ extern "C" {
 #include "sentences.h"
 }
 #include "tv.h"
+#include <algorithm>
 #include <cmath>
 #include <deque>
 #include <pthread.h>
@@ -178,11 +179,58 @@ struct Resampler {
     }
 };
 
+// Trims each sentence's silence to LEAD at the start and TAIL at the end (the model pads both),
+// so sentences sit about 0.3 s apart. Works on 10 ms blocks; quiet = RMS below QUIET.
+struct Trimmer {
+    static constexpr int LEAD_MS = 100, TAIL_MS = 200;
+    static constexpr double QUIET = 150.0;
+    int block = 160;
+    std::vector<int16_t> cur, held;     // block being filled; quiet blocks not yet known to be inner
+    bool begun = false;
+    void reset(int rate) { block = rate / 100; cur.clear(); held.clear(); begun = false; }
+    static bool quiet(const int16_t *p, size_t n) {
+        double e = 0;
+        for (size_t i = 0; i < n; i++) e += (double)p[i] * p[i];
+        return n == 0 || std::sqrt(e / n) < QUIET;
+    }
+    void put_block(std::vector<int16_t> &out) {
+        if (quiet(cur.data(), cur.size())) {
+            held.insert(held.end(), cur.begin(), cur.end());
+            size_t keep = (size_t)block * LEAD_MS / 10;
+            if (!begun && held.size() > keep) held.erase(held.begin(), held.end() - keep);
+        } else {
+            out.insert(out.end(), held.begin(), held.end());
+            out.insert(out.end(), cur.begin(), cur.end());
+            held.clear();
+            begun = true;
+        }
+        cur.clear();
+    }
+    void push(const std::vector<int16_t> &in, std::vector<int16_t> &out) {
+        for (int16_t v : in) {
+            cur.push_back(v);
+            if ((int)cur.size() == block) put_block(out);
+        }
+    }
+    void end(std::vector<int16_t> &out) {
+        if (!cur.empty()) put_block(out);
+        size_t tail = std::min(held.size(), (size_t)block * TAIL_MS / 10);
+        if (begun) out.insert(out.end(), held.begin(), held.begin() + tail);
+        held.clear();
+    }
+};
+
 struct Stream {
     int rate;
     Resampler rs;
-    std::vector<int16_t> pcm;
+    Trimmer trim;
+    std::vector<int16_t> pcm, out;
     bool ok = true;
+    void send() {
+        out.clear();
+        trim.push(pcm, out);
+        if (!write_pcm(out.data(), out.size())) ok = false;
+    }
 };
 
 void on_audio(void *user, const float *x, int n) {
@@ -190,7 +238,7 @@ void on_audio(void *user, const float *x, int n) {
     s->pcm.clear();
     if (s->rate == 24000) for (int i = 0; i < n; i++) s->pcm.push_back(to_pcm(x[i]));
     else s->rs.push(x, n, s->pcm, false);
-    if (!write_pcm(s->pcm.data(), s->pcm.size())) s->ok = false;
+    s->send();
 }
 
 struct Speaker {
@@ -217,6 +265,7 @@ struct Speaker {
         opt.on_audio = on_audio;
         opt.audio_user = &stream;
         stream.rs.reset();
+        stream.trim.reset(stream.rate);
         tv_result r = {};
         int rc = (int)ids.size() > 512 ? TV_TOO_LONG
                                        : tv_synthesize(&model, ids.data(), stress.data(), (int)ids.size(), voice, &opt, &r);
@@ -225,8 +274,11 @@ struct Speaker {
             if (stream.rate == 16000) {
                 stream.pcm.clear();
                 stream.rs.push(nullptr, 0, stream.pcm, true);
-                if (!write_pcm(stream.pcm.data(), stream.pcm.size())) stream.ok = false;
+                stream.send();
             }
+            stream.out.clear();
+            stream.trim.end(stream.out);
+            if (!write_pcm(stream.out.data(), stream.out.size())) stream.ok = false;
             return stream.ok;
         }
         if (rc == TV_TOO_LONG && depth == 0) {
@@ -300,12 +352,10 @@ int main(int argc, char **argv) {
     tv_finish_text(buf.data());
     std::vector<char *> parts(256);
     int k = tv_split_sentences(buf.data(), parts.data(), (int)parts.size());
-    const std::vector<int16_t> gap((size_t)sp.stream.rate / 4, 0);    // 250 ms between sentences
     if (!g_out.start(sp.stream.rate)) { fprintf(stderr, "starchy: cannot start the writer\n"); return 1; }
     bool ok = true;
     for (int s = 0; s < k && ok; s++) {
-        if (s) ok = write_pcm(gap.data(), gap.size());
-        if (ok) ok = sp.say(parts[s], 0);
+        ok = sp.say(parts[s], 0);
     }
     return g_out.finish() && ok ? 0 : 1;
 }
