@@ -33,6 +33,12 @@ static const tv_attn_ops attn_ops;
 #ifndef TV_MXU2
 static void ps_init(void);
 #endif
+#if defined(__mips__) && defined(__mips_hard_float) && !defined(TV_MXU2)
+static int g_ps;                    // paired single usable (ps_init)
+#else
+#define g_ps 0
+#endif
+static float i8f[256];              // int8 -> float, indexed by the byte (ps_init)
 void tv_kernels_init(void) {
     tv_attn_fast = &attn_ops;
 #ifndef TV_MXU2
@@ -89,6 +95,11 @@ int tv_linear_prepare(tv_linear *L) {
     B->w = wi;
 #else
     if (K > 1024) return -1;        // the float sums below are exact only up to K = 1024
+    if (g_ps && K % 8 == 0) {       // paired single: row-major [N4][K], converted to float a block at a time
+        B->w = w;
+        L->backend = B;
+        return 0;
+    }
     // plain C: 4 rows interleaved per k, [N4/4][K][4], so the 4x4 kernel reads one stream
     B->nib = K % 16 == 0;
     for (size_t i = 0; i < (size_t)N4 * K && B->nib; i++) B->nib = w[i] >= -7 && w[i] <= 7;
@@ -491,7 +502,6 @@ static int32_t dot1(const int8_t *x, const int8_t *w, int K) {
                    "$f28","$f29","$f30","$f31"
 #include <setjmp.h>
 #include <signal.h>
-static int g_ps;                    // paired single usable (tv_kernels_init)
 static sigjmp_buf ps_trap;
 static void ps_sigill(int sig) { (void)sig; siglongjmp(ps_trap, 1); }
 
@@ -581,16 +591,17 @@ static void ps_dot_4x2(const float *x0, const float *x1, const float *x2, const 
         : "memory", PS_CLOBBER);
 }
 
-// acc[0..15] += w[j] * v[j][0..15] for j < n (n even, > 0); w2 holds each weight twice (w, w),
+// acc[0..15] += w[j] * v[j][off / 4 + 0..15] for j < n (n even, > 0); w2 holds each weight twice (w, w),
 // acc and the value rows 8-byte aligned. Reads w2 and v two entries past n (valid rows), and
 // two values per pass with the loads in the slots after each madd.ps, as in ps_dot_4x2.
-static void ps_wv16(const float *w2, const float *const *v, int n, float *acc) {
+static void ps_wv16(const float *w2, const float *const *v, int n, float *acc, int off) {
     const float *tc, *tn;
     __asm__ volatile(
         ".set push\n .set noreorder\n"
         "ldc1 $f0,0(%[a])\n ldc1 $f2,8(%[a])\n ldc1 $f4,16(%[a])\n ldc1 $f6,24(%[a])\n"
         "ldc1 $f8,32(%[a])\n ldc1 $f10,40(%[a])\n ldc1 $f12,48(%[a])\n ldc1 $f14,56(%[a])\n"
         "lw %[tc],0(%[v])\n lw %[tn],4(%[v])\n ldc1 $f16,0(%[w])\n ldc1 $f26,8(%[w])\n"
+        "addu %[tc],%[tc],%[off]\n addu %[tn],%[tn],%[off]\n"
         "ldc1 $f18,0(%[tc])\n ldc1 $f20,8(%[tc])\n ldc1 $f22,16(%[tc])\n ldc1 $f24,24(%[tc])\n"
         "1:\n"
         PS_MADD(0, 16, 18)
@@ -620,6 +631,7 @@ static void ps_wv16(const float *w2, const float *const *v, int n, float *acc) {
         PS_MADD(8, 26, 18)
         "lw %[tc],8(%[v])\n"
         PS_MADD(10, 26, 20)
+        "addu %[tc],%[tc],%[off]\n"
         "ldc1 $f16,16(%[w])\n"
         PS_MADD(12, 26, 22)
         "ldc1 $f18,0(%[tc])\n"
@@ -628,6 +640,7 @@ static void ps_wv16(const float *w2, const float *const *v, int n, float *acc) {
         "ldc1 $f22,16(%[tc])\n"
         "ldc1 $f24,24(%[tc])\n"
         "lw %[tn],12(%[v])\n"
+        "addu %[tn],%[tn],%[off]\n"
         "ldc1 $f26,24(%[w])\n"
         "addiu %[n],%[n],-2\n"
         "addiu %[v],%[v],8\n"
@@ -637,7 +650,7 @@ static void ps_wv16(const float *w2, const float *const *v, int n, float *acc) {
         "sdc1 $f8,32(%[a])\n sdc1 $f10,40(%[a])\n sdc1 $f12,48(%[a])\n sdc1 $f14,56(%[a])\n"
         ".set pop\n"
         : [w] "+r"(w2), [v] "+r"(v), [n] "+r"(n), [tc] "=&r"(tc), [tn] "=&r"(tn)
-        : [a] "r"(acc)
+        : [a] "r"(acc), [off] "r"(off)
         : "memory", PS_CLOBBER);
 }
 
@@ -653,6 +666,7 @@ static void ps_init(void) {
     sa.sa_handler = ps_sigill;
     sigaction(SIGILL, &sa, &old);
     if (!sigsetjmp(ps_trap, 1)) g_ps = ps_check();
+    for (int i = 0; i < 256; i++) i8f[i] = (float)(int8_t)i;
     sigaction(SIGILL, &old, NULL);
 }
 
@@ -674,20 +688,26 @@ static int ps_check(void) {
     for (int j = 0; j < 3; j++) w2[2 * j] = w2[2 * j + 1] = (float)(j + 2);
     w2[6] = w2[7] = 0;              // padding to an even count, and the entries read past it
     for (int i = 0; i < 16; i++) acc[i] = (float)i;
-    ps_wv16(w2, v, 4, acc);
+    ps_wv16(w2, v, 4, acc, 0);
     for (int i = 0; i < 16; i++) {
         float e = (float)i;
         for (int j = 0; j < 3; j++) e += (float)(j + 2) * v[j][i];
         if (acc[i] != e) return 0;
     }
+    for (int i = 0; i < 16; i++) acc[i] = (float)i;
+    ps_wv16(w2, v, 4, acc, 32);
+    for (int i = 0; i < 16; i++) {
+        float e = (float)i;
+        for (int j = 0; j < 3; j++) e += (float)(j + 2) * v[j][8 + i];
+        if (acc[i] != e) return 0;
+    }
     return 1;
 }
 #else
-#define g_ps 0
 static void ps_init(void) {}
 static void ps_dot_4x2(const float *x0, const float *x1, const float *x2, const float *x3, const float *y0,
                        const float *y1, int np, float *o) { (void)x0; (void)x1; (void)x2; (void)x3; (void)y0; (void)y1; (void)np; (void)o; }
-static void ps_wv16(const float *w2, const float *const *v, int n, float *acc) { (void)w2; (void)v; (void)n; (void)acc; }
+static void ps_wv16(const float *w2, const float *const *v, int n, float *acc, int off) { (void)w2; (void)v; (void)n; (void)acc; (void)off; }
 #endif
 
 // Plain C (T21/T23: no SIMD). The XBurst1's integer multiply costs 4-7 cycles per
@@ -774,9 +794,51 @@ static inline void epi_tile(const tv_epilogue *e, void *out, size_t at, int N, c
     }
 }
 
-long tv_linear_run(const tv_linear *L, const int8_t *x, int T, void *out, const tv_epilogue *e) {
+// Paired-single matmul: about 3.5 ns per multiply-add in place against 1.5 for the kernel with
+// everything in L1, the rest is memory (T21N). Weights row-major int8, a block of 16 outputs
+// converted to float per chunk of rows through a table (a converting loop cost more than the
+// blocking saved); 4 x 8 output tiles whose output lines are prefetched before the kernel runs,
+// so the epilogue does not wait on DDR for each store (it did: ~100 ns per output value).
+static long linear_run_ps(const tv_linear *L, const int8_t *x, int T, void *out, const tv_epilogue *e) {
     const t31_linear *B = L->backend;
-    const int K = L->K, N = L->N, N4 = (N + 3) & ~3, ps = g_ps && K % 8 == 0, nib = B->nib && !ps;
+    const int K = L->K, N = L->N, N4 = (N + 3) & ~3, es = e->mode == TV_EPI_Q8 ? 1 : 4;
+    const int tb = K >= 512 ? 128 : 64, nb = 16;     // best of a sweep on a T21N
+    float *xf = tv_alloc((size_t)(tb + 4) * K * sizeof(float)), *wf = tv_alloc((size_t)(nb + 8) * K * sizeof(float));
+    float v[32], o[16] __attribute__((aligned(8)));
+    for (int t0 = 0; t0 < T; t0 += tb) {
+        const int t1 = t0 + tb < T ? t0 + tb : T;
+        for (size_t i = 0; i < (size_t)(t1 - t0) * K; i++) xf[i] = i8f[(uint8_t)x[(size_t)t0 * K + i]];
+        for (int n0 = 0; n0 < N4; n0 += nb) {
+            const int n1 = n0 + nb < N4 ? n0 + nb : N4;
+            const int8_t *wb = B->w + (size_t)n0 * K;
+            for (size_t i = 0; i < (size_t)(n1 - n0) * K; i++) wf[i] = i8f[(uint8_t)wb[i]];
+            for (int t = t0; t < t1; t += 4) {
+                const int rows = t1 - t < 4 ? t1 - t : 4;
+                const float *xr[4];
+                for (int r = 0; r < 4; r++) xr[r] = xf + (size_t)(t - t0 + (r < rows ? r : rows - 1)) * K;
+                for (int n = n0; n < n1; n += 8) {
+                    const int cols = (N - n < 8 ? N - n : 8), pairs = (n1 - n < 8 ? n1 - n : 8) / 2;
+                    for (int r = 0; r < rows; r++)       // the stores below would wait on DDR otherwise
+                        __builtin_prefetch((const char *)out + ((size_t)(t + r) * N + n) * es, 1, 0);
+                    for (int c = 0; c < pairs; c++) {
+                        const float *wr = wf + (size_t)(n - n0 + 2 * c) * K;
+                        ps_dot_4x2(xr[0], xr[1], xr[2], xr[3], wr, wr + K, K / 2, o);
+                        for (int r = 0; r < 4; r++)
+                            for (int j = 0; j < 2; j++) v[r * 8 + 2 * c + j] = o[4 * r + 2 * j] + o[4 * r + 2 * j + 1];
+                    }
+                    epi_tile(e, out, (size_t)t * N + n, N, v, B->scale + n, L->bias + n, rows, cols);
+                }
+            }
+        }
+    }
+    tv_free(xf); tv_free(wf);
+    return 0;
+}
+
+long tv_linear_run(const tv_linear *L, const int8_t *x, int T, void *out, const tv_epilogue *e) {
+    if (g_ps && L->K % 8 == 0) return linear_run_ps(L, x, T, out, e);
+    const t31_linear *B = L->backend;
+    const int K = L->K, N = L->N, N4 = (N + 3) & ~3, nib = B->nib;
     float v[32];
     int Nb = (MM_WBLOCK / K) & ~7;
     Nb = Nb < 8 ? 8 : Nb;
@@ -806,29 +868,13 @@ long tv_linear_run(const tv_linear *L, const int8_t *x, int T, void *out, const 
         for (int n0 = 0; n0 < N4; n0 += Nb) {
             const int n1 = n0 + Nb < N4 ? n0 + Nb : N4;
             const int8_t *wb = B->w + (size_t)n0 * K;
-            if (ps) {                   // row-major: output j's K weights in a row
-                const int off = B->nib ? 8 : 0;
-                for (int j = 0; j < n1 - n0; j++)
-                    for (int k = 0; k < K; k++) wf[(size_t)j * K + k] = wb[(size_t)(j / 4) * 4 * K + (size_t)k * 4 + j % 4] - off;
-            } else if (nib) for (size_t i = 0; i < (size_t)(n1 - n0) * K; i++) wf[i] = wb[i] - 8;
+            if (nib) for (size_t i = 0; i < (size_t)(n1 - n0) * K; i++) wf[i] = wb[i] - 8;
             else for (size_t i = 0; i < (size_t)(n1 - n0) * K; i++) wf[i] = wb[i];
             for (int t = t0; t < t1; t += 4) {
                 const int rows = t1 - t < 4 ? t1 - t : 4;
                 const float *xr[4];
                 for (int r = 0; r < 4; r++) xr[r] = xf + (size_t)(t - t0 + (r < rows ? r : rows - 1)) * K;
                 int n = n0;
-                if (ps) {
-                    float o[16] __attribute__((aligned(8)));
-                    for (; n < n1; n += 4) {
-                        const float *wr = wf + (size_t)(n - n0) * K;
-                        for (int c = 0; c < 4; c += 2) {
-                            ps_dot_4x2(xr[0], xr[1], xr[2], xr[3], wr + (size_t)c * K, wr + (size_t)(c + 1) * K, K / 2, o);
-                            for (int r = 0; r < 4; r++)
-                                for (int j = 0; j < 2; j++) v[r * 8 + c + j] = o[4 * r + 2 * j] + o[4 * r + 2 * j + 1];
-                        }
-                        epi_tile(e, out, (size_t)t * N + n, N, v, B->scale + n, L->bias + n, rows, N - n < 4 ? N - n : 4);
-                    }
-                }
                 if (nib)
                     for (; n + 8 <= n1; n += 8) {
                         const uint32_t *p01 = xp + (size_t)((t - t0) / 2) * K;
@@ -1046,7 +1092,7 @@ static void attn_head_plain(const t31_attn *a, int h, const int8_t *q, int q_str
             if (nz[r] >= 1024) continue;
             const int32_t *si = sc + (size_t)r * T + u0, m = mx[r];
             float wl[ATT_PT], w2[2 * ATT_PT + 8] __attribute__((aligned(8)));
-            const float *vl[ATT_PT];
+            const float *vl[ATT_PT + 4];
             int n = 0;
             for (int u = 0; u < un; u++) {
                 const uint32_t gap = (uint32_t)(m - si[u]);
@@ -1054,15 +1100,10 @@ static void attn_head_plain(const t31_attn *a, int h, const int8_t *q, int q_str
             }
             if (!n) continue;
             if (ps) {               // even count (a zero weight pads), valid entries read past it
-                const float *vd[ATT_PT + 4];
                 const int ne = (n + 1) & ~1;
                 for (int j = 0; j < n; j++) w2[2 * j] = w2[2 * j + 1] = wl[j];
-                for (int j = n; j < ne + 2; j++) w2[2 * j] = w2[2 * j + 1] = 0;
-                for (int d0 = 0; d0 < hd; d0 += 16) {
-                    for (int j = 0; j < n; j++) vd[j] = vl[j] + d0;
-                    for (int j = n; j < ne + 2; j++) vd[j] = vl[0] + d0;
-                    ps_wv16(w2, vd, ne, ac[r] + d0);
-                }
+                for (int j = n; j < ne + 2; j++) { w2[2 * j] = w2[2 * j + 1] = 0; vl[j] = vl[0]; }
+                for (int d0 = 0; d0 < hd; d0 += 16) ps_wv16(w2, vl, ne, ac[r] + d0, d0 * 4);
                 continue;
             }
             for (int d0 = 0; d0 < hd; d0 += 16) {
