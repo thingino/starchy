@@ -1012,7 +1012,6 @@ static void attn_head_c(const t31_attn *a, int h, const int8_t *q, int q_stride,
 // they spill the 16 KB L1 and the 64 KB L2) and are converted to float a tile of positions at a
 // time, each tile used by all the call's queries while it is in L1.
 #define ATT_PT 32                   // positions per tile: 4 KB of floats at head_dim 32
-long nz_total, nz_rows;             // tvhost prints the mean non-zero weights per query
 
 static void attn_head_plain(const t31_attn *a, int h, const int8_t *q, int q_stride, int rows, const uint8_t *lut, int lim,
                             int32_t *acc, int acc_stride, int32_t *sum) {
@@ -1081,7 +1080,6 @@ static void attn_head_plain(const t31_attn *a, int h, const int8_t *q, int q_str
             if (gap < (uint32_t)lim && lut[gap]) { total += lut[gap]; n++; }
         }
         mx[r] = m; nz[r] = n; sum[r] = total;
-        nz_total += n; nz_rows++;
         for (int d = 0; d < hd; d++) ac[r][d] = 0;
     }
     // weighted sums, a tile of value rows at a time; per query the tile's non-zero weights, 16 dims per pass
