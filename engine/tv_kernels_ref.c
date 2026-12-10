@@ -23,6 +23,7 @@ void *tv_alloc(size_t n) {
 void tv_free(void *p) { free(p); }
 
 void tv_kernels_init(void) {}
+int tv_paired_single(void) { return 0; }
 int tv_linear_prepare(tv_linear *L) { (void)L; return 0; }
 void tv_linear_release(tv_linear *L) { (void)L; }
 

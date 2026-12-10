@@ -24,7 +24,7 @@ the model code) and write to `out/`.
 
 | Path | What |
 |---|---|
-| `engine/` | The engine in C: `tv.c` model, `tv_dsp.c` vocoder, `tv_kernels.h` backend interface |
+| `engine/` | The engine in C: `tv.c` model, `tv_dsp.c` vocoder (`tv_dsp_ps.c`: its paired-single loops, mips build), `tv_kernels.h` backend interface |
 | `engine/tv_kernels_t31.c` | Ingenic T31 backend: int32 C, or MXU2 with `-mmxu2 -DTV_MXU2` |
 | `engine/tv_kernels_ref.c` | Portable reference backend; emulates the ESP32-S3 accumulator (20-bit saturating lanes) |
 | `engine/host/` | `tvhost`: runs the engine on a test vector and compares every tensor with the golden dump |
@@ -162,14 +162,25 @@ about 2.4-3, and the integer multiplier runs beside the FPU. So:
   attention scores (4 queries x 2 keys over dimension pairs) share `ps_dot_4x2` (1.5 ns per
   multiply-add on a T21N at K = 128); weighted sums use `ps_wv16`.
 - **Vocoder:** two FFT stages per pass over the data; `rintf`/`floorf` inline (uClibc calls).
+  With paired single (`engine/tv_dsp_ps.c`, `TV_DSP_PS`, mips build only): exp/sincos per bin and
+  per sample, FFT stages with half >= 4, the complex multiply, windowing and overlap-add, two
+  values per instruction (vocoder 1.63 -> 1.14 s on a T21N). That file is plain C on GCC's `v2sf`
+  vectors: GCC emits `.ps` only for `-mfp64`, so it is built with `-mfp64 -mno-odd-spreg` and
+  every odd FPU register `-ffixed`, which is exactly the FR=0 view (a pair = one 64-bit
+  register), and its fp64 ABI sections are stripped. Each lane keeps the scalar code's operation
+  order and fusion (`madd.ps` rounds like `madd.s`, checked on both chips), so output is the same.
+  sincos takes the vector path only when every phase is below 6e6 (the magic-number rounding
+  range), else the scalar loop runs. Stage twiddle tables start one float into their block so
+  each stage is 8-byte aligned.
 - **Things that did not help or changed the output:** `-O3` and `-fno-math-errno` (both change the
   bits; uClibc's `sqrtf` differs from `sqrt.s`), cache block sizes, the bit trick for attention
   score conversion. `-funroll-loops` helps (-10%).
 
 T23N (camera streaming video, load ~3), 5.47 s sentence: 11.9 s CPU at first, 5.33 s with the
-float kernels, 4.54 s with paired single (0.83x real time): matmul ~41%, attention ~32%, vocoder
-~18%. T21N (864 MHz): 7.21 s -> 6.14 s (1.12x). Wall-clock real time while the camera
-streams needs about 4.2 s CPU: a smaller model (docs/TRAINING.md).
+float kernels, 4.54 s with paired single, 4.16 s with the cache-blocked matmul and the
+paired-single vocoder (0.76x real time). T21N (864 MHz): 7.21 s -> 6.14 s -> 5.7 s (1.04x):
+matmul ~41%, attention ~33%, vocoder ~20%. Wall-clock real time while the camera streams needs
+about 4.2 s CPU, which the T23N now just reaches; more needs a smaller model (docs/TRAINING.md).
 
 ## Phonemizer (`dizione_c/`)
 

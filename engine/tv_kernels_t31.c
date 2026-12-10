@@ -45,6 +45,7 @@ void tv_kernels_init(void) {
     ps_init();
 #endif
 }
+int tv_paired_single(void) { return g_ps; }
 
 // Per-linear data. Weights row-major [N4][K] (N padded to 4 with zero rows); the MXU2 kernels
 // read them interleaved, 4 rows per 16-byte step: [N4/4][K/16][4][16], one sequential stream.

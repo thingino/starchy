@@ -14,6 +14,7 @@ void *tv_alloc(size_t n);
 void tv_free(void *p);
 
 void tv_kernels_init(void);
+int tv_paired_single(void);         // XBurst1 paired single usable (after tv_kernels_init)
 // Per-linear preparation after loading (e.g. packing QACC preloads). Returns 0 on success.
 int tv_linear_prepare(tv_linear *L);
 void tv_linear_release(tv_linear *L);

@@ -5,6 +5,10 @@
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef TV_DSP_PS
+#include "tv_dsp_ps.h"
+static int dsp_ps;                  // tv_paired_single(), read when the vocoder starts
+#endif
 #ifdef TV_MXU2
 // Same operations in the same order as the scalar loops (no fused multiply-add),
 // so results are bit-identical to the scalar build on the same CPU.
@@ -151,7 +155,9 @@ static const fft_plan *plan_for(int n) {           // n = real size (256 or 512)
     p->tw_re = malloc(m / 2 * sizeof(float)); p->tw_im = malloc(m / 2 * sizeof(float));
     p->rw_re = malloc((m + 1) * sizeof(float)); p->rw_im = malloc((m + 1) * sizeof(float));
     p->rev = malloc(m * sizeof(uint16_t));
-    p->st_re = malloc(m * sizeof(float)); p->st_im = malloc(m * sizeof(float)); p->st_imc = malloc(m * sizeof(float));
+    // Stage tables start one float into their block, so stage h (h >= 2) is 8-byte aligned.
+    p->st_re = (float *)malloc((m + 1) * sizeof(float)) + 1; p->st_im = (float *)malloc((m + 1) * sizeof(float)) + 1;
+    p->st_imc = (float *)malloc((m + 1) * sizeof(float)) + 1;
     for (int j = 0; j < m / 2; j++) { p->tw_re[j] = (float)cos(-2 * M_PI * j / m); p->tw_im[j] = (float)sin(-2 * M_PI * j / m); }
     for (int k = 0; k <= m; k++) { p->rw_re[k] = (float)cos(-2 * M_PI * k / n); p->rw_im[k] = (float)sin(-2 * M_PI * k / n); }
     for (int h = 1; h < m; h <<= 1)
@@ -315,6 +321,13 @@ static void cfft(const fft_plan *p, float *re, float *im, int inverse) {
         if (2 * len <= m) {
             const float *w1r = p->st_re + half - 1, *w1i = (inverse ? p->st_imc : p->st_im) + half - 1;
             const float *w2r = p->st_re + len - 1, *w2i = (inverse ? p->st_imc : p->st_im) + len - 1;
+#ifdef TV_DSP_PS
+            if (dsp_ps && half >= 4) {
+                tv_ps_fft2(re, im, m, len, w1r, w1i, w2r, w2i);
+                len <<= 1, step >>= 1;
+                continue;
+            }
+#endif
             for (int k = 0; k < half; k++) {
                 const float ar_ = w1r[k], ai_ = w1i[k], br_ = w2r[k], bi_ = w2i[k], cr_ = w2r[k + half], ci_ = w2i[k + half];
                 for (int i = 0; i < m; i += 2 * len) {
@@ -335,6 +348,12 @@ static void cfft(const fft_plan *p, float *re, float *im, int inverse) {
                 }
             }
             len <<= 1, step >>= 1;
+            continue;
+        }
+#endif
+#ifdef TV_DSP_PS
+        if (dsp_ps && half >= 2) {          // st_re/st_imc hold tw_re[k * step] and -tw_im[k * step] exactly
+            tv_ps_fft1(re, im, m, len, p->st_re + half - 1, (inverse ? p->st_imc : p->st_im) + half - 1);
             continue;
         }
 #endif
@@ -505,14 +524,27 @@ static DSP_LEAF void pulse_trig_mxu2(const float *phase, const float *harm, cons
 }
 #endif
 
+#ifdef TV_DSP_PS
+#define PULSE_BLOCK 128
+#endif
+
 static void pulse_fill(pulse_gen *g, float *out, int n) {
     while (n > 0) {
-#ifdef TV_MXU2
+#if defined(TV_MXU2) || defined(TV_DSP_PS)
         int i = g->s % TV_HOP, run = TV_HOP - i < n ? TV_HOP - i : n;
+#ifdef TV_MXU2
         run = dsp_scalar & 1 ? 0 : run > PULSE_BLOCK ? PULSE_BLOCK : run & ~3;
+#else
+        run = !dsp_ps ? 0 : run > PULSE_BLOCK ? PULSE_BLOCK : run & ~1;
+#endif
         if (run) {
-            float freq[PULSE_BLOCK], inc[PULSE_BLOCK], phase[PULSE_BLOCK], harm[PULSE_BLOCK], whole[PULSE_BLOCK];
-            float den[PULSE_BLOCK], s_core[PULSE_BLOCK], prod[PULSE_BLOCK];
+#define A8 __attribute__((aligned(8)))
+            float freq[PULSE_BLOCK] A8, inc[PULSE_BLOCK] A8, phase[PULSE_BLOCK] A8, harm[PULSE_BLOCK] A8, whole[PULSE_BLOCK] A8;
+            float den[PULSE_BLOCK] A8, s_core[PULSE_BLOCK] A8, prod[PULSE_BLOCK] A8;
+#ifdef TV_DSP_PS
+#define pulse_freq_mxu2 tv_ps_pulse_freq
+#define pulse_trig_mxu2 tv_ps_pulse_trig
+#endif
             if (i == 0) {
                 const float *f0 = g->f0;
                 int f = g->s / TV_HOP, nx = f + 1 < g->T ? f + 1 : g->T - 1;
@@ -556,16 +588,16 @@ typedef struct {
     int m;                      // next frame
     int pos;                    // padded index of the next source sample to read
     int harmonic;               // 1: pulses + harmonic response, 0: noise + noise response
-    float win[SYNTH_FFT], win2[SYNTH_FFT], window[SYNTH_FFT], ola[SYNTH_FFT], env[SYNTH_FFT];
-    float re[SYNTH_FFT / 2 + 1], im[SYNTH_FFT / 2 + 1], rr[SYNTH_FFT / 2 + 1], ri[SYNTH_FFT / 2 + 1];
+    float win[SYNTH_FFT] __attribute__((aligned(8))), win2[SYNTH_FFT], window[SYNTH_FFT], ola[SYNTH_FFT], env[SYNTH_FFT];
+    float re[SYNTH_FFT / 2 + 2] __attribute__((aligned(8))), im[SYNTH_FFT / 2 + 2], rr[SYNTH_FFT / 2 + 2], ri[SYNTH_FFT / 2 + 2];
     float seg[SYNTH_FFT], buf[SYNTH_FFT], tr[SYNTH_FFT], ti[SYNTH_FFT];
     float fifo[FIFO_SIZE];
     // Cepstrum spectra per model frame, without the per-sub-frame gain (added to the real part,
     // as the FFT is linear): two frames cached; noise also keeps the phase of its current frame.
-    int spec_frame[2];
-    float spec_re[2][SYNTH_FFT / 2 + 1], spec_im[2][SYNTH_FFT / 2 + 1];
+    int spec_frame[2], spec_small[2];   // spec_small: every phase < 6e6 (TV_DSP_PS)
+    float spec_re[2][SYNTH_FFT / 2 + 2] __attribute__((aligned(8))), spec_im[2][SYNTH_FFT / 2 + 2];
     int phase_frame;
-    float ph_cos[NOISE_FFT / 2 + 1], ph_sin[NOISE_FFT / 2 + 1];
+    float ph_cos[NOISE_FFT / 2 + 2] __attribute__((aligned(8))), ph_sin[NOISE_FFT / 2 + 2];
     int count;                  // samples waiting in fifo
     int produced;               // samples ever appended to fifo
 } branch;
@@ -629,6 +661,9 @@ static int cep_spectrum(branch *b, const sources *src, int f) {
         for (int i = 0; i < NOISE_CEP; i++) b->buf[i] = a[i] * lifter(i, 0);
     }
     rfft(b->buf, n, b->spec_re[slot], b->spec_im[slot], b->tr, b->ti);
+#ifdef TV_DSP_PS
+    b->spec_small[slot] = dsp_ps && tv_ps_small(b->spec_im[slot], b->bins);
+#endif
     b->spec_frame[slot] = f;
     return slot;
 }
@@ -680,6 +715,11 @@ static void response(branch *b, const sources *src, int j) {
     int k0 = 0;                                         // bins done by the MXU2 loops
 #ifdef TV_MXU2
     const int vec = dsp_scalar & 1 ? 0 : (bins - 1) & ~3;
+#elif defined(TV_DSP_PS)
+#define response_h_mxu2 tv_ps_response_h
+#define response_n_mxu2 tv_ps_response_n
+#define phase_mxu2 tv_ps_phase
+    const int vec = dsp_ps ? (bins - 1) & ~1 : 0;
 #endif
     if (b->harmonic) {
         const int steps = TV_HOP / SYNTH_HOP;
@@ -692,6 +732,11 @@ static void response(branch *b, const sources *src, int j) {
 #ifdef TV_MXU2
             response_h_mxu2(ar, ai, NULL, NULL, g, vec, b->rr, b->ri);
             k0 = vec;
+#elif defined(TV_DSP_PS)
+            if (b->spec_small[sa]) {
+                response_h_mxu2(ar, ai, NULL, NULL, g, vec, b->rr, b->ri);
+                k0 = vec;
+            }
 #endif
             for (int k = k0; k < bins; k++) {
                 float mag = fast_expf(clamp_log(ar[k] + g)), sn, cs;
@@ -704,6 +749,11 @@ static void response(branch *b, const sources *src, int j) {
 #ifdef TV_MXU2
             response_h_mxu2(ar, ai, cr, ci, g, vec, b->rr, b->ri);
             k0 = vec;
+#elif defined(TV_DSP_PS)
+            if (b->spec_small[sa] && b->spec_small[sc]) {
+                response_h_mxu2(ar, ai, cr, ci, g, vec, b->rr, b->ri);
+                k0 = vec;
+            }
 #endif
             for (int k = k0; k < bins; k++) {
                 float mag = fast_expf(clamp_log(0.5f * (ar[k] + cr[k]) + g)), sn, cs;
@@ -721,12 +771,17 @@ static void response(branch *b, const sources *src, int j) {
 #ifdef TV_MXU2
             phase_mxu2(ai, vec, b->ph_sin, b->ph_cos);
             k0 = vec;
+#elif defined(TV_DSP_PS)
+            if (b->spec_small[sa]) {
+                phase_mxu2(ai, vec, b->ph_sin, b->ph_cos);
+                k0 = vec;
+            }
 #endif
             for (int k = k0; k < bins; k++) fast_sincosf(ai[k], &b->ph_sin[k], &b->ph_cos[k]);
             b->phase_frame = f;
         }
         k0 = 0;
-#ifdef TV_MXU2
+#if defined(TV_MXU2) || defined(TV_DSP_PS)
         response_n_mxu2(ar, b->ph_cos, b->ph_sin, g, vec, b->rr, b->ri);
         k0 = vec;
 #endif
@@ -756,6 +811,9 @@ static void branch_step(branch *b, sources *src) {
 #ifdef TV_MXU2
     for (; i0 < fft_n; i0 += 4) VST(b->seg + i0, VMUL(VLD(b->win + i0), VLD(b->window + i0)));
 #endif
+#ifdef TV_DSP_PS
+    if (dsp_ps) i0 = fft_n, tv_ps_mul(b->win, b->window, b->seg, fft_n);
+#endif
     for (int i = i0; i < fft_n; i++) b->seg[i] = b->win[i] * b->window[i];
     rfft(b->seg, fft_n, b->re, b->im, b->tr, b->ti);
 #ifdef TV_MXU2
@@ -764,6 +822,9 @@ static void branch_step(branch *b, sources *src) {
         VST(b->re + k0, VSUB(VMUL(re, rr), VMUL(im, ri)));
         VST(b->im + k0, VADD(VMUL(re, ri), VMUL(im, rr)));
     }
+#endif
+#ifdef TV_DSP_PS
+    if (dsp_ps) k0 = b->bins - 1, tv_ps_cmul(b->re, b->im, b->rr, b->ri, k0);
 #endif
     for (int k = k0; k < b->bins; k++) {
         float x = b->re[k] * b->rr[k] - b->im[k] * b->ri[k], y = b->re[k] * b->ri[k] + b->im[k] * b->rr[k];
@@ -776,6 +837,9 @@ static void branch_step(branch *b, sources *src) {
         VST(b->ola + i0, VADD(VLD(b->ola + i0), VMUL(VLD(b->seg + i0), VLD(b->window + i0))));
         VST(b->env + i0, VADD(VLD(b->env + i0), VLD(b->win2 + i0)));
     }
+#endif
+#ifdef TV_DSP_PS
+    if (dsp_ps) i0 = fft_n, tv_ps_ola(b->ola, b->env, b->seg, b->window, b->win2, fft_n);
 #endif
     for (int i = i0; i < fft_n; i++) {
         b->ola[i] += b->seg[i] * b->window[i];
@@ -810,6 +874,9 @@ static void branch_run(void *arg) {
 void tv_vocoder_stream(const float *h, const float *n, const float *f0, const float *noise, uint64_t seed, int T,
                        tv_audio_fn sink, void *user) {
     const int S = T * TV_HOP;
+#ifdef TV_DSP_PS
+    dsp_ps = tv_paired_single();
+#endif
     branch *hb = malloc(sizeof(branch)), *nb = malloc(sizeof(branch));
     float *out = malloc(VOC_BLOCK * sizeof(float));
     sources src = {h, n, T, {f0, T, 0, 0, 0, 0}, noise, 0x9E3779B97F4A7C15ULL ^ (seed << 1 | 1), 0};

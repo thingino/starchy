@@ -23,7 +23,7 @@ size="-flto -fno-asynchronous-unwind-tables -fmerge-all-constants -fno-ident"
 case $target in
 host) cc=${CC:-gcc}; engine_flags=""; link="" ;;
 t31) cc=$TC/mipsel-linux-gcc; engine_flags="-mmxu2 -DTV_MXU2"; link="" ;;
-mips) cc=$TC/mipsel-linux-gcc; engine_flags="-funroll-loops"; link="" ;;   # -10% on a T23, same output (-fno-math-errno is not: sqrt.s != uClibc sqrtf)
+mips) cc=$TC/mipsel-linux-gcc; engine_flags="-funroll-loops -DTV_DSP_PS"; link="" ;;   # -10% on a T23, same output (-fno-math-errno is not: sqrt.s != uClibc sqrtf)
 *) echo "unknown target $target"; exit 2 ;;
 esac
 [ -n "$STATIC" ] && link="-static"
@@ -31,6 +31,17 @@ obj=$out.obj; mkdir -p "$obj"
 for f in engine/tv.c engine/tv_dsp.c engine/tv_kernels_t31.c starchy/sentences.c; do
     $cc -O2 -std=gnu11 $engine_flags $size -ffunction-sections -fdata-sections -Iengine -Istarchy -c $f -o "$obj/$(basename $f .c).o"
 done
+if [ $target = mips ]; then
+    # Paired-single vocoder loops: GCC only emits paired single for a 64-bit FPU, so this file is
+    # built as fp64 with the odd registers left alone, which is the register use of FR=0 paired
+    # single (engine/tv_dsp_ps.c). Without LTO (the flags must stay with this file) and without
+    # its fp64 ABI marks: the program stays an ordinary FR=0 o32 binary.
+    # No -funroll-loops: 1.8 KB more and no faster here.
+    odd="-ffixed-\$f1 -ffixed-\$f3 -ffixed-\$f5 -ffixed-\$f7 -ffixed-\$f9 -ffixed-\$f11 -ffixed-\$f13 -ffixed-\$f15"
+    odd="$odd -ffixed-\$f17 -ffixed-\$f19 -ffixed-\$f21 -ffixed-\$f23 -ffixed-\$f25 -ffixed-\$f27 -ffixed-\$f29 -ffixed-\$f31"
+    $cc -O2 -std=gnu11 -DTV_DSP_PS -mfp64 -mpaired-single -mno-odd-spreg $odd -ffunction-sections -fdata-sections -Iengine -c engine/tv_dsp_ps.c -o "$obj/tv_dsp_ps.o"
+    $TC/mipsel-linux-objcopy -R .MIPS.abiflags -R .gnu.attributes "$obj/tv_dsp_ps.o"
+fi
 for f in dizione_c/*.c starchy/starchy.c; do
     $cc $OPT -std=gnu11 -ffp-contract=off $size -ffunction-sections -fdata-sections -Wall -Wextra -Iengine -Istarchy -Idizione_c -c $f -o "$obj/$(basename $f .c).o"
 done
