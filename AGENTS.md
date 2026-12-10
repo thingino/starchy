@@ -135,7 +135,9 @@ of a build must have the md5 of the previous build's for the same input.
 
 ## Plain C (T21, T23, XBurst2 for now: `tv_kernels_t31.c` without `TV_MXU2`)
 
-The T23 has no MXU at all. Measured on a T23N: an integer multiply-add costs 4-7 cycles, `madd.s`
+The T21 and T23 have no MXU at all (checked on the silicon: MXU1 and MXU2 instructions raise
+Reserved Instruction even with Status.CU2 set; Config1.C2 = 0), but their FPU runs **paired
+single**: `madd.ps` does two float multiply-adds at the rate of one `madd.s`. Measured on a T23N: an integer multiply-add costs 4-7 cycles, `madd.s`
 about 2.4-3, and the integer multiplier runs beside the FPU. So:
 
 - **Float sums, exact.** The int8 matmul and attention sum in float: products of two int8 are
@@ -149,13 +151,24 @@ about 2.4-3, and the integer multiplier runs beside the FPU. So:
 - **Attention:** keys and values int8 per head (as float they spill the 16 KB L1 and 64 KB L2),
   converted 32 positions at a time for all the call's queries; the weighted sum visits only
   non-zero weights.
+- **Paired single** (`ps_dot_4x2`, `ps_wv16`): used when FIR reports PS with 32-bit registers
+  (pairs are even/odd register pairs) and a start-up self-test passes (SIGILL caught);
+  `TV_NO_PS=1` turns it off. The two lanes hold separate partial sums of exact integer products,
+  so the results are the same integers. GCC emits `.ps` only with `-mfp64`, so the loops are
+  inline assembly, `madd.ps` as a `.word`, in `.set noreorder` (their branch delay slots are
+  filled). `madd.ps` takes 2 cycles and an `ldc1` right after one is nearly free while grouped
+  loads cost 2 cycles each, so every load fetches the next step's operands right after a
+  `madd.ps`. Matmul (4 rows x 2 outputs over k pairs, weights converted to float rows) and
+  attention scores (4 queries x 2 keys over dimension pairs) share `ps_dot_4x2` (1.5 ns per
+  multiply-add on a T21N at K = 128); weighted sums use `ps_wv16`.
 - **Vocoder:** two FFT stages per pass over the data; `rintf`/`floorf` inline (uClibc calls).
 - **Things that did not help or changed the output:** `-O3` and `-fno-math-errno` (both change the
   bits; uClibc's `sqrtf` differs from `sqrt.s`), cache block sizes, the bit trick for attention
   score conversion. `-funroll-loops` helps (-10%).
 
-T23N (camera streaming video, load ~3), 5.47 s sentence: 11.9 s CPU before, 5.33 s now (0.97x
-real time): matmul ~45%, attention ~30%, vocoder ~15%. Wall-clock real time while the camera
+T23N (camera streaming video, load ~3), 5.47 s sentence: 11.9 s CPU at first, 5.33 s with the
+float kernels, 4.54 s with paired single (0.83x real time): matmul ~41%, attention ~32%, vocoder
+~18%. T21N (864 MHz): 7.21 s -> 6.14 s (1.12x). Wall-clock real time while the camera
 streams needs about 4.2 s CPU: a smaller model (docs/TRAINING.md).
 
 ## Phonemizer (`dizione_c/`)

@@ -14,7 +14,7 @@ Contributions welcome: open an issue with your numbers.
 | Phonemizer data on flash (xz) | 1.12 MB | 0.5 MB |
 | starchy binary (xz) | 0.25 MB | |
 | T31 (MXU2), 5.5 s sentence | 0.95 s (0.17x real time) | |
-| T23 (plain C, camera streaming), same sentence | 5.33 s CPU (0.97x real time) | under 4 s CPU |
+| T23 (plain C, camera streaming), same sentence | 4.54 s CPU (0.83x real time) | under 4 s CPU |
 
 The model file, by tensor type (bytes, raw / xz):
 

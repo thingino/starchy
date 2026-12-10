@@ -30,7 +30,15 @@ void *tv_alloc(size_t n) {
 void tv_free(void *p) { free(p); }
 
 static const tv_attn_ops attn_ops;
-void tv_kernels_init(void) { tv_attn_fast = &attn_ops; }
+#ifndef TV_MXU2
+static void ps_init(void);
+#endif
+void tv_kernels_init(void) {
+    tv_attn_fast = &attn_ops;
+#ifndef TV_MXU2
+    ps_init();
+#endif
+}
 
 // Per-linear data. Weights row-major [N4][K] (N padded to 4 with zero rows); the MXU2 kernels
 // read them interleaved, 4 rows per 16-byte step: [N4/4][K/16][4][16], one sequential stream.
@@ -469,6 +477,219 @@ static int32_t dot1(const int8_t *x, const int8_t *w, int K) {
     return s;
 }
 
+// Paired single (T21/T23: their only SIMD). The FPU runs madd.ps, two float multiply-adds, at the
+// rate of one madd.s. With 32-bit FPU registers (FIR.F64 = 0) a pair is an even/odd register pair,
+// even = lane 0, so ldc1 of two consecutive floats fills both lanes. GCC emits .ps only with
+// -mfp64, hence the hand-written loops; madd.ps is written as a .word. The lanes hold separate
+// partial sums of exact integer products, added at the end, so the results stay exact integers.
+#if defined(__mips__) && defined(__mips_hard_float) && !defined(TV_MXU2)
+#define PS_STR_(x) #x
+#define PS_STR(x) PS_STR_(x)
+#define PS_MADD(fd, fs, ft) ".word 0x4C000026 | (" PS_STR(fd) "<<21) | (" PS_STR(ft) "<<16) | (" PS_STR(fs) "<<11) | (" PS_STR(fd) "<<6)\n"
+#define PS_CLOBBER "$f0","$f1","$f2","$f3","$f4","$f5","$f6","$f7","$f8","$f9","$f10","$f11","$f12","$f13","$f14","$f15", \
+                   "$f16","$f17","$f18","$f19","$f20","$f21","$f22","$f23","$f24","$f25","$f26","$f27", \
+                   "$f28","$f29","$f30","$f31"
+#include <setjmp.h>
+#include <signal.h>
+static int g_ps;                    // paired single usable (tv_kernels_init)
+static sigjmp_buf ps_trap;
+static void ps_sigill(int sig) { (void)sig; siglongjmp(ps_trap, 1); }
+
+// Dot products of rows x0..x3 with rows y0, y1 over 2 * np floats (np a multiple of 4, all
+// 8-byte aligned; reads 8 bytes past each row). Row r and column c: o[4r + 2c] + o[4r + 2c + 1].
+// madd.ps takes 2 cycles and an ldc1 issued right after one is nearly free, while grouped loads
+// cost 2 cycles each (T21N): so every load fetches the next step's pair right after a madd.ps,
+// y alternating between f24/f26 and f28/f30, and the pointer steps fill the remaining slots.
+static void ps_dot_4x2(const float *x0, const float *x1, const float *x2, const float *x3, const float *y0,
+                       const float *y1, int np, float *o) {
+    __asm__ volatile(
+        ".set push\n .set noreorder\n"
+        "mtc1 $zero,$f0\n mtc1 $zero,$f1\n mtc1 $zero,$f2\n mtc1 $zero,$f3\n mtc1 $zero,$f4\n mtc1 $zero,$f5\n"
+        "mtc1 $zero,$f6\n mtc1 $zero,$f7\n mtc1 $zero,$f8\n mtc1 $zero,$f9\n mtc1 $zero,$f10\n mtc1 $zero,$f11\n"
+        "mtc1 $zero,$f12\n mtc1 $zero,$f13\n mtc1 $zero,$f14\n mtc1 $zero,$f15\n"
+        "ldc1 $f24,0(%[y0])\n ldc1 $f26,0(%[y1])\n ldc1 $f16,0(%[x0])\n ldc1 $f18,0(%[x1])\n"
+        "ldc1 $f20,0(%[x2])\n ldc1 $f22,0(%[x3])\n"
+        "1:\n"
+        PS_MADD(0, 16, 24)
+        "ldc1 $f28,8(%[y0])\n"
+        PS_MADD(4, 18, 24)
+        "ldc1 $f30,8(%[y1])\n"
+        PS_MADD(8, 20, 24)
+        "addiu %[np],%[np],-4\n"
+        PS_MADD(12, 22, 24)
+        PS_MADD(2, 16, 26)
+        "ldc1 $f16,8(%[x0])\n"
+        PS_MADD(6, 18, 26)
+        "ldc1 $f18,8(%[x1])\n"
+        PS_MADD(10, 20, 26)
+        "ldc1 $f20,8(%[x2])\n"
+        PS_MADD(14, 22, 26)
+        "ldc1 $f22,8(%[x3])\n"
+        PS_MADD(0, 16, 28)
+        "ldc1 $f24,16(%[y0])\n"
+        PS_MADD(4, 18, 28)
+        "ldc1 $f26,16(%[y1])\n"
+        PS_MADD(8, 20, 28)
+        "addiu %[y0],%[y0],32\n"
+        PS_MADD(12, 22, 28)
+        "addiu %[y1],%[y1],32\n"
+        PS_MADD(2, 16, 30)
+        "ldc1 $f16,16(%[x0])\n"
+        PS_MADD(6, 18, 30)
+        "ldc1 $f18,16(%[x1])\n"
+        PS_MADD(10, 20, 30)
+        "ldc1 $f20,16(%[x2])\n"
+        PS_MADD(14, 22, 30)
+        "ldc1 $f22,16(%[x3])\n"
+        PS_MADD(0, 16, 24)
+        "ldc1 $f28,-8(%[y0])\n"
+        PS_MADD(4, 18, 24)
+        "ldc1 $f30,-8(%[y1])\n"
+        PS_MADD(8, 20, 24)
+        "addiu %[x0],%[x0],32\n"
+        PS_MADD(12, 22, 24)
+        "addiu %[x1],%[x1],32\n"
+        PS_MADD(2, 16, 26)
+        "ldc1 $f16,-8(%[x0])\n"
+        PS_MADD(6, 18, 26)
+        "ldc1 $f18,-8(%[x1])\n"
+        PS_MADD(10, 20, 26)
+        "ldc1 $f20,24(%[x2])\n"
+        PS_MADD(14, 22, 26)
+        "ldc1 $f22,24(%[x3])\n"
+        PS_MADD(0, 16, 28)
+        "ldc1 $f24,0(%[y0])\n"
+        PS_MADD(4, 18, 28)
+        "ldc1 $f26,0(%[y1])\n"
+        PS_MADD(8, 20, 28)
+        "addiu %[x2],%[x2],32\n"
+        PS_MADD(12, 22, 28)
+        "addiu %[x3],%[x3],32\n"
+        PS_MADD(2, 16, 30)
+        "ldc1 $f16,0(%[x0])\n"
+        PS_MADD(6, 18, 30)
+        "ldc1 $f18,0(%[x1])\n"
+        PS_MADD(10, 20, 30)
+        "ldc1 $f20,0(%[x2])\n"
+        PS_MADD(14, 22, 30)
+        "bnez %[np],1b\n ldc1 $f22,0(%[x3])\n"
+        "sdc1 $f0,0(%[o])\n sdc1 $f2,8(%[o])\n sdc1 $f4,16(%[o])\n sdc1 $f6,24(%[o])\n"
+        "sdc1 $f8,32(%[o])\n sdc1 $f10,40(%[o])\n sdc1 $f12,48(%[o])\n sdc1 $f14,56(%[o])\n"
+        ".set pop\n"
+        : [x0] "+r"(x0), [x1] "+r"(x1), [x2] "+r"(x2), [x3] "+r"(x3), [y0] "+r"(y0), [y1] "+r"(y1), [np] "+r"(np)
+        : [o] "r"(o)
+        : "memory", PS_CLOBBER);
+}
+
+// acc[0..15] += w[j] * v[j][0..15] for j < n (n even, > 0); w2 holds each weight twice (w, w),
+// acc and the value rows 8-byte aligned. Reads w2 and v two entries past n (valid rows), and
+// two values per pass with the loads in the slots after each madd.ps, as in ps_dot_4x2.
+static void ps_wv16(const float *w2, const float *const *v, int n, float *acc) {
+    const float *tc, *tn;
+    __asm__ volatile(
+        ".set push\n .set noreorder\n"
+        "ldc1 $f0,0(%[a])\n ldc1 $f2,8(%[a])\n ldc1 $f4,16(%[a])\n ldc1 $f6,24(%[a])\n"
+        "ldc1 $f8,32(%[a])\n ldc1 $f10,40(%[a])\n ldc1 $f12,48(%[a])\n ldc1 $f14,56(%[a])\n"
+        "lw %[tc],0(%[v])\n lw %[tn],4(%[v])\n ldc1 $f16,0(%[w])\n ldc1 $f26,8(%[w])\n"
+        "ldc1 $f18,0(%[tc])\n ldc1 $f20,8(%[tc])\n ldc1 $f22,16(%[tc])\n ldc1 $f24,24(%[tc])\n"
+        "1:\n"
+        PS_MADD(0, 16, 18)
+        "ldc1 $f18,32(%[tc])\n"
+        PS_MADD(2, 16, 20)
+        "ldc1 $f20,40(%[tc])\n"
+        PS_MADD(4, 16, 22)
+        "ldc1 $f22,48(%[tc])\n"
+        PS_MADD(6, 16, 24)
+        "ldc1 $f24,56(%[tc])\n"
+        PS_MADD(8, 16, 18)
+        "ldc1 $f18,0(%[tn])\n"
+        PS_MADD(10, 16, 20)
+        "ldc1 $f20,8(%[tn])\n"
+        PS_MADD(12, 16, 22)
+        "ldc1 $f22,16(%[tn])\n"
+        PS_MADD(14, 16, 24)
+        "ldc1 $f24,24(%[tn])\n"
+        PS_MADD(0, 26, 18)
+        "ldc1 $f18,32(%[tn])\n"
+        PS_MADD(2, 26, 20)
+        "ldc1 $f20,40(%[tn])\n"
+        PS_MADD(4, 26, 22)
+        "ldc1 $f22,48(%[tn])\n"
+        PS_MADD(6, 26, 24)
+        "ldc1 $f24,56(%[tn])\n"
+        PS_MADD(8, 26, 18)
+        "lw %[tc],8(%[v])\n"
+        PS_MADD(10, 26, 20)
+        "ldc1 $f16,16(%[w])\n"
+        PS_MADD(12, 26, 22)
+        "ldc1 $f18,0(%[tc])\n"
+        PS_MADD(14, 26, 24)
+        "ldc1 $f20,8(%[tc])\n"
+        "ldc1 $f22,16(%[tc])\n"
+        "ldc1 $f24,24(%[tc])\n"
+        "lw %[tn],12(%[v])\n"
+        "ldc1 $f26,24(%[w])\n"
+        "addiu %[n],%[n],-2\n"
+        "addiu %[v],%[v],8\n"
+        "bnez %[n],1b\n"
+        "addiu %[w],%[w],16\n"
+        "sdc1 $f0,0(%[a])\n sdc1 $f2,8(%[a])\n sdc1 $f4,16(%[a])\n sdc1 $f6,24(%[a])\n"
+        "sdc1 $f8,32(%[a])\n sdc1 $f10,40(%[a])\n sdc1 $f12,48(%[a])\n sdc1 $f14,56(%[a])\n"
+        ".set pop\n"
+        : [w] "+r"(w2), [v] "+r"(v), [n] "+r"(n), [tc] "=&r"(tc), [tn] "=&r"(tn)
+        : [a] "r"(acc)
+        : "memory", PS_CLOBBER);
+}
+
+// FIR.PS set and FIR.F64 clear (pairs are register pairs), then a check of both kernels over
+// several loop iterations, with SIGILL caught in case an FPU claims PS it does not run.
+static int ps_check(void);
+static void ps_init(void) {
+    uint32_t fir;
+    __asm__ volatile("cfc1 %0,$0" : "=r"(fir));
+    if (!(fir >> 18 & 1) || (fir >> 22 & 1) || getenv("TV_NO_PS")) return;
+    struct sigaction sa, old;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = ps_sigill;
+    sigaction(SIGILL, &sa, &old);
+    if (!sigsetjmp(ps_trap, 1)) g_ps = ps_check();
+    sigaction(SIGILL, &old, NULL);
+}
+
+static int ps_check(void) {
+    static float x[4][24] __attribute__((aligned(8))), y[2][24] __attribute__((aligned(8))), o[16] __attribute__((aligned(8)));
+    static float w2[12] __attribute__((aligned(8))), acc[16] __attribute__((aligned(8)));
+    const float *v[6] = {x[0], x[1], x[2], x[0], x[0], x[0]};
+    for (int i = 0; i < 24; i++) {
+        for (int r = 0; r < 4; r++) x[r][i] = (float)((r * 24 + i) % 37 - 13);
+        y[0][i] = (float)(3 * i - 7); y[1][i] = (float)(i * i % 41 - 20);
+    }
+    ps_dot_4x2(x[0], x[1], x[2], x[3], y[0], y[1], 12, o);
+    for (int r = 0; r < 4; r++)
+        for (int c = 0; c < 2; c++) {
+            float e = 0;
+            for (int i = 0; i < 24; i++) e += x[r][i] * y[c][i];
+            if (o[4 * r + 2 * c] + o[4 * r + 2 * c + 1] != e) return 0;
+        }
+    for (int j = 0; j < 3; j++) w2[2 * j] = w2[2 * j + 1] = (float)(j + 2);
+    w2[6] = w2[7] = 0;              // padding to an even count, and the entries read past it
+    for (int i = 0; i < 16; i++) acc[i] = (float)i;
+    ps_wv16(w2, v, 4, acc);
+    for (int i = 0; i < 16; i++) {
+        float e = (float)i;
+        for (int j = 0; j < 3; j++) e += (float)(j + 2) * v[j][i];
+        if (acc[i] != e) return 0;
+    }
+    return 1;
+}
+#else
+#define g_ps 0
+static void ps_init(void) {}
+static void ps_dot_4x2(const float *x0, const float *x1, const float *x2, const float *x3, const float *y0,
+                       const float *y1, int np, float *o) { (void)x0; (void)x1; (void)x2; (void)x3; (void)y0; (void)y1; (void)np; (void)o; }
+static void ps_wv16(const float *w2, const float *const *v, int n, float *acc) { (void)w2; (void)v; (void)n; (void)acc; }
+#endif
+
 // Plain C (T21/T23: no SIMD). The XBurst1's integer multiply costs 4-7 cycles per
 // multiply-add while madd.s sustains about 3, so the int8 products are summed in float: every
 // product of two int8 is exact and every sum stays below 2^24 (K <= 640: 640 * 127 * 128 < 2^24),
@@ -555,7 +776,7 @@ static inline void epi_tile(const tv_epilogue *e, void *out, size_t at, int N, c
 
 long tv_linear_run(const tv_linear *L, const int8_t *x, int T, void *out, const tv_epilogue *e) {
     const t31_linear *B = L->backend;
-    const int K = L->K, N = L->N, N4 = (N + 3) & ~3, nib = B->nib;
+    const int K = L->K, N = L->N, N4 = (N + 3) & ~3, ps = g_ps && K % 8 == 0, nib = B->nib && !ps;
     float v[32];
     int Nb = (MM_WBLOCK / K) & ~7;
     Nb = Nb < 8 ? 8 : Nb;
@@ -585,13 +806,29 @@ long tv_linear_run(const tv_linear *L, const int8_t *x, int T, void *out, const 
         for (int n0 = 0; n0 < N4; n0 += Nb) {
             const int n1 = n0 + Nb < N4 ? n0 + Nb : N4;
             const int8_t *wb = B->w + (size_t)n0 * K;
-            if (nib) for (size_t i = 0; i < (size_t)(n1 - n0) * K; i++) wf[i] = wb[i] - 8;
+            if (ps) {                   // row-major: output j's K weights in a row
+                const int off = B->nib ? 8 : 0;
+                for (int j = 0; j < n1 - n0; j++)
+                    for (int k = 0; k < K; k++) wf[(size_t)j * K + k] = wb[(size_t)(j / 4) * 4 * K + (size_t)k * 4 + j % 4] - off;
+            } else if (nib) for (size_t i = 0; i < (size_t)(n1 - n0) * K; i++) wf[i] = wb[i] - 8;
             else for (size_t i = 0; i < (size_t)(n1 - n0) * K; i++) wf[i] = wb[i];
             for (int t = t0; t < t1; t += 4) {
                 const int rows = t1 - t < 4 ? t1 - t : 4;
                 const float *xr[4];
                 for (int r = 0; r < 4; r++) xr[r] = xf + (size_t)(t - t0 + (r < rows ? r : rows - 1)) * K;
                 int n = n0;
+                if (ps) {
+                    float o[16] __attribute__((aligned(8)));
+                    for (; n < n1; n += 4) {
+                        const float *wr = wf + (size_t)(n - n0) * K;
+                        for (int c = 0; c < 4; c += 2) {
+                            ps_dot_4x2(xr[0], xr[1], xr[2], xr[3], wr + (size_t)c * K, wr + (size_t)(c + 1) * K, K / 2, o);
+                            for (int r = 0; r < 4; r++)
+                                for (int j = 0; j < 2; j++) v[r * 8 + c + j] = o[4 * r + 2 * j] + o[4 * r + 2 * j + 1];
+                        }
+                        epi_tile(e, out, (size_t)t * N + n, N, v, B->scale + n, L->bias + n, rows, N - n < 4 ? N - n : 4);
+                    }
+                }
                 if (nib)
                     for (; n + 8 <= n1; n += 8) {
                         const uint32_t *p01 = xp + (size_t)((t - t0) / 2) * K;
@@ -735,7 +972,9 @@ static void attn_head_plain(const t31_attn *a, int h, const int8_t *q, int q_str
     const int hd = a->hd, T = a->T;
     const int8_t *kh = a->kr + (size_t)h * T * hd, *vh = a->vr + (size_t)h * T * hd;
     int32_t *sc = a->sc;
-    float qf[ATT_TILE][TV_HEAD_DIM_MAX], tf[ATT_PT][TV_HEAD_DIM_MAX], ac[ATT_TILE][TV_HEAD_DIM_MAX];
+    float qf[ATT_TILE][TV_HEAD_DIM_MAX] __attribute__((aligned(8))), tf[ATT_PT][TV_HEAD_DIM_MAX] __attribute__((aligned(8)));
+    float ac[ATT_TILE][TV_HEAD_DIM_MAX] __attribute__((aligned(8)));
+    const int ps = g_ps && hd % 16 == 0;
     int32_t mx[ATT_TILE], nz[ATT_TILE];
     const uint64_t tq = tv_prof_time();
     for (int r = 0; r < rows; r++)
@@ -751,6 +990,15 @@ static void attn_head_plain(const t31_attn *a, int h, const int8_t *q, int q_str
             int32_t *o0 = sc + (size_t)r0 * T + u0, *o1 = sc + (size_t)(r0 + (nq > 1)) * T + u0;
             int32_t *o2 = sc + (size_t)(r0 + (nq > 2) * 2) * T + u0, *o3 = sc + (size_t)(r0 + (nq > 3) * 3) * T + u0;
             int u = 0;
+            if (ps)
+                for (; u + 2 <= un; u += 2) {
+                    float o[16] __attribute__((aligned(8)));
+                    ps_dot_4x2(q0, q1, q2, q3, tf[u], tf[u + 1], hd / 2, o);
+                    o3[u] = (int32_t)(o[12] + o[13]); o3[u + 1] = (int32_t)(o[14] + o[15]);
+                    o2[u] = (int32_t)(o[8] + o[9]); o2[u + 1] = (int32_t)(o[10] + o[11]);
+                    o1[u] = (int32_t)(o[4] + o[5]); o1[u + 1] = (int32_t)(o[6] + o[7]);
+                    o0[u] = (int32_t)(o[0] + o[1]); o0[u + 1] = (int32_t)(o[2] + o[3]);
+                }
             for (; u + 2 <= un; u += 2) {
                 const float *k0 = tf[u], *k1 = tf[u + 1];
                 float s00 = 0, s01 = 0, s10 = 0, s11 = 0, s20 = 0, s21 = 0, s30 = 0, s31 = 0;
@@ -797,7 +1045,7 @@ static void attn_head_plain(const t31_attn *a, int h, const int8_t *q, int q_str
         for (int r = 0; r < rows; r++) {
             if (nz[r] >= 1024) continue;
             const int32_t *si = sc + (size_t)r * T + u0, m = mx[r];
-            float wl[ATT_PT];
+            float wl[ATT_PT], w2[2 * ATT_PT + 8] __attribute__((aligned(8)));
             const float *vl[ATT_PT];
             int n = 0;
             for (int u = 0; u < un; u++) {
@@ -805,6 +1053,18 @@ static void attn_head_plain(const t31_attn *a, int h, const int8_t *q, int q_str
                 if (gap < (uint32_t)lim && lut[gap]) { wl[n] = lut[gap]; vl[n] = tf[u]; n++; }
             }
             if (!n) continue;
+            if (ps) {               // even count (a zero weight pads), valid entries read past it
+                const float *vd[ATT_PT + 4];
+                const int ne = (n + 1) & ~1;
+                for (int j = 0; j < n; j++) w2[2 * j] = w2[2 * j + 1] = wl[j];
+                for (int j = n; j < ne + 2; j++) w2[2 * j] = w2[2 * j + 1] = 0;
+                for (int d0 = 0; d0 < hd; d0 += 16) {
+                    for (int j = 0; j < n; j++) vd[j] = vl[j] + d0;
+                    for (int j = n; j < ne + 2; j++) vd[j] = vl[0] + d0;
+                    ps_wv16(w2, vd, ne, ac[r] + d0);
+                }
+                continue;
+            }
             for (int d0 = 0; d0 < hd; d0 += 16) {
                 float *o = ac[r] + d0;
                 float b0 = o[0], b1 = o[1], b2 = o[2], b3 = o[3], b4 = o[4], b5 = o[5], b6 = o[6], b7 = o[7];

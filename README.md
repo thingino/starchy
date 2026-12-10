@@ -46,8 +46,8 @@ speaks; at `nice -n -10` it gains nothing.
 | T31X | XBurst1 | MXU2 | `t31` | Tested: about 6x faster than real time while the camera streams video |
 | T31N, T31A, T31L | XBurst1 | MXU2 (T31L: after its licence key) | `t31` | Should work, untested |
 | T10, T20, T30, T32 | XBurst1 | MXU2 | `t31` | Should work, untested |
-| T23N | XBurst1 | none | `mips` | Tested: 0.97x real time in CPU time while streaming, so speech starts after a short wait |
-| T21N | XBurst1 | none (MXU2 fused off) | `mips` | Tested: 1.33x real time in CPU time (864 MHz), same audio as the T23, so speech starts after a few seconds |
+| T23N | XBurst1 | paired-single FPU | `mips` | Tested: 0.83x real time in CPU time while streaming, so speech starts after a short wait |
+| T21N | XBurst1 | paired-single FPU (no MXU2) | `mips` | Tested: 1.12x real time in CPU time (864 MHz), same audio as the T23, so speech starts after a few seconds |
 | T40, T41, A1 | XBurst2 | MXU3 | `mips` | Plain C for now, untested; MXU3 kernels later |
 
 The `t31` build must not run on a T21 or T23: its first MXU2 instruction kills the process.
