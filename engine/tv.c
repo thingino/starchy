@@ -2,6 +2,9 @@
 // esp32/tools/tvq.py (the golden model); see that file for the specification.
 #include "tv.h"
 #include "tv_kernels.h"
+#ifdef TV_DSP_PS
+#include "tv_dsp_ps.h"
+#endif
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -425,6 +428,12 @@ static void quantize(const float *x, int n, float scale, int8_t *q) {
 #ifdef TV_MXU2
     quantize_mxu2(x, n & ~15, inv, q);
     i = n & ~15;
+#elif defined(TV_DSP_PS)
+    if (tv_paired_single()) {
+        if ((uintptr_t)x & 7) q[0] = tv_quant(x[0], inv), i = 1;
+        tv_ps_quantize(x + i, (n - i) & ~1, inv, q + i);
+        i += (n - i) & ~1;
+    }
 #endif
     for (; i < n; i++) q[i] = tv_quant(x[i], inv);
     tv_prof[TV_P_QUANT] += tv_prof_time() - t0;
@@ -464,6 +473,9 @@ static void layer_norm_q8(const float *x, int T, int C, const float *w, const fl
         for (int j = 0; j < 4; j++) inv[j] = 1.0f / sqrtf(var[j] / C + 1e-5f);
         ln_outq_mxu2(xt, 4, C, mean, inv, w, b, qinv, q + (size_t)t * C);
     }
+#elif defined(TV_DSP_PS)
+    if (tv_paired_single() && C % 2 == 0 && !(((uintptr_t)x | (uintptr_t)w | (uintptr_t)b) & 7))
+        for (; t + 4 <= T; t += 4) tv_ps_layer_norm4(x + (size_t)t * C, C, w, b, qinv, NULL, q + (size_t)t * C);
 #endif
     for (; t < T; t++) {
         const float *xt = x + (size_t)t * C;
@@ -494,6 +506,9 @@ static void layer_norm(const float *x, int T, int C, const float *w, const float
         for (int j = 0; j < 4; j++) inv[j] = 1.0f / sqrtf(var[j] / C + 1e-5f);
         ln_out_mxu2(xt, 4, C, mean, inv, w, b, y + (size_t)t * C);
     }
+#elif defined(TV_DSP_PS)
+    if (tv_paired_single() && C % 2 == 0 && !(((uintptr_t)x | (uintptr_t)w | (uintptr_t)b | (uintptr_t)y) & 7))
+        for (; t + 4 <= T; t += 4) tv_ps_layer_norm4(x + (size_t)t * C, C, w, b, 0, y + (size_t)t * C, NULL);
 #endif
     for (; t < T; t++) {
         const float *xt = x + (size_t)t * C;
@@ -784,7 +799,16 @@ static void block_forward(ctx *c, const tv_block *b, const char *prefix, float *
         if (t0 + rows < T) memcpy(carry, s->ln2 + (size_t)rows * TV_C, sizeof carry);  // positions t0+rows-3 ..
         uint64_t t_dw = tv_prof_time();
         const float dw_inv = 1.0f / b->s_dw;
+#ifdef TV_DSP_PS
+        const int dw_ps = tv_paired_single() && TV_C % 2 == 0 && TV_KERNEL / 2 == 3 && !((uintptr_t)b->dw_b & 7);
+#endif
         for (int r = 0; r < rows; r++) {
+#ifdef TV_DSP_PS
+            if (dw_ps && t0 + r >= TV_KERNEL / 2 && t0 + r + TV_KERNEL / 2 < T) {
+                tv_ps_dw_row(s->ln2 + (size_t)r * TV_C, TV_C, TV_KERNEL, b->dw_wt, b->dw_b, dw_inv, s->i8 + (size_t)r * TV_C);
+                continue;
+            }
+#endif
 #ifdef TV_MXU2
             if (t0 + r >= TV_KERNEL / 2 && t0 + r + TV_KERNEL / 2 < T && TV_C % 16 == 0) {
                 dw_row_mxu2(s->ln2 + (size_t)r * TV_C, TV_C, TV_C, b->dw_wt, b->dw_b, dw_inv, s->i8 + (size_t)r * TV_C);

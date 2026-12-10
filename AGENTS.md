@@ -149,8 +149,9 @@ about 2.4-3, and the integer multiplier runs beside the FPU. So:
   products; 16 steps fit a half before they are added out; `sum(x w) = raw - 8 sum(x) - 128 sum(w)
   - 1024 K`. 4 outputs in float and 4 packed per tile: 1.8 ns per multiply-add against 2.3 float.
 - **Attention:** keys and values int8 per head (as float they spill the 16 KB L1 and 64 KB L2),
-  converted 32 positions at a time for all the call's queries; the weighted sum visits only
-  non-zero weights.
+  converted 32 positions at a time for all the call's queries (64 queries x 32 positions measured
+  best). Each query's non-zero weights are listed once, branch-free, over its own scores
+  (position << 8 | weight, in position order); the weighted sums walk that list.
 - **Paired single** (`ps_dot_4x2`, `ps_wv16`): used when FIR reports PS with 32-bit registers
   (pairs are even/odd register pairs) and a start-up self-test passes (SIGILL caught);
   `TV_NO_PS=1` turns it off. The two lanes hold separate partial sums of exact integer products,
@@ -171,16 +172,20 @@ about 2.4-3, and the integer multiplier runs beside the FPU. So:
   order and fusion (`madd.ps` rounds like `madd.s`, checked on both chips), so output is the same.
   sincos takes the vector path only when every phase is below 6e6 (the magic-number rounding
   range), else the scalar loop runs. Stage twiddle tables start one float into their block so
-  each stage is 8-byte aligned.
+  each stage is 8-byte aligned. The same file holds tv.c's quantize, LayerNorm (row sums one
+  row per lane, 4 rows side by side: each keeps its order; latency-bound before) and depthwise
+  conv rows, each about 2x faster.
 - **Things that did not help or changed the output:** `-O3` and `-fno-math-errno` (both change the
   bits; uClibc's `sqrtf` differs from `sqrt.s`), cache block sizes, the bit trick for attention
   score conversion. `-funroll-loops` helps (-10%).
 
 T23N (camera streaming video, load ~3), 5.47 s sentence: 11.9 s CPU at first, 5.33 s with the
-float kernels, 4.54 s with paired single, 4.16 s with the cache-blocked matmul and the
-paired-single vocoder (0.76x real time). T21N (864 MHz): 7.21 s -> 6.14 s -> 5.7 s (1.04x):
-matmul ~41%, attention ~33%, vocoder ~20%. Wall-clock real time while the camera streams needs
-about 4.2 s CPU, which the T23N now just reaches; more needs a smaller model (docs/TRAINING.md).
+float kernels, 4.54 s with paired single, 3.94 s with the cache-blocked matmul, the
+paired-single vocoder, quantize, LayerNorm and depthwise conv (0.72x real time). T21N (864 MHz):
+7.21 s -> 6.14 s -> 5.4 s (0.99x): matmul ~45%, attention ~30%, vocoder ~17%. All six test
+sentences now synthesize faster than real time on both. Wall-clock real time while the camera
+streams needs about 4.2 s CPU on the T23N; a T21N has no margin left, and more needs a smaller
+model (docs/TRAINING.md).
 
 ## Phonemizer (`dizione_c/`)
 

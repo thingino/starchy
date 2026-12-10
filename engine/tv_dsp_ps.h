@@ -2,6 +2,9 @@
 #ifndef TV_DSP_PS_H
 #define TV_DSP_PS_H
 int tv_ps_small(const float *x, int n);
+void tv_ps_layer_norm4(const float *x, int C, const float *w, const float *b, float qinv, float *y, int8_t *q);
+void tv_ps_dw_row(const float *ln, int C, int K, const float *wt, const float *bias, float inv, int8_t *q);
+void tv_ps_quantize(const float *x, int n, float inv, int8_t *q);
 void tv_ps_response_h(const float *ar, const float *ai, const float *cr, const float *ci, float g, int n, float *rr, float *ri);
 void tv_ps_response_n(const float *ar, const float *ph_cos, const float *ph_sin, float g, int n, float *rr, float *ri);
 void tv_ps_phase(const float *ai, int n, float *ph_sin, float *ph_cos);

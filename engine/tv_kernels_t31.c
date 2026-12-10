@@ -1021,7 +1021,7 @@ static void attn_head_plain(const t31_attn *a, int h, const int8_t *q, int q_str
     float qf[ATT_TILE][TV_HEAD_DIM_MAX] __attribute__((aligned(8))), tf[ATT_PT][TV_HEAD_DIM_MAX] __attribute__((aligned(8)));
     float ac[ATT_TILE][TV_HEAD_DIM_MAX] __attribute__((aligned(8)));
     const int ps = g_ps && hd % 16 == 0;
-    int32_t mx[ATT_TILE], nz[ATT_TILE];
+    int32_t nz[ATT_TILE], cur[ATT_TILE];
     const uint64_t tq = tv_prof_time();
     for (int r = 0; r < rows; r++)
         for (int d = 0; d < hd; d++) qf[r][d] = q[(size_t)r * q_stride + h * hd + d];
@@ -1070,16 +1070,20 @@ static void attn_head_plain(const t31_attn *a, int h, const int8_t *q, int q_str
     }
     const uint64_t tp = tv_prof_time();
     tv_prof[TV_P_ATTN_DOT] += tp - tq;
-    // max, weight totals and counts per query
+    // Per query: the max, then its non-zero weights as a list (position << 8 | weight) in position
+    // order, written over its own scores (entry n <= the score u just read), without branches.
     for (int r = 0; r < rows; r++) {
-        const int32_t *si = sc + (size_t)r * T;
+        int32_t *si = sc + (size_t)r * T;
         int32_t m = INT32_MIN, total = 0, n = 0;
         for (int u = 0; u < T; u++) if (si[u] > m) m = si[u];
         for (int u = 0; u < T; u++) {
-            const uint32_t gap = (uint32_t)(m - si[u]);
-            if (gap < (uint32_t)lim && lut[gap]) { total += lut[gap]; n++; }
+            const uint32_t gap = (uint32_t)(m - si[u]), ok = gap < (uint32_t)lim;
+            const int32_t w = lut[ok ? gap : 0] & -(int32_t)ok;
+            si[n] = u << 8 | w;
+            total += w;
+            n += w != 0;
         }
-        mx[r] = m; nz[r] = n; sum[r] = total;
+        nz[r] = n; sum[r] = total; cur[r] = 0;
         for (int d = 0; d < hd; d++) ac[r][d] = 0;
     }
     // weighted sums, a tile of value rows at a time; per query the tile's non-zero weights, 16 dims per pass
@@ -1089,14 +1093,12 @@ static void attn_head_plain(const t31_attn *a, int h, const int8_t *q, int q_str
             for (int d = 0; d < hd; d++) tf[u][d] = vh[(size_t)(u0 + u) * hd + d];
         for (int r = 0; r < rows; r++) {
             if (nz[r] >= 1024) continue;
-            const int32_t *si = sc + (size_t)r * T + u0, m = mx[r];
+            const int32_t *li = sc + (size_t)r * T, end = (u0 + un) << 8;
             float wl[ATT_PT], w2[2 * ATT_PT + 8] __attribute__((aligned(8)));
             const float *vl[ATT_PT + 4];
-            int n = 0;
-            for (int u = 0; u < un; u++) {
-                const uint32_t gap = (uint32_t)(m - si[u]);
-                if (gap < (uint32_t)lim && lut[gap]) { wl[n] = lut[gap]; vl[n] = tf[u]; n++; }
-            }
+            int n = 0, j = cur[r];
+            for (; j < nz[r] && li[j] < end; j++, n++) { wl[n] = li[j] & 255; vl[n] = tf[(li[j] >> 8) - u0]; }
+            cur[r] = j;
             if (!n) continue;
             if (ps) {               // even count (a zero weight pads), valid entries read past it
                 const int ne = (n + 1) & ~1;
@@ -1127,12 +1129,12 @@ static void attn_head_plain(const t31_attn *a, int h, const int8_t *q, int q_str
             for (int d = 0; d < hd; d++) ar[d] = (int32_t)ac[r][d];
             continue;
         }
-        const int32_t *si = sc + (size_t)r * T, m = mx[r];
+        const int32_t *li = sc + (size_t)r * T;
         for (int d = 0; d < hd; d++) ar[d] = 0;
-        for (int u = 0; u < T; u++) {
-            const uint32_t gap = (uint32_t)(m - si[u]);
-            if (gap >= (uint32_t)lim || !lut[gap]) continue;
-            for (int d = 0; d < hd; d++) ar[d] += lut[gap] * vh[(size_t)u * hd + d];
+        for (int j = 0; j < nz[r]; j++) {
+            const int32_t w = li[j] & 255;
+            const int8_t *vu = vh + (size_t)(li[j] >> 8) * hd;
+            for (int d = 0; d < hd; d++) ar[d] += w * vu[d];
         }
     }
     tv_prof[TV_P_ATTN_PV] += tv_prof_time() - tp;

@@ -1,5 +1,5 @@
-// Paired-single versions of the vocoder's per-bin and per-sample loops (tv_dsp.c), for XBurst1
-// CPUs without MXU (T21, T23): two floats per even/odd FPU register pair. Built only with
+// Paired-single versions of float loops of the vocoder (tv_dsp.c) and of tv.c, for XBurst1 CPUs
+// without MXU (T21, T23): two floats per even/odd FPU register pair. Built only with
 // -mfp64 -mpaired-single -mno-odd-spreg and every odd FPU register fixed (starchy/build.sh), so
 // GCC treats each pair as one 64-bit register, which is how these cores run paired single with
 // FR=0. Each lane does the scalar operations of tv_dsp.c in the same order, with the same fused
@@ -10,6 +10,7 @@
 #include <stdint.h>
 #include "tv.h"
 #include "tv_dsp_ps.h"
+#include <math.h>
 
 typedef float v2 __attribute__((vector_size(8)));
 typedef v2 v2a __attribute__((may_alias, aligned(8)));
@@ -67,6 +68,68 @@ NOINLINE void vsincos(v2 x, v2 *s, v2 *c) {
 }
 
 AI v2 clamp_log(v2 x) { return vmin(vmax(x, V(-14.0f)), V(6.0f)); }
+
+// tv_quant on x[0..n-1] (x 8-byte aligned, n even): the int8 is the low byte of each lane's bits.
+void tv_ps_quantize(const float *x, int n, float inv_, int8_t *q) {
+    const v2 inv = V(inv_);
+    for (int i = 0; i < n; i += 2) {
+        lanes y = {vmin(vmax(LD(x + i) * inv, V(-127.0f)), V(127.0f)) + V(MAGIC)};
+        q[i] = (int8_t)y.u[0];
+        q[i + 1] = (int8_t)y.u[1];
+    }
+}
+
+// layer_norm (q NULL) or layer_norm_q8 of tv.c on 4 rows of C (even) values; all arrays 8-byte
+// aligned. The row sums run with one row per lane, each in its own order; the outputs two columns
+// at a time.
+void tv_ps_layer_norm4(const float *x, int C, const float *w, const float *b, float qinv, float *y, int8_t *q) {
+    const float *x0 = x, *x1 = x + C, *x2 = x + 2 * C, *x3 = x + 3 * C;
+    v2 s01 = V(0.0f), s23 = V(0.0f), v01 = V(0.0f), v23 = V(0.0f);
+    for (int i = 0; i < C; i++) {
+        s01 += (v2){x0[i], x1[i]};
+        s23 += (v2){x2[i], x3[i]};
+    }
+    float st[4] __attribute__((aligned(8))), mean[4], inv[4];
+    ST(st, s01); ST(st + 2, s23);
+    for (int j = 0; j < 4; j++) mean[j] = st[j] / C;
+    const v2 m01 = {mean[0], mean[1]}, m23 = {mean[2], mean[3]};
+    for (int i = 0; i < C; i++) {
+        v2 d01 = (v2){x0[i], x1[i]} - m01, d23 = (v2){x2[i], x3[i]} - m23;
+        v01 += d01 * d01;
+        v23 += d23 * d23;
+    }
+    ST(st, v01); ST(st + 2, v23);
+    for (int j = 0; j < 4; j++) inv[j] = 1.0f / sqrtf(st[j] / C + 1e-5f);
+    for (int j = 0; j < 4; j++) {
+        const float *xt = x + (size_t)j * C;
+        const v2 m = V(mean[j]), iv = V(inv[j]);
+        if (q) {
+            int8_t *qt = q + (size_t)j * C;
+            const v2 qi = V(qinv);
+            for (int i = 0; i < C; i += 2) {
+                v2 t = (LD(xt + i) - m) * iv * LD(w + i) + LD(b + i);
+                lanes l = {vmin(vmax(t * qi, V(-127.0f)), V(127.0f)) + V(MAGIC)};
+                qt[i] = (int8_t)l.u[0];
+                qt[i + 1] = (int8_t)l.u[1];
+            }
+        } else {
+            float *yt = y + (size_t)j * C;
+            for (int i = 0; i < C; i += 2) ST(yt + i, (LD(xt + i) - m) * iv * LD(w + i) + LD(b + i));
+        }
+    }
+}
+
+// One row of tv.c's depthwise conv away from the ends: ln = the K input rows of C (even) values,
+// wt = taps as [K][C]; two channels at a time, taps in the same order.
+void tv_ps_dw_row(const float *ln, int C, int K, const float *wt, const float *bias, float inv, int8_t *q) {
+    for (int ch = 0; ch < C; ch += 2) {
+        v2 v = LD(bias + ch);
+        for (int k = 0; k < K; k++) v += LD(wt + (size_t)k * C + ch) * LD(ln + (size_t)k * C + ch);
+        lanes l = {vmin(vmax(v * V(inv), V(-127.0f)), V(127.0f)) + V(MAGIC)};
+        q[ch] = (int8_t)l.u[0];
+        q[ch + 1] = (int8_t)l.u[1];
+    }
+}
 
 int tv_ps_small(const float *x, int n) {
     const uint32_t *u = (const uint32_t *)x;
