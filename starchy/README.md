@@ -33,8 +33,8 @@ as squashfs stores it:
 |---|---|---|---|
 | `t31` (MXU2) | dynamic (default) | 511,168 | 161,372 |
 | `t31` (MXU2) | static | 667,380 | 224,252 |
-| `mips` (plain C) | dynamic (default) | 511,140 | 168,500 |
-| `mips` (plain C) | static | 667,380 | 232,104 |
+| `mips` (plain C + paired single) | dynamic (default) | 519,352 | 172,288 |
+| `mips` (plain C + paired single) | static | 675,580 | 235,340 |
 | earlier C++ version | static | 1,518,984 | ~441,000 |
 
 `build.sh` uses raptor's size flags: LTO, no unwind tables or ident strings, merged constants,
