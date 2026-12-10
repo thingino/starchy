@@ -41,14 +41,16 @@ speaks; at `nice -n -10` it gains nothing.
 
 ## Supported SoCs
 
-| SoC | Status |
-|---|---|
-| T31X | Tested (MXU2 kernels) |
-| T31N, T31A, T31L (with its licence key) | Should work with the T31 build, untested |
-| T10, T20, T30, T32 (XBurst1 with MXU2) | Should work with the T31 build, untested |
-| T23N | Tested with the `mips` build (plain C): synthesis at 0.97x real time in CPU time while the camera streams video, so starchy waits a little before it speaks; the MXU2 build kills the process there |
-| T21N | Tested with the `mips` build: 1.33x real time in CPU time (864 MHz), same audio as the T23, so starchy waits a few seconds before it speaks; the MXU2 build kills the process there |
-| T40, T41, A1 (XBurst2) | Plain C build for now, untested; MXU3 kernels later |
+| SoC | CPU | SIMD | Build | Status |
+|---|---|---|---|---|
+| T31X | XBurst1 | MXU2 | `t31` | Tested: about 6x faster than real time while the camera streams video |
+| T31N, T31A, T31L | XBurst1 | MXU2 (T31L: after its licence key) | `t31` | Should work, untested |
+| T10, T20, T30, T32 | XBurst1 | MXU2 | `t31` | Should work, untested |
+| T23N | XBurst1 | none | `mips` | Tested: 0.97x real time in CPU time while streaming, so speech starts after a short wait |
+| T21N | XBurst1 | none (MXU2 fused off) | `mips` | Tested: 1.33x real time in CPU time (864 MHz), same audio as the T23, so speech starts after a few seconds |
+| T40, T41, A1 | XBurst2 | MXU3 | `mips` | Plain C for now, untested; MXU3 kernels later |
+
+The `t31` build must not run on a T21 or T23: its first MXU2 instruction kills the process.
 
 ## Building
 
