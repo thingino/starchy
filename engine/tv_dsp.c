@@ -95,8 +95,8 @@ static int dsp_scalar;                              // tests: bits switch MXU2 l
 
 static inline __attribute__((always_inline)) v4f32 vexp4(v4f32 x) {
     x = __builtin_mxu2_fmin_w(__builtin_mxu2_fmax_w(x, VC(-87.0f)), VC(88.0f));
-    v4i32 ni = __builtin_mxu2_vcvtsws(VMUL(x, VC(1.44269504f)));
-    v4f32 n = __builtin_mxu2_vcvtssw(ni);
+    v4i32 ni = tv_vcvtsws(VMUL(x, VC(1.44269504f)));
+    v4f32 n = tv_vcvtssw(ni);
     v4f32 r = VSUBMUL(VSUBMUL(x, n, VC(0.693145752f)), n, VC(1.42860677e-6f));
     v4f32 p = VFMA(VC(0.00833333377f), r, VC(0.00138888892f));
     p = VFMA(VC(0.0416666679f), p, r);
@@ -108,8 +108,8 @@ static inline __attribute__((always_inline)) v4f32 vexp4(v4f32 x) {
 }
 
 static inline __attribute__((always_inline)) void vsincos4(v4f32 x, v4f32 *s, v4f32 *c) {
-    v4i32 ki = __builtin_mxu2_vcvtsws(VMUL(x, VC(0.636619772f)));
-    v4f32 k = __builtin_mxu2_vcvtssw(ki);
+    v4i32 ki = tv_vcvtsws(VMUL(x, VC(0.636619772f)));
+    v4f32 k = tv_vcvtssw(ki);
     v4f32 r = VSUBMUL(VSUBMUL(VSUBMUL(x, k, VC(1.57079601f)), k, VC(3.13916473e-07f)), k, VC(5.39030253e-15f));
     v4f32 r2 = VMUL(r, r);
     v4f32 sp = VFMA(VC(0.00833330024f), r2, VC(-0.000198409713f));
@@ -495,7 +495,7 @@ static DSP_LEAF void pulse_freq_mxu2(float k0_, float dk_, int i0, int n, float 
     const v4i32 four = __builtin_mxu2_mfcpu_w(4);
     v4i32 iv = __builtin_mxu2_add_w(__builtin_mxu2_mfcpu_w(i0), (v4i32){0, 1, 2, 3});
     for (int j = 0; j < n; j += 4) {
-        v4f32 w = VMUL(__builtin_mxu2_vcvtssw(iv), VC(1.0f / TV_HOP));
+        v4f32 w = VMUL(tv_vcvtssw(iv), VC(1.0f / TV_HOP));
         v4f32 f = vexp4(VFMA(k0, w, dk));
         VST(freq + j, f);
         VST(inc + j, VMUL(f, VC(1.0f / TV_SAMPLE_RATE)));
@@ -504,7 +504,7 @@ static DSP_LEAF void pulse_freq_mxu2(float k0_, float dk_, int i0, int n, float 
 }
 
 static inline __attribute__((always_inline)) v4f32 vfloor_pos(v4f32 x) {     // floorf for 0 <= x < 2^31
-    return __builtin_mxu2_vcvtssw(__builtin_mxu2_vtruncsws(x));
+    return tv_vcvtssw(tv_vtruncsws(x));
 }
 
 static DSP_LEAF void pulse_trig_mxu2(const float *phase, const float *harm, const float *whole, int n, float *den, float *s_core, float *prod) {

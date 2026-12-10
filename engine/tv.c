@@ -292,7 +292,7 @@ static const v16i8 SH_BYTE0 = {1, 9, 17, 25, 0, 8, 16, 24, 0, 0, 0, 0, 0, 0, 0, 
     f0 = __builtin_mxu2_fmul_w(f0, inv); f1 = __builtin_mxu2_fmul_w(f1, inv); f2 = __builtin_mxu2_fmul_w(f2, inv); f3 = __builtin_mxu2_fmul_w(f3, inv); \
     f0 = __builtin_mxu2_fmax_w(f0, q_lo); f1 = __builtin_mxu2_fmax_w(f1, q_lo); f2 = __builtin_mxu2_fmax_w(f2, q_lo); f3 = __builtin_mxu2_fmax_w(f3, q_lo); \
     f0 = __builtin_mxu2_fmin_w(f0, q_hi); f1 = __builtin_mxu2_fmin_w(f1, q_hi); f2 = __builtin_mxu2_fmin_w(f2, q_hi); f3 = __builtin_mxu2_fmin_w(f3, q_hi); \
-    v4i32 q_0 = __builtin_mxu2_vcvtsws(f0), q_1 = __builtin_mxu2_vcvtsws(f1), q_2 = __builtin_mxu2_vcvtsws(f2), q_3 = __builtin_mxu2_vcvtsws(f3); \
+    v4i32 q_0 = tv_vcvtsws(f0), q_1 = tv_vcvtsws(f1), q_2 = tv_vcvtsws(f2), q_3 = tv_vcvtsws(f3); \
     v16i8 q_a = SHUF(q_0, q_1, pk), q_b = SHUF(q_2, q_3, pk); \
     *(v16b_ua *)(dst) = SHUF(q_a, q_b, lo64); \
 } while (0)

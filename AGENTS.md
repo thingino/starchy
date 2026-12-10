@@ -253,6 +253,8 @@ Flash (xz): model 1.18 MB, phonemizer data 1.12 MB, binary 0.25 MB. Peak RSS 8-1
 - `-std=gnu11` on Linux (POSIX and `M_PI`); the T31 build is static (`starchy/build.sh t31`).
 - MXU2 must never run on a T21/T23 (no MXU2: the first instruction kills the process); a T31L
   needs the vendor licence key first.
+- MXU2 float/int conversions go through `tv_vcvtsws`/`tv_vtruncsws`/`tv_vcvtssw` (tv_kernels.h),
+  never the builtins: a bench T10L converts lane 2 wrongly, tested at start (`tv_cvt_bad`).
 - Never use `std::thread`/`std::mutex`-style C++ threading in static uClibc binaries (it crashed);
   `starchy.c` uses raw pthreads.
 - Commit messages: imperative subject, body explaining what and why; no co-author lines.

@@ -39,8 +39,29 @@ static int g_ps;                    // paired single usable (ps_init)
 #define g_ps 0
 #endif
 static float i8f[256];              // int8 -> float, indexed by the byte (ps_init)
+#ifdef TV_MXU2
+unsigned tv_cvt_bad;
+
+// Each lane of the three conversions against the FPU (see tv_cvt_bad).
+static TV_KERNEL_FN unsigned cvt_test(void) {
+    static const float f[4] __attribute__((aligned(16))) = {1.5f, -2.5f, 3.5f, -100.25f};
+    static const int32_t w[4] __attribute__((aligned(16))) = {7, -9, 1 << 20, -123456};
+    tv_v4u x = {.f = *(const v4f32 *)f}, y = {.i = *(const v4i32 *)w}, r, t, c;
+    r.i = __builtin_mxu2_vcvtsws(x.f);
+    t.i = __builtin_mxu2_vtruncsws(x.f);
+    c.f = __builtin_mxu2_vcvtssw(y.i);
+    unsigned bad = 0;
+    for (int l = 0; l < 4; l++)
+        if (r.w[l] != tv_fpu_cvt_ws(f[l]) || t.w[l] != tv_fpu_trunc_ws(f[l]) || c.s[l] != tv_fpu_cvt_sw(w[l])) bad |= 1u << l;
+    return bad;
+}
+#endif
+
 void tv_kernels_init(void) {
     tv_attn_fast = &attn_ops;
+#ifdef TV_MXU2
+    tv_cvt_bad = cvt_test();
+#endif
 #ifndef TV_MXU2
     ps_init();
 #endif
@@ -263,13 +284,13 @@ static inline int mm_kind(const tv_linear *L) {
 // the address of the table entry (or the code) in oq; the caller fetches the bytes later.
 static inline __attribute__((always_inline)) void epi_put(const int mode, v4i32 sums, v4f32 scale, v4f32 bias, v4f32 inv, v4i32 lut,
                                                             float *of, int32_t *oq) {
-    v4f32 y = __builtin_mxu2_fmadd_w(bias, __builtin_mxu2_vcvtssw(sums), scale);
+    v4f32 y = __builtin_mxu2_fmadd_w(bias, tv_vcvtssw(sums), scale);
     if (mode == TV_EPI_STORE) *(v4f32_ua *)of = y;
     else if (mode == TV_EPI_ADD) *(v4f32_ua *)of = __builtin_mxu2_fadd_w(LDF(of), y);
     else {
         const v4f32 lo = {-127.0f, -127.0f, -127.0f, -127.0f}, hi = {127.0f, 127.0f, 127.0f, 127.0f};
         v4f32 q = __builtin_mxu2_fmin_w(__builtin_mxu2_fmax_w(__builtin_mxu2_fmul_w(y, inv), lo), hi);
-        *(v4i32_ua *)oq = __builtin_mxu2_add_w(__builtin_mxu2_vcvtsws(q), lut);
+        *(v4i32_ua *)oq = __builtin_mxu2_add_w(tv_vcvtsws(q), lut);
     }
 }
 
@@ -280,8 +301,8 @@ static inline __attribute__((always_inline)) void epi_put(const int mode, v4i32 
 // output as epi_put.
 static inline __attribute__((always_inline)) void epi_rows(const int mode, const int nrows, v4i32 s0, v4i32 s1, v4i32 s2, v4i32 s3, v4f32 scale,
                                                              v4f32 bias, v4f32 inv, v4i32 lut, float *of, size_t stride, int32_t *oq) {
-    v4f32 f0 = __builtin_mxu2_vcvtssw(s0), f1 = __builtin_mxu2_vcvtssw(s1), f2 = f0, f3 = f0;
-    if (nrows == 4) f2 = __builtin_mxu2_vcvtssw(s2), f3 = __builtin_mxu2_vcvtssw(s3);
+    v4f32 f0 = tv_vcvtssw(s0), f1 = tv_vcvtssw(s1), f2 = f0, f3 = f0;
+    if (nrows == 4) f2 = tv_vcvtssw(s2), f3 = tv_vcvtssw(s3);
     f0 = __builtin_mxu2_fmadd_w(bias, f0, scale); f1 = __builtin_mxu2_fmadd_w(bias, f1, scale);
     if (nrows == 4) f2 = __builtin_mxu2_fmadd_w(bias, f2, scale), f3 = __builtin_mxu2_fmadd_w(bias, f3, scale);
     if (mode == TV_EPI_Q8) {
@@ -292,8 +313,8 @@ static inline __attribute__((always_inline)) void epi_rows(const int mode, const
         if (nrows == 4) f2 = __builtin_mxu2_fmax_w(f2, lo), f3 = __builtin_mxu2_fmax_w(f3, lo);
         f0 = __builtin_mxu2_fmin_w(f0, hi); f1 = __builtin_mxu2_fmin_w(f1, hi);
         if (nrows == 4) f2 = __builtin_mxu2_fmin_w(f2, hi), f3 = __builtin_mxu2_fmin_w(f3, hi);
-        s0 = __builtin_mxu2_vcvtsws(f0); s1 = __builtin_mxu2_vcvtsws(f1);
-        if (nrows == 4) s2 = __builtin_mxu2_vcvtsws(f2), s3 = __builtin_mxu2_vcvtsws(f3);
+        s0 = tv_vcvtsws(f0); s1 = tv_vcvtsws(f1);
+        if (nrows == 4) s2 = tv_vcvtsws(f2), s3 = tv_vcvtsws(f3);
         s0 = __builtin_mxu2_add_w(s0, lut); s1 = __builtin_mxu2_add_w(s1, lut);
         if (nrows == 4) s2 = __builtin_mxu2_add_w(s2, lut), s3 = __builtin_mxu2_add_w(s3, lut);
         *(v4i32_ua *)oq = s0; *(v4i32_ua *)(oq + TV_MM_NB_MAX) = s1;
@@ -1374,8 +1395,8 @@ static __attribute__((noinline)) void attn_scale_mxu2(const int32_t *acc, const 
         const int32_t *ar = acc + (size_t)r * 32;
         float *yr = y + (size_t)r * y_stride;
         const v4f32 fv = __builtin_mxu2_mffpu_w(f[r]);
-        v4f32 c0 = __builtin_mxu2_vcvtssw(LD4(ar)), c1 = __builtin_mxu2_vcvtssw(LD4(ar + 4)), c2 = __builtin_mxu2_vcvtssw(LD4(ar + 8)), c3 = __builtin_mxu2_vcvtssw(LD4(ar + 12));
-        v4f32 c4 = __builtin_mxu2_vcvtssw(LD4(ar + 16)), c5 = __builtin_mxu2_vcvtssw(LD4(ar + 20)), c6 = __builtin_mxu2_vcvtssw(LD4(ar + 24)), c7 = __builtin_mxu2_vcvtssw(LD4(ar + 28));
+        v4f32 c0 = tv_vcvtssw(LD4(ar)), c1 = tv_vcvtssw(LD4(ar + 4)), c2 = tv_vcvtssw(LD4(ar + 8)), c3 = tv_vcvtssw(LD4(ar + 12));
+        v4f32 c4 = tv_vcvtssw(LD4(ar + 16)), c5 = tv_vcvtssw(LD4(ar + 20)), c6 = tv_vcvtssw(LD4(ar + 24)), c7 = tv_vcvtssw(LD4(ar + 28));
         c0 = __builtin_mxu2_fmul_w(c0, fv); c1 = __builtin_mxu2_fmul_w(c1, fv); c2 = __builtin_mxu2_fmul_w(c2, fv); c3 = __builtin_mxu2_fmul_w(c3, fv);
         c4 = __builtin_mxu2_fmul_w(c4, fv); c5 = __builtin_mxu2_fmul_w(c5, fv); c6 = __builtin_mxu2_fmul_w(c6, fv); c7 = __builtin_mxu2_fmul_w(c7, fv);
         *(v4f32_ua *)yr = c0; *(v4f32_ua *)(yr + 4) = c1; *(v4f32_ua *)(yr + 8) = c2; *(v4f32_ua *)(yr + 12) = c3;

@@ -70,6 +70,55 @@ void tv_dot_rows_i8(const int8_t *x, const int8_t *W, int N, int K, int32_t *out
 // - madd.s and fmadd_w are fused, and GCC merges a * b + c into them: a vector loop must use
 //   the same fused operations as the scalar code it replaces to give the same bits.
 #define TV_KERNEL_FN __attribute__((noinline, optimize("no-schedule-insns", "no-schedule-insns2", "no-tree-loop-distribute-patterns")))
+
+#include <mxu2.h>
+// Float <-> int32 conversions. A bench T10L converts lane 2 wrongly every time (a stray high
+// bit; its other lanes, and a T20, T30 and T31, are right): tv_kernels_init tests every lane and
+// sets tv_cvt_bad, and a bad lane is redone on the FPU. Elsewhere one predictable branch.
+extern unsigned tv_cvt_bad;         // bit l: lane l converts wrongly
+typedef union { v4f32 f; v4i32 i; float s[4]; int32_t w[4]; } tv_v4u;
+static inline __attribute__((always_inline)) int32_t tv_fpu_cvt_ws(float x) {     // round to nearest, as vcvtsws
+    int32_t r;
+    __asm__("cvt.w.s %1, %1\n\tmfc1 %0, %1" : "=r"(r), "+f"(x));
+    return r;
+}
+static inline __attribute__((always_inline)) int32_t tv_fpu_trunc_ws(float x) {
+    int32_t r;
+    __asm__("trunc.w.s %1, %1\n\tmfc1 %0, %1" : "=r"(r), "+f"(x));
+    return r;
+}
+static inline __attribute__((always_inline)) float tv_fpu_cvt_sw(int32_t i) {
+    float r;
+    __asm__("mtc1 %1, %0\n\tcvt.s.w %0, %0" : "=&f"(r) : "r"(i));
+    return r;
+}
+static inline __attribute__((always_inline)) v4i32 tv_vcvtsws(v4f32 x) {
+    v4i32 r = __builtin_mxu2_vcvtsws(x);
+    if (__builtin_expect(tv_cvt_bad != 0, 0)) {
+        tv_v4u a = {.f = x}, b = {.i = r};
+        for (int l = 0; l < 4; l++) if (tv_cvt_bad >> l & 1) b.w[l] = tv_fpu_cvt_ws(a.s[l]);
+        r = b.i;
+    }
+    return r;
+}
+static inline __attribute__((always_inline)) v4i32 tv_vtruncsws(v4f32 x) {
+    v4i32 r = __builtin_mxu2_vtruncsws(x);
+    if (__builtin_expect(tv_cvt_bad != 0, 0)) {
+        tv_v4u a = {.f = x}, b = {.i = r};
+        for (int l = 0; l < 4; l++) if (tv_cvt_bad >> l & 1) b.w[l] = tv_fpu_trunc_ws(a.s[l]);
+        r = b.i;
+    }
+    return r;
+}
+static inline __attribute__((always_inline)) v4f32 tv_vcvtssw(v4i32 x) {
+    v4f32 r = __builtin_mxu2_vcvtssw(x);
+    if (__builtin_expect(tv_cvt_bad != 0, 0)) {
+        tv_v4u a = {.i = x}, b = {.f = r};
+        for (int l = 0; l < 4; l++) if (tv_cvt_bad >> l & 1) b.s[l] = tv_fpu_cvt_sw(a.w[l]);
+        r = b.f;
+    }
+    return r;
+}
 #endif
 
 // Optional fast attention, installed by a backend in tv_kernels_init (NULL: the generic two-pass
