@@ -9,6 +9,15 @@
 
 unsigned tv_cvt_bad;
 
+// XBurst1 fuses madd.s only with FCSR.MAC2008 (bit 20) set. 3.10 kernels start tasks with it set,
+// 4.4 and 7.4 do not, and the output must be the same bits on every kernel. Threads inherit it.
+__attribute__((constructor)) static void mac2008_on(void) {
+    unsigned f;
+    __asm__ volatile("cfc1 %0, $31" : "=r"(f));
+    f |= 1u << 20;
+    __asm__ volatile("ctc1 %0, $31" : : "r"(f));
+}
+
 // Each lane of the three conversions against the FPU (see tv_cvt_bad).
 static TV_KERNEL_FN unsigned cvt_test(void) {
     static const float f[4] __attribute__((aligned(16))) = {1.5f, -2.5f, 3.5f, -100.25f};

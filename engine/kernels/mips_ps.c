@@ -14,6 +14,15 @@
 #if defined(__mips__) && defined(__mips_hard_float)
 static int g_ps;                    // paired single usable (ps_init)
 static float i8f[256];              // int8 -> float, indexed by the byte (ps_init)
+
+// XBurst1 fuses madd.s only with FCSR.MAC2008 (bit 20) set. 3.10 kernels start tasks with it set,
+// 4.4 and 7.4 do not, and the output must be the same bits on every kernel. Threads inherit it.
+__attribute__((constructor)) static void mac2008_on(void) {
+    unsigned f;
+    __asm__ volatile("cfc1 %0, $31" : "=r"(f));
+    f |= 1u << 20;
+    __asm__ volatile("ctc1 %0, $31" : : "r"(f));
+}
 #define PS_STR_(x) #x
 #define PS_STR(x) PS_STR_(x)
 #define PS_MADD(fd, fs, ft) ".word 0x4C000026 | (" PS_STR(fd) "<<21) | (" PS_STR(ft) "<<16) | (" PS_STR(fs) "<<11) | (" PS_STR(fd) "<<6)\n"
