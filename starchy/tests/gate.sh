@@ -12,7 +12,7 @@ ST_OUT=${ST_OUT:-out/starchy_gate}
 ST_MODEL=${ST_MODEL:-out/starchy.tvq}
 ST_PHON=${ST_PHON:-out/phonemizer.bin}
 T=starchy/tests
-ENGINE="engine/tv.c engine/tv_dsp.c engine/tv_kernels_t31.c starchy/sentences.c"
+ENGINE="engine/tv.c engine/tv_dsp.c engine/kernels/generic.c engine/kernels/isa_none.c starchy/sentences.c"
 INC="-Iengine -Istarchy"
 mkdir -p "$ST_OUT"
 

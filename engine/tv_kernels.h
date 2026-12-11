@@ -1,6 +1,7 @@
 // Compute kernels behind the engine. Two backends with identical integer results:
-//   tv_kernels_ref.c  portable C; emulates the S3 QACC (20-bit saturating lanes)
-//   tv_kernels_t31.c   Ingenic T31: int32 C, or MXU2 SIMD with -mmxu2 -DTV_MXU2
+//   kernels/           the production backend: generic.c (portable) plus one instruction-set
+//                      file per build target (kernels/kern.h)
+//   tv_kernels_ref.c   portable C; emulates the S3 QACC (20-bit saturating lanes), for tvhost
 //   (the ESP32-S3 PIE backend lives in the upstream repo, ngxson/tiny-voca-esp32s3)
 #pragma once
 #include "tv.h"

@@ -25,7 +25,7 @@ the model code) and write to `out/`.
 | Path | What |
 |---|---|
 | `engine/` | The engine in C: `tv.c` model, `tv_dsp.c` vocoder (`tv_dsp_ps.c`: its paired-single loops, mips build), `tv_kernels.h` backend interface |
-| `engine/tv_kernels_t31.c` | Ingenic T31 backend: int32 C, or MXU2 with `-mmxu2 -DTV_MXU2` |
+| `engine/kernels/` | The kernel backend: `generic.c` (portable kernels) plus one instruction-set file per build target (`isa_none.c`, `mips_ps.c`, `mips_mxu2.c`, `mips_mxu3.c`) behind `kern.h` |
 | `engine/tv_kernels_ref.c` | Portable reference backend; emulates the ESP32-S3 accumulator (20-bit saturating lanes) |
 | `engine/host/` | `tvhost`: runs the engine on a test vector and compares every tensor with the golden dump |
 | `dizione_c/` | The phonemizer in C (text normalization, dictionary, morphology, homographs, unknown-word GRU) |
@@ -97,7 +97,22 @@ vocoder heads (int8), source-filter vocoder (float).
   makes `tv_synthesize` return `TV_TOO_LONG` before allocating; `starchy` uses 3000 frames (30 s)
   and falls back to splitting at commas.
 
-## T31 backend (`engine/tv_kernels_t31.c`, `-mmxu2 -DTV_MXU2`)
+## Kernel backends (`engine/kernels/`)
+
+`generic.c` has the portable matmul and attention (plain C, the float-summed exact kernels below)
+and the entry points of `tv_kernels.h`. Each build target links one instruction-set file beside
+it (`starchy/build.sh`): `isa_none.c` (host, ARM for now), `mips_ps.c` (T21/T23), `mips_mxu2.c`
+(T10/T20/T30/T31/T32), `mips_mxu3.c` (T40/T41/A1). That file implements the `kern_isa_*`
+functions of `kern.h`: it can take a matmul layer at prepare time, supply the whole attention or
+one head of the portable one, and the float dot kernels the portable attention uses. Whatever it
+does not take runs the portable code. Plain functions, not a table of pointers, so LTO inlines
+and folds them; `KERN_ISA_ALL` (the `t31` target) leaves the portable matmul and attention out
+of a build whose instruction-set file runs all of it.
+
+New CPU: copy `isa_none.c`, take over one kernel at a time, add a build target, and keep the
+output identical to `isa_none.c` on the same CPU (the six test vectors' md5).
+
+## MXU2 (`engine/kernels/mips_mxu2.c`, `starchy/build.sh t31`)
 
 Ingenic T31: one XBurst1 core at 1.4 GHz, in-order, 32 KB L1, 128 KB L2, 128-bit MXU2. The same
 integers as the reference backend and, on the camera, the same float bits as the scalar build.
@@ -133,7 +148,7 @@ Checks: `-DTV_KERNEL_CHECK` repeats every matmul and attention head in scalar co
 `tvhost ... --bench` times the production path, `--profile` adds the breakdown; the output WAV
 of a build must have the md5 of the previous build's for the same input.
 
-## Plain C (T21, T23: `tv_kernels_t31.c` without `TV_MXU2`)
+## Plain C and paired single (`generic.c`, `mips_ps.c`: T21, T23)
 
 The T21 and T23 have no MXU at all (checked on the silicon: MXU1 and MXU2 instructions raise
 Reserved Instruction even with Status.CU2 set; Config1.C2 = 0), but their FPU runs **paired
@@ -257,7 +272,7 @@ deterministic, so the same checkpoint gives the same file.
 Order of trust: fp32 PyTorch, golden model (`tvq.py`), host engine, camera.
 
 ```bash
-gcc -O2 -std=gnu11 engine/host/main.c engine/tv.c engine/tv_dsp.c engine/tv_kernels_t31.c -lm -o out/tvhost
+gcc -O2 -std=gnu11 -Iengine engine/host/main.c engine/tv.c engine/tv_dsp.c engine/kernels/generic.c engine/kernels/isa_none.c -lm -o out/tvhost
 out/tvhost out/tvoca.bin out/test0.bin out/c.wav --twice     # per-tensor diff against the golden dump
 ```
 

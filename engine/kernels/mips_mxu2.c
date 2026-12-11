@@ -1,0 +1,792 @@
+// Ingenic MXU2 (T10, T20, T30, T31, T32: XBurst1 with the 128-bit MXU2): the whole matmul and,
+// for head_dim 32, the whole attention. -mmxu2 -DTV_MXU2 (starchy/build.sh t31). MXU2 must not
+// run on a T21/T23 (no MXU2: the first instruction kills the process).
+#include "kern.h"
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+unsigned tv_cvt_bad;
+
+// Each lane of the three conversions against the FPU (see tv_cvt_bad).
+static TV_KERNEL_FN unsigned cvt_test(void) {
+    static const float f[4] __attribute__((aligned(16))) = {1.5f, -2.5f, 3.5f, -100.25f};
+    static const int32_t w[4] __attribute__((aligned(16))) = {7, -9, 1 << 20, -123456};
+    tv_v4u x = {.f = *(const v4f32 *)f}, y = {.i = *(const v4i32 *)w}, r, t, c;
+    r.i = __builtin_mxu2_vcvtsws(x.f);
+    t.i = __builtin_mxu2_vtruncsws(x.f);
+    c.f = __builtin_mxu2_vcvtssw(y.i);
+    unsigned bad = 0;
+    for (int l = 0; l < 4; l++)
+        if (r.w[l] != tv_fpu_cvt_ws(f[l]) || t.w[l] != tv_fpu_trunc_ws(f[l]) || c.s[l] != tv_fpu_cvt_sw(w[l])) bad |= 1u << l;
+    return bad;
+}
+
+static void mxu2_init(void) { tv_cvt_bad = cvt_test(); }
+
+// Weights interleaved 4 rows per 16-byte step: [N4/4][K/16][4][16], one sequential stream.
+static int mxu2_prepare(tv_linear *L, kern_linear *B, int8_t *w) {
+    const int N4 = (L->N + 3) & ~3, K = L->K;
+    // dadds_h adds x[2j] * w[2j] + x[2j+1] * w[2j+1] into int16 lane j. With |x| <= 128 a lane stays
+    // exact over `run` steps when 128 * (sum of the |w| it sees) fits int16, for every row and lane.
+    for (int run = K / 16; run > 1 && !B->run; run = run % 2 ? 1 : run / 2) {
+        int ok = 1;
+        for (int n = 0; n < L->N && ok; n++)
+            for (int k0 = 0; k0 < K && ok; k0 += run * 16)
+                for (int j = 0; j < 8 && ok; j++) {
+                    int sum = 0;
+                    for (int i = 0; i < run; i++) {
+                        const int8_t *q = w + (size_t)n * K + k0 + i * 16 + 2 * j;
+                        sum += abs(q[0]) + abs(q[1]);
+                    }
+                    ok = 128 * sum <= 32767;
+                }
+        if (ok) B->run = run;
+    }
+    int8_t *wi = tv_alloc((size_t)N4 * K);
+    for (int n = 0; n < N4; n++)
+        for (int k = 0; k < K; k++) wi[(size_t)(n / 4) * 4 * K + (k / 16) * 64 + (n % 4) * 16 + k % 16] = w[(size_t)n * K + k];
+    tv_free(w);
+    B->w = wi;
+    return 1;
+}
+
+// Cost model on the XBurst1 (measured): MXU2 ops are pipelined but have 4-6 cycle latencies, a lane
+// moved to a CPU register costs ~7 cycles, and a matrix that leaves L1 costs 3-6x. So: many
+// independent accumulators, no lane extraction (sums are reduced with shuffles and the epilogue
+// stays in vectors), and loops blocked so the weights and inputs in use fit L1.
+typedef v16i8 v16i8_ua __attribute__((aligned(1), may_alias));
+typedef v4i32 v4i32_ua __attribute__((aligned(1), may_alias));
+typedef v4f32 v4f32_ua __attribute__((aligned(1), may_alias));
+#define LDB(p) (*(const v16i8_ua *)(p))
+#define LDF(p) (*(const v4f32_ua *)(p))
+#define DOT __builtin_mxu2_dotps_h
+#define DAH __builtin_mxu2_dadds_h
+#define DAW __builtin_mxu2_dadds_w
+
+// shufv(a, b, c)[i] = (c[i] & 1 ? a : b)[c[i] >> 1]: even / odd int32 lanes of a then b.
+static const v16i8 SH_E = {1, 3, 5, 7, 17, 19, 21, 23, 0, 2, 4, 6, 16, 18, 20, 22};
+static const v16i8 SH_O = {9, 11, 13, 15, 25, 27, 29, 31, 8, 10, 12, 14, 24, 26, 28, 30};
+static const v8i16 ONE_H = {1, 1, 1, 1, 1, 1, 1, 1};
+
+// {a0+a1, a2+a3, b0+b1, b2+b3}
+static inline v4i32 pair_sums(v4i32 a, v4i32 b, v16i8 e, v16i8 o) {
+    return __builtin_mxu2_add_w((v4i32)__builtin_mxu2_shufv((v16i8)a, (v16i8)b, e), (v4i32)__builtin_mxu2_shufv((v16i8)a, (v16i8)b, o));
+}
+
+// The four lane sums of four int32 vectors.
+static inline v4i32 sum_rows(v4i32 b0, v4i32 b1, v4i32 b2, v4i32 b3, v16i8 e, v16i8 o) {
+    return pair_sums(pair_sums(b0, b1, e, o), pair_sums(b2, b3, e, o), e, o);
+}
+
+// One 16-byte step of the 4x4 kernel. Back-to-back vector loads stall each other on this core,
+// so the next step's 8 vectors are loaded one at a time between the products, each right after
+// the last use of its register: no extra registers, and no product waits on a load.
+#define MM_LOAD(k) \
+    p0 = LDB(x0 + (k)); p1 = LDB(x1 + (k)); p2 = LDB(x2 + (k)); p3 = LDB(x3 + (k)); \
+    r0 = LDB(w + 4 * (k)); r1 = LDB(w + 4 * (k) + 16); r2 = LDB(w + 4 * (k) + 32); r3 = LDB(w + 4 * (k) + 48)
+#define MM_ROWS(OP, k) \
+    OP(a00, p0, r0); OP(a01, p0, r1); OP(a02, p0, r2); OP(a03, p0, r3); p0 = LDB(x0 + (k)); \
+    OP(a10, p1, r0); OP(a11, p1, r1); OP(a12, p1, r2); OP(a13, p1, r3); p1 = LDB(x1 + (k)); \
+    OP(a20, p2, r0); OP(a21, p2, r1); OP(a22, p2, r2); OP(a23, p2, r3); p2 = LDB(x2 + (k)); \
+    OP(a30, p3, r0); r0 = LDB(w + 4 * (k)); OP(a31, p3, r1); r1 = LDB(w + 4 * (k) + 16); \
+    OP(a32, p3, r2); r2 = LDB(w + 4 * (k) + 32); OP(a33, p3, r3); r3 = LDB(w + 4 * (k) + 48); p3 = LDB(x3 + (k))
+#define MM_ROWS_LAST(OP) \
+    OP(a00, p0, r0); OP(a01, p0, r1); OP(a02, p0, r2); OP(a03, p0, r3); OP(a10, p1, r0); OP(a11, p1, r1); OP(a12, p1, r2); OP(a13, p1, r3); \
+    OP(a20, p2, r0); OP(a21, p2, r1); OP(a22, p2, r2); OP(a23, p2, r3); OP(a30, p3, r0); OP(a31, p3, r1); OP(a32, p3, r2); OP(a33, p3, r3)
+#define MM_SET(a, p, r) a = DOT(p, r)
+#define MM_ACC(a, p, r) a = DAH(a, p, r)
+#define MM_ACCS v8i16 a00, a01, a02, a03, a10, a11, a12, a13, a20, a21, a22, a23, a30, a31, a32, a33
+// The 16 lane sums, level by level over all 4 rows (an instruction right behind its producer
+// would wait out the 4-8 cycle latency): widen, pair sums within a vector, then across vectors.
+#define W32(a) __builtin_mxu2_dotps_w(a, one)
+#define SHE(a, b) (v4i32)__builtin_mxu2_shufv((v16i8)(a), (v16i8)(b), e)
+#define SHO(a, b) (v4i32)__builtin_mxu2_shufv((v16i8)(a), (v16i8)(b), o)
+#define MM_REDUCE \
+    v4i32 b00 = W32(a00), b01 = W32(a01), b02 = W32(a02), b03 = W32(a03), b10 = W32(a10), b11 = W32(a11), b12 = W32(a12), b13 = W32(a13); \
+    v4i32 b20 = W32(a20), b21 = W32(a21), b22 = W32(a22), b23 = W32(a23), b30 = W32(a30), b31 = W32(a31), b32 = W32(a32), b33 = W32(a33); \
+    v4i32 e0 = SHE(b00, b01), o0 = SHO(b00, b01), e1 = SHE(b02, b03), o1 = SHO(b02, b03); \
+    v4i32 e2 = SHE(b10, b11), o2 = SHO(b10, b11), e3 = SHE(b12, b13), o3 = SHO(b12, b13); \
+    b00 = __builtin_mxu2_add_w(e0, o0); b02 = __builtin_mxu2_add_w(e1, o1); b10 = __builtin_mxu2_add_w(e2, o2); b12 = __builtin_mxu2_add_w(e3, o3); \
+    e0 = SHE(b20, b21); o0 = SHO(b20, b21); e1 = SHE(b22, b23); o1 = SHO(b22, b23); \
+    e2 = SHE(b30, b31); o2 = SHO(b30, b31); e3 = SHE(b32, b33); o3 = SHO(b32, b33); \
+    b20 = __builtin_mxu2_add_w(e0, o0); b22 = __builtin_mxu2_add_w(e1, o1); b30 = __builtin_mxu2_add_w(e2, o2); b32 = __builtin_mxu2_add_w(e3, o3); \
+    e0 = SHE(b00, b02); o0 = SHO(b00, b02); e1 = SHE(b10, b12); o1 = SHO(b10, b12); \
+    e2 = SHE(b20, b22); o2 = SHO(b20, b22); e3 = SHE(b30, b32); o3 = SHO(b30, b32); \
+    *s0 = __builtin_mxu2_add_w(e0, o0); *s1 = __builtin_mxu2_add_w(e1, o1); *s2 = __builtin_mxu2_add_w(e2, o2); *s3 = __builtin_mxu2_add_w(e3, o3)
+
+// 4 input rows x 4 weight rows, int16 lanes; *sR = the 4 dots of row R. K = 128 in one run:
+// straight-line, every load at a constant offset.
+static inline __attribute__((always_inline)) void mm_4x4_k128(const int8_t *x0, const int8_t *w, v4i32 *s0, v4i32 *s1, v4i32 *s2, v4i32 *s3) {
+    const v16i8 e = SH_E, o = SH_O;
+    const v8i16 one = ONE_H;
+    const int8_t *x1 = x0 + 128, *x2 = x0 + 256, *x3 = x0 + 384;
+    v16i8 p0, p1, p2, p3, r0, r1, r2, r3;
+    MM_ACCS;
+    MM_LOAD(0);
+    MM_ROWS(MM_SET, 16); MM_ROWS(MM_ACC, 32); MM_ROWS(MM_ACC, 48); MM_ROWS(MM_ACC, 64);
+    MM_ROWS(MM_ACC, 80); MM_ROWS(MM_ACC, 96); MM_ROWS(MM_ACC, 112); MM_ROWS_LAST(MM_ACC);
+    MM_REDUCE;
+}
+
+// Any K, in runs of `run` 16-byte steps.
+static inline __attribute__((always_inline)) void mm_4x4_run(const int8_t *x0, const int8_t *x1, const int8_t *x2, const int8_t *x3,
+                                                               const int8_t *w, int K, int run, v4i32 *s0, v4i32 *s1, v4i32 *s2, v4i32 *s3) {
+    const v16i8 e = SH_E, o = SH_O;
+    const v8i16 one = ONE_H;
+    v4i32 t0 = {0, 0, 0, 0}, t1 = t0, t2 = t0, t3 = t0;
+    for (int k0 = 0; k0 < K; k0 += run * 16) {
+        v16i8 p0, p1, p2, p3, r0, r1, r2, r3;
+        MM_ACCS;
+        MM_LOAD(k0);
+        MM_ROWS(MM_SET, k0 + 16);
+        for (int k = k0 + 32; k < k0 + run * 16; k += 16) { MM_ROWS(MM_ACC, k); }
+        MM_ROWS_LAST(MM_ACC);
+        MM_REDUCE;
+        t0 = __builtin_mxu2_add_w(t0, *s0); t1 = __builtin_mxu2_add_w(t1, *s1);
+        t2 = __builtin_mxu2_add_w(t2, *s2); t3 = __builtin_mxu2_add_w(t3, *s3);
+    }
+    *s0 = t0; *s1 = t1; *s2 = t2; *s3 = t3;
+}
+
+// Weights whose lanes could overflow int16: 2 rows at a time, int32 lanes (one byte pair is at
+// most 2 * 128 * 127, so a single dotps_h always fits).
+static inline __attribute__((always_inline)) void mm_2x4_w(const int8_t *x0, const int8_t *x1, const int8_t *w, int K, v4i32 *s0, v4i32 *s1) {
+    const v16i8 e = SH_E, o = SH_O;
+    const v8i16 one = ONE_H;
+    v4i32 a0 = {0, 0, 0, 0}, a1 = a0, a2 = a0, a3 = a0, b0 = a0, b1 = a0, b2 = a0, b3 = a0;
+    for (int k = 0; k < K; k += 16) {
+        v16i8 p = LDB(x0 + k), q = LDB(x1 + k);
+        v16i8 r0 = LDB(w + 4 * k), r1 = LDB(w + 4 * k + 16), r2 = LDB(w + 4 * k + 32), r3 = LDB(w + 4 * k + 48);
+        v8i16 c0 = DOT(p, r0), c1 = DOT(p, r1), c2 = DOT(p, r2), c3 = DOT(p, r3);
+        v8i16 d0 = DOT(q, r0), d1 = DOT(q, r1), d2 = DOT(q, r2), d3 = DOT(q, r3);
+        a0 = DAW(a0, c0, one); a1 = DAW(a1, c1, one); a2 = DAW(a2, c2, one); a3 = DAW(a3, c3, one);
+        b0 = DAW(b0, d0, one); b1 = DAW(b1, d1, one); b2 = DAW(b2, d2, one); b3 = DAW(b3, d3, one);
+    }
+    *s0 = sum_rows(a0, a1, a2, a3, e, o);
+    *s1 = sum_rows(b0, b1, b2, b3, e, o);
+}
+
+enum { MM_K128, MM_RUN, MM_WIDE };  // kernel per layer: K = 128 in one int16 run, int16 runs, int32 lanes
+
+static inline int mm_kind(const tv_linear *L) {
+    const kern_linear *B = L->backend;
+    return !B->run ? MM_WIDE : L->K == 128 && B->run == 8 ? MM_K128 : MM_RUN;
+}
+
+// y = sums * scale + bias for outputs n .. n+3 of one row, then the epilogue. cvt + fmadd is what
+// the scalar expression compiles to on this CPU (madd.s is fused, and so is fmadd_w). Q8 leaves
+// the address of the table entry (or the code) in oq; the caller fetches the bytes later.
+static inline __attribute__((always_inline)) void epi_put(const int mode, v4i32 sums, v4f32 scale, v4f32 bias, v4f32 inv, v4i32 lut,
+                                                            float *of, int32_t *oq) {
+    v4f32 y = __builtin_mxu2_fmadd_w(bias, tv_vcvtssw(sums), scale);
+    if (mode == TV_EPI_STORE) *(v4f32_ua *)of = y;
+    else if (mode == TV_EPI_ADD) *(v4f32_ua *)of = __builtin_mxu2_fadd_w(LDF(of), y);
+    else {
+        const v4f32 lo = {-127.0f, -127.0f, -127.0f, -127.0f}, hi = {127.0f, 127.0f, 127.0f, 127.0f};
+        v4f32 q = __builtin_mxu2_fmin_w(__builtin_mxu2_fmax_w(__builtin_mxu2_fmul_w(y, inv), lo), hi);
+        *(v4i32_ua *)oq = __builtin_mxu2_add_w(tv_vcvtsws(q), lut);
+    }
+}
+
+#define TV_MM_NB_MAX 64             // outputs per weight chunk
+
+// The epilogue of `nrows` (2 or 4) rows of one block, level by level: all converts, all
+// multiply-adds, ... so that no instruction waits on the one before it. Same operations per
+// output as epi_put.
+static inline __attribute__((always_inline)) void epi_rows(const int mode, const int nrows, v4i32 s0, v4i32 s1, v4i32 s2, v4i32 s3, v4f32 scale,
+                                                             v4f32 bias, v4f32 inv, v4i32 lut, float *of, size_t stride, int32_t *oq) {
+    v4f32 f0 = tv_vcvtssw(s0), f1 = tv_vcvtssw(s1), f2 = f0, f3 = f0;
+    if (nrows == 4) f2 = tv_vcvtssw(s2), f3 = tv_vcvtssw(s3);
+    f0 = __builtin_mxu2_fmadd_w(bias, f0, scale); f1 = __builtin_mxu2_fmadd_w(bias, f1, scale);
+    if (nrows == 4) f2 = __builtin_mxu2_fmadd_w(bias, f2, scale), f3 = __builtin_mxu2_fmadd_w(bias, f3, scale);
+    if (mode == TV_EPI_Q8) {
+        const v4f32 lo = {-127.0f, -127.0f, -127.0f, -127.0f}, hi = {127.0f, 127.0f, 127.0f, 127.0f};
+        f0 = __builtin_mxu2_fmul_w(f0, inv); f1 = __builtin_mxu2_fmul_w(f1, inv);
+        if (nrows == 4) f2 = __builtin_mxu2_fmul_w(f2, inv), f3 = __builtin_mxu2_fmul_w(f3, inv);
+        f0 = __builtin_mxu2_fmax_w(f0, lo); f1 = __builtin_mxu2_fmax_w(f1, lo);
+        if (nrows == 4) f2 = __builtin_mxu2_fmax_w(f2, lo), f3 = __builtin_mxu2_fmax_w(f3, lo);
+        f0 = __builtin_mxu2_fmin_w(f0, hi); f1 = __builtin_mxu2_fmin_w(f1, hi);
+        if (nrows == 4) f2 = __builtin_mxu2_fmin_w(f2, hi), f3 = __builtin_mxu2_fmin_w(f3, hi);
+        s0 = tv_vcvtsws(f0); s1 = tv_vcvtsws(f1);
+        if (nrows == 4) s2 = tv_vcvtsws(f2), s3 = tv_vcvtsws(f3);
+        s0 = __builtin_mxu2_add_w(s0, lut); s1 = __builtin_mxu2_add_w(s1, lut);
+        if (nrows == 4) s2 = __builtin_mxu2_add_w(s2, lut), s3 = __builtin_mxu2_add_w(s3, lut);
+        *(v4i32_ua *)oq = s0; *(v4i32_ua *)(oq + TV_MM_NB_MAX) = s1;
+        if (nrows == 4) *(v4i32_ua *)(oq + 2 * TV_MM_NB_MAX) = s2, *(v4i32_ua *)(oq + 3 * TV_MM_NB_MAX) = s3;
+        return;
+    }
+    if (mode == TV_EPI_ADD) {
+        v4f32 o0 = LDF(of), o1 = LDF(of + stride), o2 = o0, o3 = o0;
+        if (nrows == 4) o2 = LDF(of + 2 * stride), o3 = LDF(of + 3 * stride);
+        f0 = __builtin_mxu2_fadd_w(o0, f0); f1 = __builtin_mxu2_fadd_w(o1, f1);
+        if (nrows == 4) f2 = __builtin_mxu2_fadd_w(o2, f2), f3 = __builtin_mxu2_fadd_w(o3, f3);
+    }
+    *(v4f32_ua *)of = f0; *(v4f32_ua *)(of + stride) = f1;
+    if (nrows == 4) *(v4f32_ua *)(of + 2 * stride) = f2, *(v4f32_ua *)(of + 3 * stride) = f3;
+}
+
+// A block at the edge: fewer rows than the kernel takes, or the last outputs of an N that is not
+// a multiple of 4. Same arithmetic through memory.
+static inline __attribute__((always_inline)) void mm_edge(const tv_linear *L, const int8_t *x0, int rows, int n, float *of, int32_t *oq,
+                                               size_t of_stride, size_t oq_stride, const tv_epilogue *e) {
+    const kern_linear *B = L->backend;
+    const int K = L->K, N = L->N, valid = N - n < 4 ? N - n : 4;
+    const int8_t *x1 = rows > 1 ? x0 + K : x0, *x2 = rows > 2 ? x0 + 2 * K : x0, *x3 = rows > 3 ? x0 + 3 * K : x0;
+    const int8_t *w = B->w + (size_t)n * K;
+    v4i32 s[4];
+    if (B->run) mm_4x4_run(x0, x1, x2, x3, w, K, B->run, &s[0], &s[1], &s[2], &s[3]);
+    else mm_2x4_w(x0, x1, w, K, &s[0], &s[1]);
+    float scale_t[4] __attribute__((aligned(16))) = {0, 0, 0, 0}, bias_t[4] __attribute__((aligned(16))) = {0, 0, 0, 0}, y[4] __attribute__((aligned(16)));
+    for (int j = 0; j < valid; j++) scale_t[j] = B->scale[n + j], bias_t[j] = L->bias[n + j];
+    const v4f32 inv = __builtin_mxu2_mffpu_w(e->inv);
+    const v4i32 lut = __builtin_mxu2_mfcpu_w(e->lut ? (int32_t)(intptr_t)(e->lut + 128) : 0);
+    for (int r = 0; r < rows; r++) {
+        if (e->mode == TV_EPI_Q8) {
+            epi_put(TV_EPI_Q8, s[r], LDF(scale_t), LDF(bias_t), inv, lut, NULL, oq + r * oq_stride);
+            continue;
+        }
+        float *o = of + r * of_stride;
+        for (int j = 0; j < 4; j++) y[j] = j < valid ? o[j] : 0.0f;
+        epi_put(e->mode, s[r], LDF(scale_t), LDF(bias_t), inv, lut, y, NULL);
+        for (int j = 0; j < valid; j++) o[j] = y[j];
+    }
+}
+
+// Blocks: about 16 KB of input rows and 8 KB of weights are live at a time; the weight chunk is
+// walked once per group of rows, the rows stay in L1 for the whole chunk.
+static inline __attribute__((always_inline)) void linear_run_t(const tv_linear *L, const int8_t *x, int T, void *out, const tv_epilogue *e,
+                                                                 const int mode, const int kind) {
+    const kern_linear *B = L->backend;
+    const int K = kind == MM_K128 ? 128 : L->K, run = B->run;
+    const int N = L->N, N4 = (N + 3) & ~3, RP = kind == MM_WIDE ? 2 : 4;
+    int TB = (16384 / K) & ~3, NB = (8192 / K) & ~3;
+    TB = TB < 4 ? 4 : TB;
+    NB = NB < 4 ? 4 : NB > TV_MM_NB_MAX ? TV_MM_NB_MAX : NB;
+    const v4f32 inv = __builtin_mxu2_mffpu_w(e->inv);
+    const v4i32 lut = __builtin_mxu2_mfcpu_w(e->lut ? (int32_t)(intptr_t)(e->lut + 128) : 0);
+    const float *scale = B->scale, *bias = L->bias;
+    int32_t codes[4][TV_MM_NB_MAX] __attribute__((aligned(16)));
+    for (int tb = 0; tb < T; tb += TB) {
+        const int tb_end = tb + TB < T ? tb + TB : T;
+        for (int nb = 0; nb < N4; nb += NB) {
+            const int nb_end = nb + NB < N4 ? nb + NB : N4, nb_full = nb_end < (N & ~3) ? nb_end : (N & ~3);
+            for (int t = tb; t < tb_end; t += RP) {
+                const int rows = tb_end - t < RP ? tb_end - t : RP;
+                const int8_t *x0 = x + (size_t)t * K;
+                float *of = (float *)out + (size_t)t * N;
+                int n = nb;
+                if (rows == RP) {
+                    for (; n < nb_full; n += 4) {
+                        const int8_t *w = B->w + (size_t)n * K, *xr = x0;
+                        // The rows are the same for every n. Seen as loop invariants (Q8 stores only
+                        // to a local buffer) GCC hoists all 32 row vectors and spills the accumulators.
+                        __asm__ volatile("" : "+r"(xr));
+                        v4i32 s0, s1, s2 = {0, 0, 0, 0}, s3 = s2;
+                        if (kind == MM_K128) mm_4x4_k128(xr, w, &s0, &s1, &s2, &s3);
+                        else if (kind == MM_RUN) mm_4x4_run(xr, xr + K, xr + 2 * K, xr + 3 * K, w, K, run, &s0, &s1, &s2, &s3);
+                        else mm_2x4_w(xr, xr + K, w, K, &s0, &s1);
+                        epi_rows(mode, RP, s0, s1, s2, s3, LDF(scale + n), LDF(bias + n), inv, lut, of + n, N, codes[0] + (n - nb));
+                    }
+                }
+                for (; n < nb_end; n += 4) mm_edge(L, x0, rows, n, of + n, codes[0] + (n - nb), N, TV_MM_NB_MAX, e);
+                if (mode == TV_EPI_Q8) {
+                    const int count = (nb_end < N ? nb_end : N) - nb;
+                    for (int r = 0; r < rows; r++) {
+                        int8_t *o8 = (int8_t *)out + (size_t)(t + r) * N + nb;
+                        const int32_t *c = codes[r];
+                        int j = 0;
+                        if (e->lut)
+                            for (; j + 4 <= count; j += 4) {    // addresses first, then the bytes: no load waits on a load
+                                const int8_t *p0 = (const int8_t *)(intptr_t)c[j], *p1 = (const int8_t *)(intptr_t)c[j + 1];
+                                const int8_t *p2 = (const int8_t *)(intptr_t)c[j + 2], *p3 = (const int8_t *)(intptr_t)c[j + 3];
+                                int8_t v0 = *p0, v1 = *p1, v2 = *p2, v3 = *p3;
+                                o8[j] = v0; o8[j + 1] = v1; o8[j + 2] = v2; o8[j + 3] = v3;
+                            }
+                        for (; j < count; j++) o8[j] = e->lut ? *(const int8_t *)(intptr_t)c[j] : (int8_t)c[j];
+                    }
+                }
+            }
+        }
+    }
+}
+
+#define TV_MM_INSTANCE(name, mode, kind) \
+    static TV_KERNEL_FN void name(const tv_linear *L, const int8_t *x, int T, void *out, const tv_epilogue *e) { \
+        linear_run_t(L, x, T, out, e, mode, kind); \
+    }
+TV_MM_INSTANCE(mm_store_k128, TV_EPI_STORE, MM_K128)
+TV_MM_INSTANCE(mm_store_run, TV_EPI_STORE, MM_RUN)
+TV_MM_INSTANCE(mm_store_wide, TV_EPI_STORE, MM_WIDE)
+TV_MM_INSTANCE(mm_add_k128, TV_EPI_ADD, MM_K128)
+TV_MM_INSTANCE(mm_add_run, TV_EPI_ADD, MM_RUN)
+TV_MM_INSTANCE(mm_add_wide, TV_EPI_ADD, MM_WIDE)
+TV_MM_INSTANCE(mm_q8_k128, TV_EPI_Q8, MM_K128)
+TV_MM_INSTANCE(mm_q8_run, TV_EPI_Q8, MM_RUN)
+TV_MM_INSTANCE(mm_q8_wide, TV_EPI_Q8, MM_WIDE)
+
+static long linear_run_fast(const tv_linear *L, const int8_t *x, int T, void *out, const tv_epilogue *e) {
+    static void (*const fn[3][3])(const tv_linear *, const int8_t *, int, void *, const tv_epilogue *) = {
+        {mm_store_k128, mm_store_run, mm_store_wide}, {mm_add_k128, mm_add_run, mm_add_wide}, {mm_q8_k128, mm_q8_run, mm_q8_wide}};
+    fn[e->mode][mm_kind(L)](L, x, T, out, e);
+    return 0;
+}
+
+#ifdef TV_KERNEL_CHECK
+// Debug build: every matmul is repeated with scalar code and compared bit for bit.
+static long mxu2_linear_run(const tv_linear *L, const int8_t *x, int T, void *out, const tv_epilogue *e) {
+    const kern_linear *B = L->backend;
+    const int K = L->K, N = L->N, es = e->mode == TV_EPI_Q8 ? 1 : 4;
+    uint8_t *ref = malloc((size_t)T * N * es);
+    memcpy(ref, out, (size_t)T * N * es);
+    for (int t = 0; t < T; t++)
+        for (int n = 0; n < N; n++) {
+            int32_t acc = 0;
+            for (int k = 0; k < K; k++) acc += x[(size_t)t * K + k] * B->w[(size_t)(n / 4) * 4 * K + (k / 16) * 64 + (n % 4) * 16 + k % 16];
+            tv_epilogue_put(e, ref, (size_t)t * N + n, (float)acc * B->scale[n] + L->bias[n]);
+        }
+    linear_run_fast(L, x, T, out, e);
+    static long reported;
+    for (size_t i = 0; i < (size_t)T * N * es; i++)
+        if (ref[i] != ((uint8_t *)out)[i]) {
+            if (reported++ < 4) {
+                fprintf(stderr, "KERNEL CHECK: N %d K %d run %d mode %d T %d: first difference at t %d n %d\n", N, K, B->run, e->mode, T,
+                        (int)(i / es / N), (int)(i / es % N));
+                size_t j0 = i / es;
+                for (size_t j = j0; j < j0 + 8; j++)
+                    if (es == 4) fprintf(stderr, "   n %d: ref %.9g got %.9g\n", (int)(j % N), ((float *)ref)[j], ((float *)out)[j]);
+                    else fprintf(stderr, "   n %d: ref %d got %d\n", (int)(j % N), ((int8_t *)ref)[j], ((int8_t *)out)[j]);
+                size_t nd = 0; for (size_t j = 0; j < (size_t)T * N; j++) nd += memcmp(ref + j * es, (uint8_t *)out + j * es, es) != 0;
+                fprintf(stderr, "   %zu of %zu differ\n", nd, (size_t)T * N);
+            }
+            break;
+        }
+    free(ref);
+    return 0;
+}
+#else
+static long mxu2_linear_run(const tv_linear *L, const int8_t *x, int T, void *out, const tv_epilogue *e) { return linear_run_fast(L, x, T, out, e); }
+#endif
+
+static void dot_1x4(const int8_t *x, const int8_t *w, int K, int32_t *y) {
+    const v8i16 one = ONE_H;
+    v4i32 s0 = {0, 0, 0, 0}, s1 = s0, s2 = s0, s3 = s0;
+    const int8_t *w0 = w, *w1 = w + K, *w2 = w + 2 * K, *w3 = w + 3 * K;
+    for (int k = 0; k < K; k += 16) {
+        v16i8 a = LDB(x + k);
+        s0 = DAW(s0, DOT(a, LDB(w0 + k)), one);
+        s1 = DAW(s1, DOT(a, LDB(w1 + k)), one);
+        s2 = DAW(s2, DOT(a, LDB(w2 + k)), one);
+        s3 = DAW(s3, DOT(a, LDB(w3 + k)), one);
+    }
+    *(v4i32_ua *)y = sum_rows(s0, s1, s2, s3, SH_E, SH_O);
+}
+
+static int32_t dot1(const int8_t *x, const int8_t *w, int K) {
+    const v8i16 one = ONE_H;
+    v4i32 s = {0, 0, 0, 0};
+    for (int k = 0; k < K; k += 16) s = DAW(s, DOT(LDB(x + k), LDB(w + k)), one);
+    return s[0] + s[1] + s[2] + s[3];
+}
+
+// ---------------------------------------------------------------- attention
+// ---------------------------------------------------------------- attention
+// Keys and values of a stack, grouped 4 positions x 4 dims per 16 bytes:
+//   keys   [head][group][dim / 4][4 positions][4 dims]   one position per int32 lane
+//   values [head][group][dim / 4][4 dims][4 positions]   one dim per int32 lane
+// A query's 4 dims (or the weights of 4 positions) repeated in every lane then give, with
+// dotps_h + dadds_w, the scores of 4 positions (or 4 dims of the weighted sum) per vector:
+// no horizontal sums. Groups past T are zero.
+#define ATT_TILE 64                 // queries per call of the kernels
+#define ATT_CH 32                   // key groups per chunk (128 positions): keys, values and weights stay in L1
+
+typedef struct {
+    int T, heads, hd, G;            // G groups allocated per head
+    int8_t *kp, *vp;                // the layout above
+    uint8_t kmax[TV_HEADS * TV_HEAD_DIM_MAX];   // largest |key| per head and dim over the positions put so far
+} t31_attn;
+
+static void *attn_create(int T, int heads, int head_dim) {
+    if (head_dim != 32) return NULL;    // the kernels are written for 32: other models keep the generic loop (MXU2 dots)
+    t31_attn *a = tv_alloc(sizeof *a);
+    a->T = T, a->heads = heads, a->hd = head_dim;
+    a->G = (((T + 3) / 4 + 3) & ~3) + 4;
+    size_t size = (size_t)heads * a->G * head_dim * 4;
+    a->kp = tv_alloc(size);
+    a->vp = tv_alloc(size);
+    memset(a->kp, 0, size);
+    memset(a->vp, 0, size);
+    return a;
+}
+
+static void attn_destroy(void *p) {
+    t31_attn *a = p;
+    tv_free(a->kp); tv_free(a->vp); tv_free(a);
+}
+
+static void attn_put_kv(void *p, int t, const int8_t *k, const int8_t *v) {
+    t31_attn *a = p;
+    const int hd = a->hd;
+    if (t == 0) memset(a->kmax, 0, sizeof a->kmax);     // a new set of keys
+    for (int h = 0; h < a->heads; h++) {
+        size_t base = ((size_t)h * a->G + t / 4) * hd * 4;
+        for (int d = 0; d < hd; d++) {
+            int mag = abs(k[h * hd + d]);
+            if (mag > a->kmax[h * hd + d]) a->kmax[h * hd + d] = (uint8_t)mag;
+            a->kp[base + (d / 4) * 16 + (t % 4) * 4 + d % 4] = k[h * hd + d];
+            a->vp[base + (d / 4) * 16 + (d % 4) * 4 + t % 4] = v[h * hd + d];
+        }
+    }
+}
+
+// Plain C over the same layout (any head_dim; the reference for the MXU2 kernels).
+// Plain C over the same layout (any head_dim; the reference for the MXU2 kernels).
+static void attn_head_c(const t31_attn *a, int h, const int8_t *q, int q_stride, int rows, const uint8_t *lut, int lim,
+                        int32_t *acc, int acc_stride, int32_t *sum) {
+    const int hd = a->hd, T = a->T;
+    const int8_t *kp = a->kp + (size_t)h * a->G * hd * 4, *vp = a->vp + (size_t)h * a->G * hd * 4;
+    int32_t *sc = malloc((size_t)T * sizeof(int32_t));
+    for (int r = 0; r < rows; r++) {
+        const int8_t *qr = q + (size_t)r * q_stride + h * hd;
+        int32_t *ar = acc + (size_t)r * acc_stride, m = INT32_MIN, total = 0;
+        for (int t = 0; t < T; t++) {
+            const int8_t *kg = kp + (size_t)(t / 4) * hd * 4 + (t % 4) * 4;
+            int32_t x = 0;
+            for (int d = 0; d < hd; d++) x += qr[d] * kg[(d / 4) * 16 + d % 4];
+            sc[t] = x;
+            if (x > m) m = x;
+        }
+        for (int d = 0; d < hd; d++) ar[d] = 0;
+        for (int t = 0; t < T; t++) {
+            uint32_t gap = (uint32_t)(m - sc[t]);
+            int32_t w = gap < (uint32_t)lim ? lut[gap] : 0;
+            if (!w) continue;
+            const int8_t *vg = vp + (size_t)(t / 4) * hd * 4 + t % 4;
+            for (int d = 0; d < hd; d++) ar[d] += w * vg[(d / 4) * 16 + (d % 4) * 4];
+            total += w;
+        }
+        sum[r] = total;
+    }
+    free(sc);
+}
+
+#define DPW __builtin_mxu2_dotps_w
+#define ST4(p, v) (*(v4i32_ua *)(p) = (v))
+#define LD4(p) (*(const v4i32_ua *)(p))
+
+// The 8 dim groups of a query row (head_dim 32), each repeated in the 4 lanes.
+#define ATT_QREPS(x, q) \
+    v16i8 x##lo = LDB(q), x##hi = LDB((q) + 16); \
+    const v16i8 x##0 = (v16i8)__builtin_mxu2_repi_w((v4i32)x##lo, 0), x##1 = (v16i8)__builtin_mxu2_repi_w((v4i32)x##lo, 1), \
+                x##2 = (v16i8)__builtin_mxu2_repi_w((v4i32)x##lo, 2), x##3 = (v16i8)__builtin_mxu2_repi_w((v4i32)x##lo, 3), \
+                x##4 = (v16i8)__builtin_mxu2_repi_w((v4i32)x##hi, 0), x##5 = (v16i8)__builtin_mxu2_repi_w((v4i32)x##hi, 1), \
+                x##6 = (v16i8)__builtin_mxu2_repi_w((v4i32)x##hi, 2), x##7 = (v16i8)__builtin_mxu2_repi_w((v4i32)x##hi, 3)
+
+// Scores of 2 queries against the 2 key groups at kk: a0/a1 = query a, b0/b1 = query b, one lane
+// per position. k0/k1 hold the step being multiplied; the next step's vectors are loaded between
+// the products and their accumulation, so neither waits on a load or on a product.
+#define ATT_DG(j, ACC, nk0, nk1) \
+    h0 = DOT(qa##j, k0); h1 = DOT(qa##j, k1); h2 = DOT(qb##j, k0); h3 = DOT(qb##j, k1); \
+    k0 = LDB(nk0); k1 = LDB(nk1); \
+    ACC(a0, h0, ea); ACC(a1, h1, ea); ACC(b0, h2, eb); ACC(b1, h3, eb)
+#define ATT_SCORES(FIRST, REST) \
+    ATT_DG(0, FIRST, kk + 16, kk + 144); ATT_DG(1, REST, kk + 32, kk + 160); ATT_DG(2, REST, kk + 48, kk + 176); \
+    ATT_DG(3, REST, kk + 64, kk + 192); ATT_DG(4, REST, kk + 80, kk + 208); ATT_DG(5, REST, kk + 96, kk + 224); \
+    ATT_DG(6, REST, kk + 112, kk + 240); ATT_DG(7, REST, kk + 256, kk + 384)
+// The same scores through int16 lanes: a lane holds a position's products over 2 of every 4 dims,
+// summed over 4 dim groups (8 products) before it is widened, twice. Exact for a query whose
+// |q[d]| * max|k[d]| over those 8 dims fits int16 (att_q16 checks; about 99% of queries do), and
+// 1 cycle per 16 products instead of 3. c0/c1/d0/d1: int16 partials of a0/a1/b0/b1.
+#define ATT_DG16(j, OP, nk0, nk1) \
+    OP(c0, qa##j, k0); OP(d0, qb##j, k0); k0 = LDB(nk0); OP(c1, qa##j, k1); OP(d1, qb##j, k1); k1 = LDB(nk1)
+#define ATT_S16(c, q, k) c = DOT(q, k)
+#define ATT_A16(c, q, k) c = DAH(c, q, k)
+#define ATT_SCORES16(W1, W2) \
+    ATT_DG16(0, ATT_S16, kk + 16, kk + 144); ATT_DG16(1, ATT_A16, kk + 32, kk + 160); \
+    ATT_DG16(2, ATT_A16, kk + 48, kk + 176); ATT_DG16(3, ATT_A16, kk + 64, kk + 192); \
+    W1(a0, c0, ea); W1(a1, c1, ea); W1(b0, d0, eb); W1(b1, d1, eb); \
+    ATT_DG16(4, ATT_S16, kk + 80, kk + 208); ATT_DG16(5, ATT_A16, kk + 96, kk + 224); \
+    ATT_DG16(6, ATT_A16, kk + 112, kk + 240); ATT_DG16(7, ATT_A16, kk + 256, kk + 384); \
+    W2(a0, c0, ea); W2(a1, c1, ea); W2(b0, d0, eb); W2(b1, d1, eb)
+
+// 1 if the int16 kernel is exact for this query (head_dim 32): every lane of both runs stays within int16.
+static int att_q16(const int8_t *q, const uint8_t *kmax) {
+    for (int run = 0; run < 2; run++)
+        for (int c = 0; c < 2; c++) {
+            int bound = 0;
+            for (int dg = 4 * run; dg < 4 * run + 4; dg++)
+                bound += abs(q[4 * dg + 2 * c]) * kmax[4 * dg + 2 * c] + abs(q[4 * dg + 2 * c + 1]) * kmax[4 * dg + 2 * c + 1];
+            if (bound > 32767) return 0;
+        }
+    return 1;
+}
+
+#define ATT_SET(a, h, e) a = DPW(h, one)
+#define ATT_ADD(a, h, e) a = DAW(a, h, one)
+#define ATT_SUB0(a, h, e) a = __builtin_mxu2_dsubs_w(e, h, one)
+#define ATT_SUB(a, h, e) a = __builtin_mxu2_dsubs_w(a, h, one)
+
+// Lane masks for the 8 positions from t0: `valid` where t < T, else `invalid`.
+static inline void att_masks(int32_t *m, int t0, int T, int32_t valid, int32_t invalid) {
+    for (int i = 0; i < 8; i++) m[i] = t0 + i < T ? valid : invalid;
+}
+
+// Pass 1: mx[r] = the largest score of query r over all positions. Leaf function: vector
+// registers do not survive calls on this toolchain.
+static TV_KERNEL_FN void attn_max_mxu2(const t31_attn *a, int h, const int8_t *q, int q_stride, int rows, const uint8_t *q16, int32_t *mx) {
+    const v8i16 one = ONE_H;
+    const int T = a->T, groups = (T + 3) / 4;
+    const int8_t *kp = a->kp + (size_t)h * a->G * 128;
+    int32_t best[ATT_TILE + 2][4] __attribute__((aligned(16))), mask[8] __attribute__((aligned(16)));
+    const v4i32 lowest = __builtin_mxu2_mfcpu_w(INT32_MIN);
+    for (int r = 0; r < rows + 1; r++) ST4(best[r], lowest);
+    for (int g0 = 0; g0 < groups; g0 += ATT_CH) {
+        const int last = g0 + ATT_CH >= groups, gn = last ? groups - g0 : ATT_CH;
+        const int iters = (gn + 1) / 2, plain = last ? iters - 1 : iters;
+        if (last) att_masks(mask, (g0 + 2 * plain) * 4, T, INT32_MAX, INT32_MIN);
+        for (int r = 0; r < rows; r += 2) {
+            const int8_t *q0 = q + (size_t)r * q_stride + h * 32, *q1 = r + 1 < rows ? q0 + q_stride : q0;
+            ATT_QREPS(qa, q0);
+            ATT_QREPS(qb, q1);
+            v4i32 ma = LD4(best[r]), mb = LD4(best[r + 1]), a0, a1, b0, b1;
+            const int8_t *kk = kp + (size_t)g0 * 128;
+            v16i8 k0 = LDB(kk), k1 = LDB(kk + 128);
+            v8i16 h0, h1, h2, h3;
+            if (q16[r / 2]) {
+                v8i16 c0, c1, d0, d1;
+                for (int i = 0; i < plain; i++, kk += 256) {
+                    ATT_SCORES16(ATT_SET, ATT_ADD);
+                    ma = __builtin_mxu2_maxs_w(ma, a0); mb = __builtin_mxu2_maxs_w(mb, b0);
+                    ma = __builtin_mxu2_maxs_w(ma, a1); mb = __builtin_mxu2_maxs_w(mb, b1);
+                }
+            } else {
+                for (int i = 0; i < plain; i++, kk += 256) {
+                    ATT_SCORES(ATT_SET, ATT_ADD);
+                    ma = __builtin_mxu2_maxs_w(ma, a0); mb = __builtin_mxu2_maxs_w(mb, b0);
+                    ma = __builtin_mxu2_maxs_w(ma, a1); mb = __builtin_mxu2_maxs_w(mb, b1);
+                }
+            }
+            if (last) {                                 // positions past T must not count
+                const v4i32 m0 = LD4(mask), m1 = LD4(mask + 4);
+                ATT_SCORES(ATT_SET, ATT_ADD);
+                ma = __builtin_mxu2_maxs_w(ma, __builtin_mxu2_mins_w(a0, m0)); mb = __builtin_mxu2_maxs_w(mb, __builtin_mxu2_mins_w(b0, m0));
+                ma = __builtin_mxu2_maxs_w(ma, __builtin_mxu2_mins_w(a1, m1)); mb = __builtin_mxu2_maxs_w(mb, __builtin_mxu2_mins_w(b1, m1));
+            }
+            ST4(best[r], ma); ST4(best[r + 1], mb);
+        }
+    }
+    for (int r = 0; r < rows; r++) {
+        int32_t m = best[r][0];
+        for (int i = 1; i < 4; i++) m = best[r][i] > m ? best[r][i] : m;
+        mx[r] = m;
+    }
+}
+
+// Pass 2a (leaf): scores of 2 queries against `plain` pairs of key groups (+ one masked pair when
+// mask is set), turned into the addresses of their table entries: lut + min(max - score, lim).
+// ea/eb = lut + the query's max, ez = lut + lim (the shared zero entry).
+static TV_KERNEL_FN void attn_entries_mxu2(const int8_t *kk, const int8_t *q0, const int8_t *q1, int32_t ea_, int32_t eb_, int32_t ez_,
+                                                        int plain, const int32_t *mask, int q16, int32_t *oa, int32_t *ob) {
+    const v8i16 one = ONE_H;
+    ATT_QREPS(qa, q0);
+    ATT_QREPS(qb, q1);
+    const v4i32 ea = __builtin_mxu2_mfcpu_w(ea_), eb = __builtin_mxu2_mfcpu_w(eb_), ez = __builtin_mxu2_mfcpu_w(ez_);
+    v4i32 a0, a1, b0, b1;
+    v16i8 k0 = LDB(kk), k1 = LDB(kk + 128);
+    v8i16 h0, h1, h2, h3;
+    if (q16) {
+        v8i16 c0, c1, d0, d1;
+        for (int i = 0; i < plain; i++, kk += 256, oa += 8, ob += 8) {
+            ATT_SCORES16(ATT_SUB0, ATT_SUB);            // e - score
+            a0 = __builtin_mxu2_mins_w(a0, ez); b0 = __builtin_mxu2_mins_w(b0, ez); a1 = __builtin_mxu2_mins_w(a1, ez); b1 = __builtin_mxu2_mins_w(b1, ez);
+            ST4(oa, a0); ST4(ob, b0); ST4(oa + 4, a1); ST4(ob + 4, b1);
+        }
+    } else {
+        for (int i = 0; i < plain; i++, kk += 256, oa += 8, ob += 8) {
+            ATT_SCORES(ATT_SUB0, ATT_SUB);
+            a0 = __builtin_mxu2_mins_w(a0, ez); b0 = __builtin_mxu2_mins_w(b0, ez); a1 = __builtin_mxu2_mins_w(a1, ez); b1 = __builtin_mxu2_mins_w(b1, ez);
+            ST4(oa, a0); ST4(ob, b0); ST4(oa + 4, a1); ST4(ob + 4, b1);
+        }
+    }
+    if (mask) {                                         // positions past T get the zero entry
+        const v4i32 m0 = LD4(mask), m1 = LD4(mask + 4);
+        ATT_SCORES(ATT_SUB0, ATT_SUB);
+#define ATT_TAIL(d, m) __builtin_mxu2_mins_w(__builtin_mxu2_maxs_w(d, m), ez)
+        ST4(oa, ATT_TAIL(a0, m0)); ST4(ob, ATT_TAIL(b0, m0));
+        ST4(oa + 4, ATT_TAIL(a1, m1)); ST4(ob + 4, ATT_TAIL(b1, m1));
+#undef ATT_TAIL
+    }
+}
+
+// Pass 2b (leaf): ar/br[32] += weights . values over `quads` x 16 positions for 2 queries, and
+// ta/tb[4] += the weights (lane sums). A weight quad repeated in every lane against
+// [4 dims][4 positions] gives 4 dims per vector.
+#define ATT_VPAIR(next, NEXT_W, A0, A1, B0, B1) \
+    t0 = DOT(wa, v0); t1 = DOT(wb, v0); t2 = DOT(wa, v1); t3 = DOT(wb, v1); \
+    NEXT_W; v0 = LDB(vv + (next)); v1 = LDB(vv + (next) + 16); \
+    A0 = DAW(A0, t0, one); B0 = DAW(B0, t1, one); A1 = DAW(A1, t2, one); B1 = DAW(B1, t3, one)
+#define ATT_W(i) wa = (v16i8)__builtin_mxu2_repi_w(wva, i); wb = (v16i8)__builtin_mxu2_repi_w(wvb, i)
+// One group of 4 positions; the weights of the next group are set up behind the last products.
+#define ATT_VGROUP(NEXT_W) \
+    ATT_VPAIR(32, , A0, A1, B0, B1); ATT_VPAIR(64, , A2, A3, B2, B3); ATT_VPAIR(96, , A4, A5, B4, B5); ATT_VPAIR(128, NEXT_W, A6, A7, B6, B7); vv += 128
+
+static TV_KERNEL_FN void attn_wv_mxu2(const int8_t *vv, const uint8_t *wa8, const uint8_t *wb8, int quads, int32_t *ar, int32_t *br,
+                                                   int32_t *ta, int32_t *tb) {
+    const v8i16 one = ONE_H;
+    {
+        const v16i8 ones = (v16i8)__builtin_mxu2_li_b(1);
+        v8i16 sa = DOT(LDB(wa8), ones), sb = DOT(LDB(wb8), ones);     // 16 x 127 per lane at most over a chunk
+        for (int j = 1; j < quads; j++) {
+            sa = DAH(sa, LDB(wa8 + 16 * j), ones);
+            sb = DAH(sb, LDB(wb8 + 16 * j), ones);
+        }
+        ST4(ta, DAW(LD4(ta), sa, one));
+        ST4(tb, DAW(LD4(tb), sb, one));
+    }
+    v4i32 A0 = LD4(ar), A1 = LD4(ar + 4), A2 = LD4(ar + 8), A3 = LD4(ar + 12), A4 = LD4(ar + 16), A5 = LD4(ar + 20), A6 = LD4(ar + 24), A7 = LD4(ar + 28);
+    v4i32 B0 = LD4(br), B1 = LD4(br + 4), B2 = LD4(br + 8), B3 = LD4(br + 12), B4 = LD4(br + 16), B5 = LD4(br + 20), B6 = LD4(br + 24), B7 = LD4(br + 28);
+    v16i8 v0 = LDB(vv), v1 = LDB(vv + 16), wa, wb;
+    v8i16 t0, t1, t2, t3;
+    for (int j = 0; j < quads; j++) {
+        const v4i32 wva = (v4i32)LDB(wa8 + 16 * j), wvb = (v4i32)LDB(wb8 + 16 * j);
+        ATT_W(0);
+        ATT_VGROUP(ATT_W(1)); ATT_VGROUP(ATT_W(2)); ATT_VGROUP(ATT_W(3)); ATT_VGROUP();
+    }
+    ST4(ar, A0); ST4(ar + 4, A1); ST4(ar + 8, A2); ST4(ar + 12, A3); ST4(ar + 16, A4); ST4(ar + 20, A5); ST4(ar + 24, A6); ST4(ar + 28, A7);
+    ST4(br, B0); ST4(br + 4, B1); ST4(br + 8, B2); ST4(br + 12, B3); ST4(br + 16, B4); ST4(br + 20, B5); ST4(br + 24, B6); ST4(br + 28, B7);
+}
+
+// Pass 2: per chunk of keys, first the weights of every query (keys and the weight table in
+// L1), then weights . values (values and the sums in L1). acc [ATT_TILE + 1][32] and
+// wts [ATT_TILE + 1][ATT_WROW] are scratch with a spare row for an odd query count.
+#define ATT_WROW (ATT_CH * 4 + 16)
+static void attn_pv_mxu2(const t31_attn *a, int h, const int8_t *q, int q_stride, int rows, const uint8_t *q16, const int32_t *mx, const uint8_t *lut,
+                         int lim, int32_t *acc, uint8_t *wts, int32_t *sum) {
+    const int T = a->T, groups = (T + 3) / 4;
+    const int8_t *kp = a->kp + (size_t)h * a->G * 128, *vp = a->vp + (size_t)h * a->G * 128;
+    int32_t total[ATT_TILE + 2][4] __attribute__((aligned(16))), mask[8] __attribute__((aligned(16)));
+    int32_t pa[ATT_CH * 4 + 8] __attribute__((aligned(16))), pb[ATT_CH * 4 + 8] __attribute__((aligned(16)));
+    const int32_t zero_entry = (int32_t)(intptr_t)(lut + lim);
+    memset(total, 0, sizeof total);
+    memset(acc, 0, (size_t)(rows + 1) * 32 * sizeof(int32_t));
+    for (int g0 = 0; g0 < groups; g0 += ATT_CH) {
+        const int last = g0 + ATT_CH >= groups, gn = last ? groups - g0 : ATT_CH;
+        const int iters = (gn + 1) / 2, plain = last ? iters - 1 : iters, quads = (iters + 1) / 2, n = iters * 8;
+        if (last) att_masks(mask, (g0 + 2 * plain) * 4, T, 0, zero_entry);
+        for (int r = 0; r < rows; r += 2) {
+            const int8_t *q0 = q + (size_t)r * q_stride + h * 32, *q1 = r + 1 < rows ? q0 + q_stride : q0;
+            attn_entries_mxu2(kp + (size_t)g0 * 128, q0, q1, (int32_t)(intptr_t)lut + mx[r], (int32_t)(intptr_t)lut + mx[r + 1 < rows ? r + 1 : r],
+                              zero_entry, plain, last ? mask : NULL, q16[r / 2], pa, pb);
+            uint8_t *wa8 = wts + (size_t)r * ATT_WROW, *wb8 = wa8 + ATT_WROW;
+            for (int t = 0; t < n; t += 4) {
+                const uint8_t *e0 = (const uint8_t *)(intptr_t)pa[t], *e1 = (const uint8_t *)(intptr_t)pa[t + 1];
+                const uint8_t *e2 = (const uint8_t *)(intptr_t)pa[t + 2], *e3 = (const uint8_t *)(intptr_t)pa[t + 3];
+                const uint8_t *f0 = (const uint8_t *)(intptr_t)pb[t], *f1 = (const uint8_t *)(intptr_t)pb[t + 1];
+                const uint8_t *f2 = (const uint8_t *)(intptr_t)pb[t + 2], *f3 = (const uint8_t *)(intptr_t)pb[t + 3];
+                uint8_t x0 = *e0, x1 = *e1, x2 = *e2, x3 = *e3, y0 = *f0, y1 = *f1, y2 = *f2, y3 = *f3;
+                wa8[t] = x0; wa8[t + 1] = x1; wa8[t + 2] = x2; wa8[t + 3] = x3;
+                wb8[t] = y0; wb8[t + 1] = y1; wb8[t + 2] = y2; wb8[t + 3] = y3;
+            }
+            if (n & 8) memset(wa8 + n, 0, 8), memset(wb8 + n, 0, 8);    // the values loop takes 16 positions at a time
+        }
+        for (int r = 0; r < rows; r += 2)
+            attn_wv_mxu2(vp + (size_t)g0 * 128, wts + (size_t)r * ATT_WROW, wts + (size_t)(r + 1) * ATT_WROW, quads, acc + (size_t)r * 32,
+                         acc + (size_t)(r + 1) * 32, total[r], total[r + 1]);
+    }
+    for (int r = 0; r < rows; r++) sum[r] = total[r][0] + total[r][1] + total[r][2] + total[r][3];
+}
+
+// y[r][d] = (float)acc[r][d] * f[r], 32 dims.
+static __attribute__((noinline)) void attn_scale_mxu2(const int32_t *acc, const float *f, int rows, float *y, int y_stride) {
+    for (int r = 0; r < rows; r++) {
+        const int32_t *ar = acc + (size_t)r * 32;
+        float *yr = y + (size_t)r * y_stride;
+        const v4f32 fv = __builtin_mxu2_mffpu_w(f[r]);
+        v4f32 c0 = tv_vcvtssw(LD4(ar)), c1 = tv_vcvtssw(LD4(ar + 4)), c2 = tv_vcvtssw(LD4(ar + 8)), c3 = tv_vcvtssw(LD4(ar + 12));
+        v4f32 c4 = tv_vcvtssw(LD4(ar + 16)), c5 = tv_vcvtssw(LD4(ar + 20)), c6 = tv_vcvtssw(LD4(ar + 24)), c7 = tv_vcvtssw(LD4(ar + 28));
+        c0 = __builtin_mxu2_fmul_w(c0, fv); c1 = __builtin_mxu2_fmul_w(c1, fv); c2 = __builtin_mxu2_fmul_w(c2, fv); c3 = __builtin_mxu2_fmul_w(c3, fv);
+        c4 = __builtin_mxu2_fmul_w(c4, fv); c5 = __builtin_mxu2_fmul_w(c5, fv); c6 = __builtin_mxu2_fmul_w(c6, fv); c7 = __builtin_mxu2_fmul_w(c7, fv);
+        *(v4f32_ua *)yr = c0; *(v4f32_ua *)(yr + 4) = c1; *(v4f32_ua *)(yr + 8) = c2; *(v4f32_ua *)(yr + 12) = c3;
+        *(v4f32_ua *)(yr + 16) = c4; *(v4f32_ua *)(yr + 20) = c5; *(v4f32_ua *)(yr + 24) = c6; *(v4f32_ua *)(yr + 28) = c7;
+    }
+}
+
+static void attn_run(void *p, const int8_t *q, int rows, const uint8_t *lut, int lim, float s_v, float *y) {
+    const t31_attn *a = p;
+    const int hd = a->hd, C = a->heads * hd;
+    int32_t *acc = tv_alloc((size_t)(ATT_TILE + 1) * hd * sizeof(int32_t));
+    uint8_t *wts = tv_alloc((size_t)(ATT_TILE + 1) * ATT_WROW);
+    int32_t mx[ATT_TILE + 1], sum[ATT_TILE + 1];
+    float f[ATT_TILE];
+    for (int r0 = 0; r0 < rows; r0 += ATT_TILE) {
+        const int n = rows - r0 < ATT_TILE ? rows - r0 : ATT_TILE;
+        const int8_t *qt = q + (size_t)r0 * C;
+        for (int h = 0; h < a->heads; h++) {
+            float *yh = y + (size_t)r0 * C + h * hd;
+            if (hd == 32) {
+                uint64_t t0 = tv_prof_time();
+                uint8_t q16[ATT_TILE / 2 + 1];              // per pair of queries: both exact in int16 lanes
+                for (int r = 0; r < n; r += 2)
+                    q16[r / 2] = att_q16(qt + (size_t)r * C + h * 32, a->kmax + h * 32) &&
+                                 att_q16(qt + (size_t)(r + 1 < n ? r + 1 : r) * C + h * 32, a->kmax + h * 32);
+                attn_max_mxu2(a, h, qt, C, n, q16, mx);
+                uint64_t t1 = tv_prof_time();
+                attn_pv_mxu2(a, h, qt, C, n, q16, mx, lut, lim, acc, wts, sum);
+#ifdef TV_KERNEL_CHECK
+                {
+                    static long reported;
+                    int32_t *ref = malloc((size_t)n * hd * sizeof(int32_t)), rsum[ATT_TILE];
+                    attn_head_c(a, h, qt, C, n, lut, lim, ref, hd, rsum);
+                    for (int r = 0; r < n; r++)
+                        if ((rsum[r] != sum[r] || memcmp(ref + (size_t)r * hd, acc + (size_t)r * hd, hd * sizeof(int32_t))) && reported++ < 10)
+                            fprintf(stderr, "ATTENTION CHECK: T %d head %d row %d (of %d): sum %d ref %d, acc[0] %d ref %d\n", a->T, h, r0 + r, rows,
+                                    (int)sum[r], (int)rsum[r], (int)acc[(size_t)r * hd], (int)ref[(size_t)r * hd]);
+                    free(ref);
+                }
+#endif
+                for (int r = 0; r < n; r++) f[r] = s_v / (float)sum[r];
+                attn_scale_mxu2(acc, f, n, yh, C);
+                uint64_t t2 = tv_prof_time();
+                tv_prof[TV_P_ATTN_DOT] += t1 - t0;
+                tv_prof[TV_P_ATTN_PV] += t2 - t1;
+                continue;
+            }
+            uint64_t t0 = tv_prof_time();
+            attn_head_c(a, h, qt, C, n, lut, lim, acc, hd, sum);
+            for (int r = 0; r < n; r++)
+                for (int d = 0; d < hd; d++) yh[(size_t)r * C + d] = (float)acc[(size_t)r * hd + d] * (s_v / (float)sum[r]);
+            tv_prof[TV_P_ATTN_PV] += tv_prof_time() - t0;
+        }
+    }
+    tv_free(acc);
+    tv_free(wts);
+}
+
+static const tv_attn_ops attn_ops = {attn_create, attn_destroy, attn_put_kv, attn_run};
+
+static void mxu2_dot_rows_i8(const int8_t *x, const int8_t *W, int N, int K, int32_t *out) {
+    int n = 0;
+    for (; n + 4 <= N; n += 4) dot_1x4(x, W + (size_t)n * K, K, out + n);
+    for (; n < N; n++) out[n] = dot1(x, W + (size_t)n * K, K);
+}
+
+void kern_isa_init(void) { mxu2_init(); }
+int kern_isa_paired_single(void) { return 0; }
+int kern_isa_linear_prepare(tv_linear *L, kern_linear *B, int8_t *w) { return mxu2_prepare(L, B, w); }
+long kern_isa_linear_run(const tv_linear *L, const int8_t *x, int T, void *out, const tv_epilogue *e) { return mxu2_linear_run(L, x, T, out, e); }
+int kern_isa_dot_rows_i8(const int8_t *x, const int8_t *W, int N, int K, int32_t *out) { mxu2_dot_rows_i8(x, W, N, K, out); return 1; }
+const tv_attn_ops *kern_isa_attn(void) { return &attn_ops; }
+void *kern_isa_attn_create(int T, int heads, int head_dim) { (void)T; (void)heads; (void)head_dim; return NULL; }
+void kern_isa_attn_put(void *isa, int t, const int8_t *k, const int8_t *v) { (void)isa; (void)t; (void)k; (void)v; }
+void kern_isa_attn_free(void *isa) { (void)isa; }
+int kern_isa_attn_head(const kern_attn *a, int h, const int8_t *q, int q_stride, int rows, const uint8_t *lut, int lim,
+                       int32_t *acc, int acc_stride, int32_t *sum) {
+    (void)a; (void)h; (void)q; (void)q_stride; (void)rows; (void)lut; (void)lim; (void)acc; (void)acc_stride; (void)sum;
+    return 0;
+}
+void kern_isa_dot_4x2(const float *x0, const float *x1, const float *x2, const float *x3, const float *y0,
+                      const float *y1, int np, float *o) {
+    (void)x0; (void)x1; (void)x2; (void)x3; (void)y0; (void)y1; (void)np; (void)o;
+}
+void kern_isa_wv16(const float *w2, const float *const *v, int n, float *acc, int off) { (void)w2; (void)v; (void)n; (void)acc; (void)off; }
