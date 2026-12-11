@@ -14,7 +14,7 @@
 #define FIRST_VOWEL 43
 
 // ---------------------------------------------------------------- container
-int tv_file_open(tv_file *f, const void *data, size_t size) {
+TV_COLD int tv_file_open(tv_file *f, const void *data, size_t size) {
     const uint8_t *p = data;
     if (size < 16 || memcmp(p, "TVQ1", 4)) return -1;
     uint32_t version, count;
@@ -29,13 +29,13 @@ int tv_file_open(tv_file *f, const void *data, size_t size) {
     return 0;
 }
 
-const tv_entry *tv_file_find(const tv_file *f, const char *name) {
+TV_COLD const tv_entry *tv_file_find(const tv_file *f, const char *name) {
     for (uint32_t i = 0; i < f->count; i++)
         if (!strncmp(f->entries[i].name, name, 64)) return &f->entries[i];
     return NULL;
 }
 
-const void *tv_file_get(const tv_file *f, const char *name, uint32_t dtype, uint32_t nelem) {
+TV_COLD const void *tv_file_get(const tv_file *f, const char *name, uint32_t dtype, uint32_t nelem) {
     const tv_entry *e = tv_file_find(f, name);
     static const uint32_t size[] = {4, 1, 4};
     if (!e || dtype > TV_I32 || e->dtype != dtype || e->nbytes != nelem * size[dtype]) return NULL;
@@ -54,7 +54,7 @@ typedef struct {
     int failed;
 } loader;
 
-static const void *get(loader *L, const char *name, uint32_t dtype, uint32_t nelem) {
+static TV_COLD const void *get(loader *L, const char *name, uint32_t dtype, uint32_t nelem) {
     const void *p = tv_file_get(&L->m->file, name, dtype, nelem);
     if (!p && !L->failed) {
         snprintf(L->m->error, sizeof L->m->error, "missing or malformed tensor %s (%u elements)", name, (unsigned)nelem);
@@ -63,20 +63,20 @@ static const void *get(loader *L, const char *name, uint32_t dtype, uint32_t nel
     return p;
 }
 
-static const float *getf(loader *L, const char *fmt, const char *prefix, uint32_t nelem) {
+static TV_COLD const float *getf(loader *L, const char *fmt, const char *prefix, uint32_t nelem) {
     char name[96];
     snprintf(name, sizeof name, fmt, prefix);
     return get(L, name, TV_F32, nelem);
 }
 
-static float scale_of(loader *L, const char *prefix, const char *point) {
+static TV_COLD float scale_of(loader *L, const char *prefix, const char *point) {
     char name[96];
     snprintf(name, sizeof name, "%s.%s.max", prefix, point);
     const float *v = get(L, name, TV_F32, 1);
     return v ? (float)((double)*v / 127.0) : 1.0f;
 }
 
-static void load_linear(loader *L, tv_linear *lin, const char *base, int N, int K, float in_scale, int chunks) {
+static TV_COLD void load_linear(loader *L, tv_linear *lin, const char *base, int N, int K, float in_scale, int chunks) {
     char name[96];
     int npad = (N + 15) / 16 * 16;
     lin->N = N, lin->K = K, lin->in_scale = in_scale, lin->chunks = 1, lin->pre = NULL;
@@ -111,7 +111,7 @@ static void load_linear(loader *L, tv_linear *lin, const char *base, int N, int 
 
 static float gelu(float x) { return 0.5f * x * (1.0f + erff(x * (float)M_SQRT1_2)); }
 
-static void load_block(loader *L, tv_block *b, const char *prefix) {
+static TV_COLD void load_block(loader *L, tv_block *b, const char *prefix) {
     const tv_dims *D = &L->m->dims;
     char base[96];
     b->norm1_w = getf(L, "%s.norm1.weight", prefix, TV_C);
@@ -165,7 +165,7 @@ static void load_block(loader *L, tv_block *b, const char *prefix) {
     }
 }
 
-static void load_stack(loader *L, tv_stack *s, tv_block *storage, const char *name, int count) {
+static TV_COLD void load_stack(loader *L, tv_stack *s, tv_block *storage, const char *name, int count) {
     const tv_dims *D = &L->m->dims;
     char prefix[96];
     s->blocks = storage;
@@ -178,7 +178,7 @@ static void load_stack(loader *L, tv_stack *s, tv_block *storage, const char *na
     s->norm_b = getf(L, "%s.norm.bias", name, TV_C);
 }
 
-int tv_model_init(tv_model *m, const void *data, size_t size) {
+TV_COLD int tv_model_init(tv_model *m, const void *data, size_t size) {
     memset(m, 0, sizeof *m);
     tv_kernels_init();
     if (tv_file_open(&m->file, data, size)) {
@@ -238,7 +238,7 @@ static void free_linear(tv_linear *l) {
     free(l->wq_owned); l->wq_owned = NULL;
 }
 
-void tv_model_free(tv_model *m) {
+TV_COLD void tv_model_free(tv_model *m) {
     for (int i = 0; i < 11; i++) {
         tv_block *b = &m->block_storage[i];
         free_linear(&b->qkv); free_linear(&b->out); free_linear(&b->expand); free_linear(&b->project);
@@ -275,8 +275,15 @@ typedef struct {
     int rot_rows;
 } ctx;
 
+// TV_NO_DEBUG (camera builds): the debug hook, and the tensor names built for it, compile out.
+#ifdef TV_NO_DEBUG
+#define DBG_ON(c) 0
+#else
+#define DBG_ON(c) ((c)->opt->debug != NULL)
+#endif
+
 static void dbg(ctx *c, const char *name, int dtype, const void *data, int rows, int cols) {
-    if (c->opt->debug) c->opt->debug(c->opt->debug_user, name, dtype, data, rows, cols);
+    if (DBG_ON(c)) c->opt->debug(c->opt->debug_user, name, dtype, data, rows, cols);
 }
 
 #define xmalloc tv_alloc
@@ -381,7 +388,7 @@ typedef struct {                    // a debug tensor assembled from tiles (debu
 } dbg_buf;
 
 static void dbg_tile(ctx *c, dbg_buf *d, const char *name, int dtype, const void *tile, int row0, int rows, int cols, int T) {
-    if (!c->opt->debug) return;
+    if (!DBG_ON(c)) return;
     int es = dtype == TV_I8 ? 1 : 4;
     if (!d->data) d->data = xmalloc((size_t)T * cols * es);
     memcpy(d->data + (size_t)row0 * cols * es, tile, (size_t)rows * cols * es);
@@ -464,7 +471,7 @@ static inline size_t vt_index(const scratch *s, int h, int t, int d) {
 // Debug views of q/k/v in the golden layout [head][t][dim].
 static void dbg_qkv(ctx *c, const char *prefix, const scratch *s) {
     const tv_dims *D = s->dims;
-    if (!c->opt->debug) return;
+    if (!DBG_ON(c)) return;
     const int T = s->T;
     char name[96];
     int8_t *tmp = xmalloc((size_t)T * TV_C);
@@ -557,7 +564,7 @@ static void block_forward(ctx *c, const tv_block *b, const char *prefix, float *
     for (int t0 = 0; t0 < T; t0 += TV_TILE) {
         int rows = T - t0 < TV_TILE ? T - t0 : TV_TILE;
         layer_norm_q8(x + (size_t)t0 * TV_C, rows, TV_C, b->norm1_w, b->norm1_b, b->s_ln1, s->i8);
-        snprintf(name, sizeof name, "%s.ln1", prefix); dbg_tile(c, &s->d_ln1, name, TV_I8, s->i8, t0, rows, TV_C, T);
+        if (DBG_ON(c)) { snprintf(name, sizeof name, "%s.ln1", prefix); dbg_tile(c, &s->d_ln1, name, TV_I8, s->i8, t0, rows, TV_C, T); }
         linear_f(c, &b->qkv, s->i8, rows, s->acc, s->qkv);
         uint64_t t_rope = tv_prof_time();
         const float *cos_t = s->cos_t + (size_t)t0 * half, *sin_t = s->sin_t + (size_t)t0 * half;
@@ -603,7 +610,7 @@ static void block_forward(ctx *c, const tv_block *b, const char *prefix, float *
             tv_prof[TV_P_ATTN_PV] += ja.t_pv + jb.t_pv;      // pass 2: dots again, weights, weights . values
         }
         quantize(s->y, rows * TV_C, b->s_attn, s->i8);
-        snprintf(name, sizeof name, "%s.attn", prefix); dbg_tile(c, &s->d_attn, name, TV_I8, s->i8, t0, rows, TV_C, T);
+        if (DBG_ON(c)) { snprintf(name, sizeof name, "%s.attn", prefix); dbg_tile(c, &s->d_attn, name, TV_I8, s->i8, t0, rows, TV_C, T); }
         linear_add(c, &b->out, s->i8, rows, x + (size_t)t0 * TV_C);
     }
     // ---- pass 3: depthwise conv over LayerNorm2 (3 rows of context), expand, GELU, project
@@ -631,9 +638,9 @@ static void block_forward(ctx *c, const tv_block *b, const char *prefix, float *
             }
         }
         tv_prof[TV_P_DW] += tv_prof_time() - t_dw;
-        snprintf(name, sizeof name, "%s.dw", prefix); dbg_tile(c, &s->d_dw, name, TV_I8, s->i8, t0, rows, TV_C, T);
+        if (DBG_ON(c)) { snprintf(name, sizeof name, "%s.dw", prefix); dbg_tile(c, &s->d_dw, name, TV_I8, s->i8, t0, rows, TV_C, T); }
         int8_t *g = s->g8;
-        if (c->opt->debug) {        // unfused, so the pre-activation codes can be checked too
+        if (DBG_ON(c)) {            // unfused, so the pre-activation codes can be checked too
             linear_f(c, &b->expand, s->i8, rows, s->acc, s->h);
             quantize(s->h, rows * TV_FF, b->s_pre, g);
             snprintf(name, sizeof name, "%s.pre", prefix); dbg_tile(c, &s->d_pre, name, TV_I8, g, t0, rows, TV_FF, T);
@@ -641,7 +648,7 @@ static void block_forward(ctx *c, const tv_block *b, const char *prefix, float *
         } else {
             linear_q8(c, &b->expand, s->i8, rows, g, b->s_pre, b->gelu_lut);
         }
-        snprintf(name, sizeof name, "%s.gelu", prefix); dbg_tile(c, &s->d_gelu, name, TV_I8, g, t0, rows, TV_FF, T);
+        if (DBG_ON(c)) { snprintf(name, sizeof name, "%s.gelu", prefix); dbg_tile(c, &s->d_gelu, name, TV_I8, g, t0, rows, TV_FF, T); }
         linear_add(c, &b->project, g, rows, x + (size_t)t0 * TV_C);
     }
 }
@@ -651,18 +658,16 @@ static void stack_forward(ctx *c, const tv_stack *st, const char *name, float *x
     const tv_dims *D = c->dims;
     scratch s;
     scratch_alloc(&s, c, T);
-    s.fill_kv = !s.attn || c->opt->debug;
+    s.fill_kv = !s.attn || DBG_ON(c);
     char buf[96];
     for (int i = 0; i < st->count; i++) {
-        snprintf(buf, sizeof buf, "%s.blocks.%d", name, i);
+        if (DBG_ON(c)) snprintf(buf, sizeof buf, "%s.blocks.%d", name, i);
         block_forward(c, &st->blocks[i], buf, x, T, &s);
-        snprintf(buf, sizeof buf, "%s.%d.out", name, i);
-        dbg(c, buf, TV_F32, x, T, TV_C);
+        if (DBG_ON(c)) { snprintf(buf, sizeof buf, "%s.%d.out", name, i); dbg(c, buf, TV_F32, x, T, TV_C); }
     }
     scratch_free(&s);
     layer_norm(x, T, TV_C, st->norm_w, st->norm_b, out);
-    snprintf(buf, sizeof buf, "%s.final", name);
-    dbg(c, buf, TV_F32, out, T, TV_C);
+    if (DBG_ON(c)) { snprintf(buf, sizeof buf, "%s.final", name); dbg(c, buf, TV_F32, out, T, TV_C); }
 }
 
 static float gelu_f(float x) { return gelu(x); }

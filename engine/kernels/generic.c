@@ -39,7 +39,7 @@ void tv_kernels_init(void) {
 
 int tv_paired_single(void) { return kern_isa_paired_single(); }
 
-int tv_linear_prepare(tv_linear *L) {
+TV_COLD int tv_linear_prepare(tv_linear *L) {
     int N4 = (L->N + 3) & ~3, K = L->K;
     kern_linear *B = tv_alloc(sizeof *B);
     int8_t *w = tv_alloc((size_t)N4 * K);

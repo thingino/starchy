@@ -29,7 +29,7 @@ static void mxu3_init(void) {
 }
 
 // Weights [N16/16][K/4][16][4]: 16 outputs x 4 k per 64-byte vector.
-static int mxu3_prepare(tv_linear *L, kern_linear *B, int8_t *w) {
+static TV_COLD int mxu3_prepare(tv_linear *L, kern_linear *B, int8_t *w) {
     const int K = L->K;
     if (K % 64) return 0;
         const int N16 = (L->N + 15) & ~15;

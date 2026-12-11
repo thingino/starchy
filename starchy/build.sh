@@ -25,12 +25,12 @@ target=$1 out=$2
 OPT=${OPT:--Os}
 size="-flto -fno-asynchronous-unwind-tables -fmerge-all-constants -fno-ident"
 case $target in
-host) cc=${CC:-gcc}; engine_flags=""; link=""; isa=isa_none; fl=float_none ;;
-t31) cc=$TC/mipsel-linux-gcc; engine_flags="-mmxu2 -DTV_MXU2 -DKERN_ISA_ALL"; link=""; isa=mips_mxu2; fl=mips_mxu2_float ;;
-mips) cc=$TC/mipsel-linux-gcc; engine_flags="-funroll-loops"; link=""; isa=mips_ps; fl=mips_ps_float ;;   # -10% on a T23, same output (-fno-math-errno is not: sqrt.s != uClibc sqrtf)
+host) cc=${CC:-gcc}; engine_flags="-DTV_NO_DEBUG"; link=""; isa=isa_none; fl=float_none ;;
+t31) cc=$TC/mipsel-linux-gcc; engine_flags="-DTV_NO_DEBUG -mmxu2 -DTV_MXU2 -DKERN_ISA_ALL"; link=""; isa=mips_mxu2; fl=mips_mxu2_float ;;
+mips) cc=$TC/mipsel-linux-gcc; engine_flags="-DTV_NO_DEBUG -funroll-loops"; link=""; isa=mips_ps; fl=mips_ps_float ;;   # -10% on a T23, same output (-fno-math-errno is not: sqrt.s != uClibc sqrtf)
 # MXU3 matmul; GCC's MXU3 auto-vectorization of the float loops changes their rounding (fused
 # multiply-adds), so it is off: the same output as the mips build on the same CPU.
-xburst2) cc=$TC/mipsel-linux-gcc; engine_flags="-funroll-loops -mmxu3 -DTV_MXU3 -fno-tree-vectorize -fno-tree-slp-vectorize"; link=""; isa=mips_mxu3; fl=float_none ;;
+xburst2) cc=$TC/mipsel-linux-gcc; engine_flags="-DTV_NO_DEBUG -funroll-loops -mmxu3 -DTV_MXU3 -fno-tree-vectorize -fno-tree-slp-vectorize"; link=""; isa=mips_mxu3; fl=float_none ;;
 *) echo "unknown target $target"; exit 2 ;;
 esac
 [ -n "$STATIC" ] && link="-static"

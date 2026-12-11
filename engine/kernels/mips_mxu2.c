@@ -26,7 +26,7 @@ static TV_KERNEL_FN unsigned cvt_test(void) {
 static void mxu2_init(void) { tv_cvt_bad = cvt_test(); }
 
 // Weights interleaved 4 rows per 16-byte step: [N4/4][K/16][4][16], one sequential stream.
-static int mxu2_prepare(tv_linear *L, kern_linear *B, int8_t *w) {
+static TV_COLD int mxu2_prepare(tv_linear *L, kern_linear *B, int8_t *w) {
     const int N4 = (L->N + 3) & ~3, K = L->K;
     // dadds_h adds x[2j] * w[2j] + x[2j+1] * w[2j+1] into int16 lane j. With |x| <= 128 a lane stays
     // exact over `run` steps when 128 * (sum of the |w| it sees) fits int16, for every row and lane.
@@ -316,20 +316,13 @@ static inline __attribute__((always_inline)) void linear_run_t(const tv_linear *
     static TV_KERNEL_FN void name(const tv_linear *L, const int8_t *x, int T, void *out, const tv_epilogue *e) { \
         linear_run_t(L, x, T, out, e, mode, kind); \
     }
-TV_MM_INSTANCE(mm_store_k128, TV_EPI_STORE, MM_K128)
-TV_MM_INSTANCE(mm_store_run, TV_EPI_STORE, MM_RUN)
-TV_MM_INSTANCE(mm_store_wide, TV_EPI_STORE, MM_WIDE)
-TV_MM_INSTANCE(mm_add_k128, TV_EPI_ADD, MM_K128)
-TV_MM_INSTANCE(mm_add_run, TV_EPI_ADD, MM_RUN)
-TV_MM_INSTANCE(mm_add_wide, TV_EPI_ADD, MM_WIDE)
-TV_MM_INSTANCE(mm_q8_k128, TV_EPI_Q8, MM_K128)
-TV_MM_INSTANCE(mm_q8_run, TV_EPI_Q8, MM_RUN)
-TV_MM_INSTANCE(mm_q8_wide, TV_EPI_Q8, MM_WIDE)
+TV_MM_INSTANCE(mm_k128, e->mode, MM_K128)
+TV_MM_INSTANCE(mm_run, e->mode, MM_RUN)
+TV_MM_INSTANCE(mm_wide, e->mode, MM_WIDE)
 
 static long linear_run_fast(const tv_linear *L, const int8_t *x, int T, void *out, const tv_epilogue *e) {
-    static void (*const fn[3][3])(const tv_linear *, const int8_t *, int, void *, const tv_epilogue *) = {
-        {mm_store_k128, mm_store_run, mm_store_wide}, {mm_add_k128, mm_add_run, mm_add_wide}, {mm_q8_k128, mm_q8_run, mm_q8_wide}};
-    fn[e->mode][mm_kind(L)](L, x, T, out, e);
+    static void (*const fn[3])(const tv_linear *, const int8_t *, int, void *, const tv_epilogue *) = {mm_k128, mm_run, mm_wide};
+    fn[mm_kind(L)](L, x, T, out, e);
     return 0;
 }
 

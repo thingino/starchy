@@ -2,6 +2,8 @@
 // specified by esp32/tools/tvq.py. The same code runs on the host (reference and
 // validation) and on the ESP32-S3 (where the matmul is replaced by PIE kernels).
 #pragma once
+// Load-time code (runs once per model): optimized for size; synthesis never runs it.
+#define TV_COLD __attribute__((cold))
 #include <stddef.h>
 #include <stdint.h>
 
