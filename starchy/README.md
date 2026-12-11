@@ -26,15 +26,15 @@ SoCs without MXU2 (T21, T23). The phonemizer and `starchy.c` are compiled with `
 Data: `python3 tools/pack_phonemizer.py DATA_DIR phonemizer.bin --compact` (the C command reads
 only the compact file) and the model `starchy.tvq`.
 
-Sizes (mipsel, uClibc, GCC 16.2, 2026-12-09), bytes, stripped; on flash = xz in 256 KB blocks
+Sizes (mipsel, uClibc, GCC 16.2, 2026-12-10), bytes, stripped; on flash = xz in 256 KB blocks
 as squashfs stores it:
 
 | Build | Linking | Stripped | On flash |
 |---|---|---|---|
-| `t31` (MXU2) | dynamic (default) | 511,168 | 161,372 |
-| `t31` (MXU2) | static | 667,380 | 224,252 |
-| `mips` (plain C + paired single) | dynamic (default) | 527,592 | ~177,700 |
-| `mips` (plain C + paired single) | static | 683,816 | ~239,700 |
+| `t31` (MXU2) | dynamic (default) | 498,872 | 158,320 |
+| `t31` (MXU2) | static | 655,092 | 222,344 |
+| `mips` (plain C + paired single) | dynamic (default) | 515,364 | 172,968 |
+| `mips` (plain C + paired single) | static | 671,580 | 235,796 |
 | earlier C++ version | static | 1,518,984 | ~441,000 |
 
 `build.sh` uses raptor's size flags: LTO, no unwind tables or ident strings, merged constants,

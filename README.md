@@ -22,11 +22,11 @@ video, and needs about 2.5 MB of flash and 8-11 MB of RAM while speaking:
 
 | File | Size | On flash (squashfs, xz) |
 |---|---|---|
-| `starchy` (T31 build, dynamic, needs only `libc.so.0`) | 511 KB | 161 KB |
+| `starchy` (T31 build, dynamic, needs only `libc.so.0`) | 499 KB | 158 KB |
 | `starchy.tvq` (micro-voca, news female, 4-bit) | 1,435 KB | 1,185 KB |
 | `phonemizer.bin` (dictionary + unknown-word model) | 2,038 KB | 1,124 KB |
 
-All C, no C++ runtime. A static build (`STATIC=1`) is 667 KB (224 KB on flash).
+All C, no C++ runtime. A static build (`STATIC=1`) is 655 KB (222 KB on flash).
 
 ## Usage
 
