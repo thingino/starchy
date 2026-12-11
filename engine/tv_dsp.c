@@ -5,21 +5,7 @@
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
-#ifdef TV_DSP_PS
-#include "tv_dsp_ps.h"
-static int dsp_ps;                  // tv_paired_single(), read when the vocoder starts
-#endif
-#ifdef TV_MXU2
-// Same operations in the same order as the scalar loops (no fused multiply-add),
-// so results are bit-identical to the scalar build on the same CPU.
-#include <mxu2.h>
-typedef v4f32 v4f_ua __attribute__((aligned(1), may_alias));
-#define VLD(p) (*(const v4f_ua *)(p))
-#define VST(p, v) (*(v4f_ua *)(p) = (v))
-#define VADD __builtin_mxu2_fadd_w
-#define VSUB __builtin_mxu2_fsub_w
-#define VMUL __builtin_mxu2_fmul_w
-#endif
+#include "kernels/kern_float.h"
 
 #define SYNTH_FFT 512
 #define SYNTH_HOP 128
@@ -78,61 +64,6 @@ static inline void fast_sincosf(float x, float *s, float *c) {
     *c = q == 0 ? cs : q == 1 ? -sn : q == 2 ? -cs : sn;
 }
 
-#ifdef TV_MXU2
-// The same two functions on 4 values: per lane exactly the scalar operations (every Horner step
-// is a fused multiply-add, as GCC compiles the scalar code to madd.s/msub.s; the range reduction
-// is products then subtractions, unfused). rintf becomes a round-to-nearest-even conversion and
-// back, which differs from it only in the sign of a zero that is then multiplied or shifted away.
-#define VC(x) ((v4f32){x, x, x, x})
-#define VFMA __builtin_mxu2_fmadd_w                 // a + b * c, one rounding
-// a - b * c with the product rounded first. Written as VSUB(a, VMUL(b, c)) GCC merges the two
-// into a fused fmsubw, which is not what the scalar mul.s + sub.s gives; the sign flip on the
-// product keeps them apart.
-#define VNEGS(x) ((v4f32)__builtin_mxu2_xorv((v16i8)(x), (v16i8)__builtin_mxu2_mfcpu_w(INT32_MIN)))
-#define VSUBMUL(a, b, c) VADD(a, VNEGS(VMUL(b, c)))
-typedef v4i32 v4i_ua __attribute__((aligned(1), may_alias));
-static int dsp_scalar;                              // tests: bits switch MXU2 loops back to scalar (1 math, 2 fft stages, 4 rfft, 8 irfft, 16 irfft scale)
-
-static inline __attribute__((always_inline)) v4f32 vexp4(v4f32 x) {
-    x = __builtin_mxu2_fmin_w(__builtin_mxu2_fmax_w(x, VC(-87.0f)), VC(88.0f));
-    v4i32 ni = tv_vcvtsws(VMUL(x, VC(1.44269504f)));
-    v4f32 n = tv_vcvtssw(ni);
-    v4f32 r = VSUBMUL(VSUBMUL(x, n, VC(0.693145752f)), n, VC(1.42860677e-6f));
-    v4f32 p = VFMA(VC(0.00833333377f), r, VC(0.00138888892f));
-    p = VFMA(VC(0.0416666679f), p, r);
-    p = VFMA(VC(0.166666672f), p, r);
-    p = VFMA(VC(0.5f), p, r);
-    p = VFMA(VC(1.0f), p, r);
-    p = VFMA(VC(1.0f), p, r);
-    return (v4f32)__builtin_mxu2_add_w((v4i32)p, __builtin_mxu2_slli_w(ni, 23));
-}
-
-static inline __attribute__((always_inline)) void vsincos4(v4f32 x, v4f32 *s, v4f32 *c) {
-    v4i32 ki = tv_vcvtsws(VMUL(x, VC(0.636619772f)));
-    v4f32 k = tv_vcvtssw(ki);
-    v4f32 r = VSUBMUL(VSUBMUL(VSUBMUL(x, k, VC(1.57079601f)), k, VC(3.13916473e-07f)), k, VC(5.39030253e-15f));
-    v4f32 r2 = VMUL(r, r);
-    v4f32 sp = VFMA(VC(0.00833330024f), r2, VC(-0.000198409713f));
-    v4f32 cp = VFMA(VC(-0.00138867637f), r2, VC(2.43904487e-05f));
-    v4f32 r3 = VMUL(r, r2);
-    cp = VFMA(VC(0.0416666418f), cp, r2);
-    sp = VFMA(VC(-0.166666657f), sp, r2);
-    cp = VFMA(VC(-0.5f), cp, r2);
-    v4f32 sn = VFMA(r, sp, r3);
-    v4f32 cs = VFMA(VC(1.0f), cp, r2);
-    // quadrant q = k & 3: sin = sn, cs, -sn, -cs and cos = cs, -sn, -cs, sn
-    const v16i8 sign = (v16i8)__builtin_mxu2_mfcpu_w(INT32_MIN);
-    v16i8 odd = (v16i8)__builtin_mxu2_srai_w(__builtin_mxu2_slli_w(ki, 31), 31);
-    v16i8 swap = __builtin_mxu2_andv(__builtin_mxu2_xorv((v16i8)sn, (v16i8)cs), odd);
-    v16i8 sneg = __builtin_mxu2_andv((v16i8)__builtin_mxu2_slli_w(ki, 30), sign);
-    v16i8 cneg = __builtin_mxu2_andv((v16i8)__builtin_mxu2_slli_w(__builtin_mxu2_add_w(ki, __builtin_mxu2_mfcpu_w(1)), 30), sign);
-    *s = (v4f32)__builtin_mxu2_xorv(__builtin_mxu2_xorv((v16i8)sn, swap), sneg);
-    *c = (v4f32)__builtin_mxu2_xorv(__builtin_mxu2_xorv((v16i8)cs, swap), cneg);
-}
-
-// MXU2 code in leaf functions only (vector registers do not survive calls), no memcpy from loops.
-#define DSP_LEAF __attribute__((noinline, optimize("no-tree-loop-distribute-patterns")))
-#endif
 
 // ---------------------------------------------------------------- FFT with cached tables
 // Complex radix-2 FFT of size m (128 or 256) used for real FFTs of size 2m.
@@ -180,101 +111,6 @@ static const fft_plan *plan_for(int n) {           // n = real size (256 or 512)
     return p;
 }
 
-#ifdef TV_MXU2
-#define VSHUF(a, b, c) ((v4f32)__builtin_mxu2_shufv((v16i8)(a), (v16i8)(b), c))
-#define VNEG(x) ((v4f32)__builtin_mxu2_xorv((v16i8)(x), sign))
-// shufv(a, b, c)[i] = (c[i] & 1 ? a : b)[c[i] >> 1]; lanes of the result:
-static const v16i8 F_EVEN = {1, 3, 5, 7, 17, 19, 21, 23, 0, 2, 4, 6, 16, 18, 20, 22};           // a0 a2 b0 b2
-static const v16i8 F_ODD = {9, 11, 13, 15, 25, 27, 29, 31, 8, 10, 12, 14, 24, 26, 28, 30};      // a1 a3 b1 b3
-static const v16i8 F_ILVL = {1, 3, 5, 7, 0, 2, 4, 6, 9, 11, 13, 15, 8, 10, 12, 14};             // a0 b0 a1 b1
-static const v16i8 F_ILVH = {17, 19, 21, 23, 16, 18, 20, 22, 25, 27, 29, 31, 24, 26, 28, 30};   // a2 b2 a3 b3
-static const v16i8 F_LO = {1, 3, 5, 7, 9, 11, 13, 15, 0, 2, 4, 6, 8, 10, 12, 14};               // a0 a1 b0 b1
-static const v16i8 F_HI = {17, 19, 21, 23, 25, 27, 29, 31, 16, 18, 20, 22, 24, 26, 28, 30};     // a2 a3 b2 b3
-static const v16i8 F_02 = {1, 3, 5, 7, 0, 2, 4, 6, 17, 19, 21, 23, 16, 18, 20, 22};             // a0 b0 a2 b2
-static const v16i8 F_13 = {9, 11, 13, 15, 8, 10, 12, 14, 25, 27, 29, 31, 24, 26, 28, 30};       // a1 b1 a3 b3
-
-// a3 a2 a1 a0
-static inline __attribute__((always_inline)) v4f32 vrev(v4f32 a) {
-    const v16i8 c = {25, 27, 29, 31, 17, 19, 21, 23, 9, 11, 13, 15, 1, 3, 5, 7};
-    return VSHUF(a, a, c);
-}
-
-// The scalar butterfly as GCC compiles it: tr = re_b * wr - round(im_b * wi) and
-// ti = re_b * wi + round(im_b * wr), the first product of each fused.
-#define BFLY(ar, ai, br, bi, wr, wi) do { \
-    v4f32 t_a = VMUL(bi, wr), t_b = VMUL(bi, wi); \
-    v4f32 t_i = VFMA(t_a, br, wi), t_r = VFMA(VNEG(t_b), br, wr); \
-    br = VSUB(ar, t_r); bi = VSUB(ai, t_i); ar = VADD(ar, t_r); ai = VADD(ai, t_i); \
-} while (0)
-
-// The first two stages of cfft (len 2 and 4) in one pass over 8 values. w: wr, wi of stage 1
-// in every lane, then {wr0, wr1, wr0, wr1}, {wi0, wi1, wi0, wi1} of stage 2.
-static DSP_LEAF void cfft_first2_mxu2(float *re, float *im, int m, const float *w) {
-    const v16i8 even = F_EVEN, odd = F_ODD, c02 = F_02, c13 = F_13, lo = F_LO, hi = F_HI;
-    const v16i8 sign = (v16i8)__builtin_mxu2_mfcpu_w(INT32_MIN);
-    const v4f32 wr1 = VLD(w), wi1 = VLD(w + 4), wr2 = VLD(w + 8), wi2 = VLD(w + 12);
-    for (int i = 0; i < m; i += 8) {
-        v4f32 r0 = VLD(re + i), r1 = VLD(re + i + 4), i0 = VLD(im + i), i1 = VLD(im + i + 4);
-        v4f32 ar = VSHUF(r0, r1, even), br = VSHUF(r0, r1, odd), ai = VSHUF(i0, i1, even), bi = VSHUF(i0, i1, odd);
-        BFLY(ar, ai, br, bi, wr1, wi1);
-        // positions 0 1 4 5 against 2 3 6 7
-        v4f32 cr = VSHUF(ar, br, c02), dr = VSHUF(ar, br, c13), ci = VSHUF(ai, bi, c02), di = VSHUF(ai, bi, c13);
-        BFLY(cr, ci, dr, di, wr2, wi2);
-        VST(re + i, VSHUF(cr, dr, lo)); VST(re + i + 4, VSHUF(cr, dr, hi));
-        VST(im + i, VSHUF(ci, di, lo)); VST(im + i + 4, VSHUF(ci, di, hi));
-    }
-}
-
-// rfft: zr[k] = x[2k], zi[k] = x[2k+1] (m % 4 == 0)
-static DSP_LEAF void rfft_split_mxu2(const float *x, int m, float *zr, float *zi) {
-    const v16i8 even = F_EVEN, odd = F_ODD;
-    for (int k = 0; k < m; k += 4) {
-        v4f32 a = VLD(x + 2 * k), b = VLD(x + 2 * k + 4);
-        VST(zr + k, VSHUF(a, b, even));
-        VST(zi + k, VSHUF(a, b, odd));
-    }
-}
-
-// rfft: bins k0 .. k0+n-1 (1 <= k, k + n <= m, n % 4 == 0) from the complex FFT z of size m.
-static DSP_LEAF void rfft_bins_mxu2(const float *zr, const float *zi, const float *rw_re, const float *rw_im, int m, int k0, int n, float *re, float *im) {
-    const v4f32 half = VC(0.5f), mhalf = VC(-0.5f);
-    for (int k = k0; k < k0 + n; k += 4) {
-        v4f32 ra = VLD(zr + k), ia = VLD(zi + k), rb = vrev(VLD(zr + m - k - 3)), ib = vrev(VLD(zi + m - k - 3));
-        v4f32 wr = VLD(rw_re + k), wi = VLD(rw_im + k);
-        v4f32 orr = VMUL(VADD(ia, ib), half), oi = VMUL(VSUB(ra, rb), mhalf);
-        v4f32 t1 = VMUL(oi, wr), t2 = VMUL(orr, wr), t3 = VMUL(oi, wi);
-        v4f32 a = VFMA(t1, VSUB(ia, ib), half), b = VFMA(t2, VADD(ra, rb), half);
-        VST(im + k, VFMA(a, orr, wi));
-        VST(re + k, VADD(b, VNEGS(t3)));                 // b - t3, t3 already rounded
-    }
-}
-
-// irfft: z[k] for k0 .. k0+n-1 (1 <= k, n % 4 == 0) from the bins.
-static DSP_LEAF void irfft_bins_mxu2(const float *re, const float *im, const float *rw_re, const float *rw_im, int m, int k0, int n, float *zr, float *zi) {
-    const v16i8 sign = (v16i8)__builtin_mxu2_mfcpu_w(INT32_MIN);
-    const v4f32 half = VC(0.5f);
-    for (int k = k0; k < k0 + n; k += 4) {
-        v4f32 ar = VLD(re + k), ai = VLD(im + k), br = vrev(VLD(re + m - k - 3)), bm = vrev(VLD(im + m - k - 3));
-        v4f32 wr = VLD(rw_re + k), wi = VNEG(VLD(rw_im + k));
-        v4f32 ei = VMUL(VSUB(ai, bm), half), di = VMUL(VADD(ai, bm), half), dr = VMUL(VSUB(ar, br), half);
-        v4f32 t1 = VMUL(wi, di), t2 = VMUL(wr, di);
-        v4f32 orr = VFMA(VNEG(t1), dr, wr), oi = VFMA(t2, dr, wi);
-        VST(zi + k, VADD(orr, ei));
-        VST(zr + k, VFMA(VNEG(oi), VADD(br, ar), half));
-    }
-}
-
-// irfft: x[2k] = zr[k] * inv, x[2k+1] = zi[k] * inv
-static DSP_LEAF void irfft_join_mxu2(const float *zr, const float *zi, int m, float inv_, float *x) {
-    const v16i8 il = F_ILVL, ih = F_ILVH;
-    const v4f32 inv = __builtin_mxu2_mffpu_w(inv_);
-    for (int k = 0; k < m; k += 4) {
-        v4f32 a = VMUL(VLD(zr + k), inv), b = VMUL(VLD(zi + k), inv);
-        VST(x + 2 * k, VSHUF(a, b, il));
-        VST(x + 2 * k + 4, VSHUF(a, b, ih));
-    }
-}
-#endif
 
 // In place, unscaled; inverse uses conjugate twiddles.
 static void cfft(const fft_plan *p, float *re, float *im, int inverse) {
@@ -286,48 +122,21 @@ static void cfft(const fft_plan *p, float *re, float *im, int inverse) {
     }
     const float sign = inverse ? -1.0f : 1.0f;
     int len = 2, step = m / 2;
-#ifdef TV_MXU2
-    if (!(dsp_scalar & 2) && m >= 8) {
-        float w[16] __attribute__((aligned(16)));
-        const float wi0 = sign * p->tw_im[0], wi1 = sign * p->tw_im[m / 4];
-        for (int i = 0; i < 4; i++) w[i] = p->tw_re[0], w[4 + i] = wi0;
-        w[8] = w[10] = p->tw_re[0], w[9] = w[11] = p->tw_re[m / 4];
-        w[12] = w[14] = wi0, w[13] = w[15] = wi1;
-        cfft_first2_mxu2(re, im, m, w);
-        len = 8, step = m / 8;
-    }
-#endif
+    if (kern_dsp_fft_first2(re, im, m, p->tw_re, p->tw_im, sign)) len = 8, step = m / 8;
     for (; len <= m; len <<= 1, step >>= 1) {
         int half = len / 2;
-#ifdef TV_MXU2
-        if (half >= 4) {
-            const float *twr = p->st_re + half - 1, *twi = (inverse ? p->st_imc : p->st_im) + half - 1;
-            for (int i = 0; i < m; i += len)
-                for (int k = 0; k < half; k += 4) {
-                    v4f32 wr = VLD(twr + k), wi = VLD(twi + k);
-                    float *ra = re + i + k, *ia = im + i + k, *rb = ra + half, *ib = ia + half;
-                    v4f32 br = VLD(rb), bi = VLD(ib), ar = VLD(ra), ai = VLD(ia);
-                    v4f32 tr = VSUB(VMUL(br, wr), VMUL(bi, wi)), ti = VADD(VMUL(br, wi), VMUL(bi, wr));
-                    VST(rb, VSUB(ar, tr)); VST(ib, VSUB(ai, ti));
-                    VST(ra, VADD(ar, tr)); VST(ia, VADD(ai, ti));
-                }
-            continue;
-        }
-#endif
-#ifndef TV_MXU2
+        // stage twiddles (half h at offset h - 1): st_re/st_imc hold tw_re[k * step] and -tw_im[k * step] exactly
+        if (kern_dsp_fft_stage(re, im, m, len, p->st_re + half - 1, (inverse ? p->st_imc : p->st_im) + half - 1)) continue;
         // Plain C: two stages per pass over the data (each element loaded and stored once for both),
         // twiddles from the per-stage tables (st_imc = -tw_im is the conjugate, exactly). Every
         // butterfly computes exactly what the one-stage loop below does, so the bits are the same.
         if (2 * len <= m) {
             const float *w1r = p->st_re + half - 1, *w1i = (inverse ? p->st_imc : p->st_im) + half - 1;
             const float *w2r = p->st_re + len - 1, *w2i = (inverse ? p->st_imc : p->st_im) + len - 1;
-#ifdef TV_DSP_PS
-            if (dsp_ps && half >= 4) {
-                tv_ps_fft2(re, im, m, len, w1r, w1i, w2r, w2i);
+            if (kern_dsp_fft_stage2(re, im, m, len, w1r, w1i, w2r, w2i)) {
                 len <<= 1, step >>= 1;
                 continue;
             }
-#endif
             for (int k = 0; k < half; k++) {
                 const float ar_ = w1r[k], ai_ = w1i[k], br_ = w2r[k], bi_ = w2i[k], cr_ = w2r[k + half], ci_ = w2i[k + half];
                 for (int i = 0; i < m; i += 2 * len) {
@@ -350,13 +159,6 @@ static void cfft(const fft_plan *p, float *re, float *im, int inverse) {
             len <<= 1, step >>= 1;
             continue;
         }
-#endif
-#ifdef TV_DSP_PS
-        if (dsp_ps && half >= 2) {          // st_re/st_imc hold tw_re[k * step] and -tw_im[k * step] exactly
-            tv_ps_fft1(re, im, m, len, p->st_re + half - 1, (inverse ? p->st_imc : p->st_im) + half - 1);
-            continue;
-        }
-#endif
         for (int i = 0; i < m; i += len)
             for (int k = 0; k < half; k++) {
                 float wr = p->tw_re[k * step], wi = sign * p->tw_im[k * step];
@@ -372,19 +174,10 @@ static void cfft(const fft_plan *p, float *re, float *im, int inverse) {
 static void rfft(const float *x, int n, float *re, float *im, float *zr, float *zi) {
     const fft_plan *p = plan_for(n);
     int m = n / 2;
-    int k0 = 0, k1 = 0;                                 // bins k0 .. k1-1 come from the MXU2 loop
-#ifdef TV_MXU2
-    if (!(dsp_scalar & 4) && m >= 8) {
-        rfft_split_mxu2(x, m, zr, zi);
-        cfft(p, zr, zi, 0);
-        k0 = 1, k1 = 1 + ((m - 1) & ~3);
-        rfft_bins_mxu2(zr, zi, p->rw_re, p->rw_im, m, k0, k1 - k0, re, im);
-    } else
-#endif
-    {
+    if (!kern_dsp_rfft_split(x, m, zr, zi))
         for (int k = 0; k < m; k++) { zr[k] = x[2 * k]; zi[k] = x[2 * k + 1]; }
-        cfft(p, zr, zi, 0);
-    }
+    cfft(p, zr, zi, 0);
+    const int k1 = kern_dsp_rfft_bins(zr, zi, p->rw_re, p->rw_im, m, re, im), k0 = k1 ? 1 : 0;   // bins k0 .. k1-1 done
     for (int k = 0; k <= m; k++) {
         if (k == k0) k = k1;
         int a = k == m ? 0 : k, b = k == 0 ? 0 : m - k;    // k % m, (m - k) % m
@@ -400,13 +193,7 @@ static void rfft(const float *x, int n, float *re, float *im, float *zr, float *
 static void irfft(const float *re, const float *im, int n, float *x, float *zr, float *zi) {
     const fft_plan *p = plan_for(n);
     int m = n / 2;
-    int k0 = 0, k1 = 0;                                 // z[k0 .. k1-1] come from the MXU2 loop
-#ifdef TV_MXU2
-    if (!(dsp_scalar & 8) && m >= 8) {
-        k0 = 1, k1 = 1 + ((m - 1) & ~3);
-        irfft_bins_mxu2(re, im, p->rw_re, p->rw_im, m, k0, k1 - k0, zr, zi);
-    }
-#endif
+    const int k1 = kern_dsp_irfft_bins(re, im, p->rw_re, p->rw_im, m, zr, zi), k0 = k1 ? 1 : 0;   // z[k0 .. k1-1] done
     for (int k = 0; k < m; k++) {
         if (k == k0) k = k1;
         float ar = re[k], ai = k ? im[k] : 0.0f;
@@ -421,12 +208,7 @@ static void irfft(const float *re, const float *im, int n, float *x, float *zr, 
     }
     cfft(p, zr, zi, 1);
     float inv = 1.0f / m;
-#ifdef TV_MXU2
-    if (!(dsp_scalar & 16) && m >= 8) {
-        irfft_join_mxu2(zr, zi, m, inv, x);
-        return;
-    }
-#endif
+    if (kern_dsp_irfft_join(zr, zi, m, inv, x)) return;
     for (int k = 0; k < m; k++) { x[2 * k] = zr[k] * inv; x[2 * k + 1] = zi[k] * inv; }
 }
 
@@ -482,76 +264,29 @@ static float gaussian(uint64_t *state) {     // xorshift64* + Box-Muller (the en
     return sqrtf(-2.0f * logf(u[0])) * cosf(6.2831853f * u[1]);
 }
 
-#ifdef TV_MXU2
-// pulse_next for a run of samples inside one frame, in stages over arrays: frequencies (vector),
-// phase accumulation and harmonic counts (scalar: a double recurrence and a division), the three
-// sines/cosines (vector), the final divisions and square root (scalar). Each value goes through
-// the operations of pulse_next in the same order; (harmonics - whole) * c_top is rounded before
-// it is added, as in the scalar code.
+
+// pulse_next for a run of samples inside one frame, in stages over arrays: frequencies and the
+// three sines/cosines by the instruction-set hooks, the phase accumulation (a double recurrence),
+// harmonic counts, divisions and square root here. Each value goes through the operations of
+// pulse_next in the same order; (harmonics - whole) * c_top is rounded before it is added.
 #define PULSE_BLOCK 128
-
-static DSP_LEAF void pulse_freq_mxu2(float k0_, float dk_, int i0, int n, float *freq, float *inc) {
-    const v4f32 k0 = __builtin_mxu2_mffpu_w(k0_), dk = __builtin_mxu2_mffpu_w(dk_);
-    const v4i32 four = __builtin_mxu2_mfcpu_w(4);
-    v4i32 iv = __builtin_mxu2_add_w(__builtin_mxu2_mfcpu_w(i0), (v4i32){0, 1, 2, 3});
-    for (int j = 0; j < n; j += 4) {
-        v4f32 w = VMUL(tv_vcvtssw(iv), VC(1.0f / TV_HOP));
-        v4f32 f = vexp4(VFMA(k0, w, dk));
-        VST(freq + j, f);
-        VST(inc + j, VMUL(f, VC(1.0f / TV_SAMPLE_RATE)));
-        iv = __builtin_mxu2_add_w(iv, four);
-    }
-}
-
-static inline __attribute__((always_inline)) v4f32 vfloor_pos(v4f32 x) {     // floorf for 0 <= x < 2^31
-    return tv_vcvtssw(tv_vtruncsws(x));
-}
-
-static DSP_LEAF void pulse_trig_mxu2(const float *phase, const float *harm, const float *whole, int n, float *den, float *s_core, float *prod) {
-    for (int j = 0; j < n; j += 4) {
-        v4f32 ph = VLD(phase + j), wh = VLD(whole + j), s_half, c_half, sc, cc, s_top, c_top;
-        v4f32 th = VMUL(VC(6.28318531f), ph);
-        vsincos4(VMUL(VC(0.5f), th), &s_half, &c_half);
-        v4f32 u = VMUL(VADD(wh, VC(0.5f)), ph), v = VMUL(VADD(wh, VC(1.0f)), ph);
-        u = VSUB(u, vfloor_pos(u));
-        v = VSUB(v, vfloor_pos(v));
-        vsincos4(VMUL(VC(6.28318531f), u), &sc, &cc);
-        vsincos4(VMUL(VC(6.28318531f), v), &s_top, &c_top);
-        VST(den + j, VADD(s_half, s_half));
-        VST(s_core + j, sc);
-        VST(prod + j, VMUL(VSUB(VLD(harm + j), wh), c_top));
-    }
-}
-#endif
-
-#ifdef TV_DSP_PS
-#define PULSE_BLOCK 128
-#endif
 
 static void pulse_fill(pulse_gen *g, float *out, int n) {
+    const int step = kern_dsp_pulse_step();
     while (n > 0) {
-#if defined(TV_MXU2) || defined(TV_DSP_PS)
         int i = g->s % TV_HOP, run = TV_HOP - i < n ? TV_HOP - i : n;
-#ifdef TV_MXU2
-        run = dsp_scalar & 1 ? 0 : run > PULSE_BLOCK ? PULSE_BLOCK : run & ~3;
-#else
-        run = !dsp_ps ? 0 : run > PULSE_BLOCK ? PULSE_BLOCK : run & ~1;
-#endif
+        run = !step ? 0 : run > PULSE_BLOCK ? PULSE_BLOCK : run & -step;
         if (run) {
-#define A8 __attribute__((aligned(8)))
-            float freq[PULSE_BLOCK] A8, inc[PULSE_BLOCK] A8, phase[PULSE_BLOCK] A8, harm[PULSE_BLOCK] A8, whole[PULSE_BLOCK] A8;
-            float den[PULSE_BLOCK] A8, s_core[PULSE_BLOCK] A8, prod[PULSE_BLOCK] A8;
-#ifdef TV_DSP_PS
-#define pulse_freq_mxu2 tv_ps_pulse_freq
-#define pulse_trig_mxu2 tv_ps_pulse_trig
-#endif
+#define A16 __attribute__((aligned(16)))
+            float freq[PULSE_BLOCK] A16, inc[PULSE_BLOCK] A16, phase[PULSE_BLOCK] A16, harm[PULSE_BLOCK] A16, whole[PULSE_BLOCK] A16;
+            float den[PULSE_BLOCK] A16, s_core[PULSE_BLOCK] A16, prod[PULSE_BLOCK] A16;
             if (i == 0) {
                 const float *f0 = g->f0;
                 int f = g->s / TV_HOP, nx = f + 1 < g->T ? f + 1 : g->T - 1;
                 g->k0 = logf(f0[f] < 1 ? 1.0f : f0[f]);
                 g->k1 = logf(f0[nx] < 1 ? 1.0f : f0[nx]);
             }
-            pulse_freq_mxu2(g->k0, g->k1 - g->k0, i, run, freq, inc);
+            kern_dsp_pulse_freq(g->k0, g->k1 - g->k0, i, run, freq, inc);
             for (int j = 0; j < run; j++) {
                 g->cycles += inc[j];
                 if (g->cycles >= 1.0) g->cycles -= 1.0;
@@ -561,7 +296,7 @@ static void pulse_fill(pulse_gen *g, float *out, int n) {
                 harm[j] = harmonics;
                 whole[j] = (float)(int32_t)harmonics;           // floorf of a value >= 1
             }
-            pulse_trig_mxu2(phase, harm, whole, run, den, s_core, prod);
+            kern_dsp_pulse_trig(phase, harm, whole, run, den, s_core, prod);
             for (int j = 0; j < run; j++) {
                 float core = fabsf(den[j]) < 1e-7f ? whole[j] : s_core[j] / den[j] - 0.5f;
                 float wave = core + prod[j];
@@ -570,7 +305,6 @@ static void pulse_fill(pulse_gen *g, float *out, int n) {
             g->s += run; out += run; n -= run;
             continue;
         }
-#endif
         *out++ = pulse_next(g);
         n--;
     }
@@ -594,7 +328,7 @@ typedef struct {
     float fifo[FIFO_SIZE];
     // Cepstrum spectra per model frame, without the per-sub-frame gain (added to the real part,
     // as the FFT is linear): two frames cached; noise also keeps the phase of its current frame.
-    int spec_frame[2], spec_small[2];   // spec_small: every phase < 6e6 (TV_DSP_PS)
+    int spec_frame[2], spec_vec[2];     // spec_vec: the instruction-set sincos takes its phases
     float spec_re[2][SYNTH_FFT / 2 + 2] __attribute__((aligned(8))), spec_im[2][SYNTH_FFT / 2 + 2];
     int phase_frame;
     float ph_cos[NOISE_FFT / 2 + 2] __attribute__((aligned(8))), ph_sin[NOISE_FFT / 2 + 2];
@@ -661,66 +395,18 @@ static int cep_spectrum(branch *b, const sources *src, int f) {
         for (int i = 0; i < NOISE_CEP; i++) b->buf[i] = a[i] * lifter(i, 0);
     }
     rfft(b->buf, n, b->spec_re[slot], b->spec_im[slot], b->tr, b->ti);
-#ifdef TV_DSP_PS
-    b->spec_small[slot] = dsp_ps && tv_ps_small(b->spec_im[slot], b->bins);
-#endif
+    b->spec_vec[slot] = kern_dsp_phase_ok(b->spec_im[slot], b->bins);
     b->spec_frame[slot] = f;
     return slot;
 }
 
 static inline float clamp_log(float x) { return x < -14 ? -14 : x > 6 ? 6 : x; }
 
-#ifdef TV_MXU2
-// The frame responses for bins 0 .. n-1 (n % 4 == 0), the loops of response() below 4 bins at a time.
-// Harmonic branch; cr/ci NULL: one frame, else the mean of two frames.
-static DSP_LEAF void response_h_mxu2(const float *ar, const float *ai, const float *cr, const float *ci, float g_, int n, float *rr, float *ri) {
-    const v4f32 g = __builtin_mxu2_mffpu_w(g_);
-    for (int k = 0; k < n; k += 4) {
-        v4f32 x, ph, sn, cs;
-        if (cr) {
-            x = VFMA(g, VC(0.5f), VADD(VLD(ar + k), VLD(cr + k)));
-            ph = VMUL(VC(0.5f), VADD(VLD(ai + k), VLD(ci + k)));
-        } else {
-            x = VADD(VLD(ar + k), g);
-            ph = VLD(ai + k);
-        }
-        v4f32 mag = vexp4(__builtin_mxu2_fmin_w(__builtin_mxu2_fmax_w(x, VC(-14.0f)), VC(6.0f)));
-        vsincos4(ph, &sn, &cs);
-        VST(rr + k, VMUL(mag, cs));
-        VST(ri + k, VMUL(mag, sn));
-    }
-}
-
-static DSP_LEAF void response_n_mxu2(const float *ar, const float *ph_cos, const float *ph_sin, float g_, int n, float *rr, float *ri) {
-    const v4f32 g = __builtin_mxu2_mffpu_w(g_);
-    for (int k = 0; k < n; k += 4) {
-        v4f32 mag = vexp4(__builtin_mxu2_fmin_w(__builtin_mxu2_fmax_w(VADD(VLD(ar + k), g), VC(-14.0f)), VC(6.0f)));
-        VST(rr + k, VMUL(mag, VLD(ph_cos + k)));
-        VST(ri + k, VMUL(mag, VLD(ph_sin + k)));
-    }
-}
-
-static DSP_LEAF void phase_mxu2(const float *ai, int n, float *ph_sin, float *ph_cos) {
-    for (int k = 0; k < n; k += 4) {
-        v4f32 sn, cs;
-        vsincos4(VLD(ai + k), &sn, &cs);
-        VST(ph_sin + k, sn);
-        VST(ph_cos + k, cs);
-    }
-}
-#endif
 
 static void response(branch *b, const sources *src, int j) {
     const int T = src->T, bins = b->bins;
-    int k0 = 0;                                         // bins done by the MXU2 loops
-#ifdef TV_MXU2
-    const int vec = dsp_scalar & 1 ? 0 : (bins - 1) & ~3;
-#elif defined(TV_DSP_PS)
-#define response_h_mxu2 tv_ps_response_h
-#define response_n_mxu2 tv_ps_response_n
-#define phase_mxu2 tv_ps_phase
-    const int vec = dsp_ps ? (bins - 1) & ~1 : 0;
-#endif
+    int k0 = 0;                                         // bins done by the instruction-set hooks
+    const int vec = kern_dsp_bins(bins);
     if (b->harmonic) {
         const int steps = TV_HOP / SYNTH_HOP;
         int sub = j < steps * T - 1 ? j : steps * T - 1;
@@ -729,15 +415,10 @@ static void response(branch *b, const sources *src, int j) {
         int sa = cep_spectrum(b, src, here);
         const float *ar = b->spec_re[sa], *ai = b->spec_im[sa];
         if (next == here) {
-#ifdef TV_MXU2
-            response_h_mxu2(ar, ai, NULL, NULL, g, vec, b->rr, b->ri);
-            k0 = vec;
-#elif defined(TV_DSP_PS)
-            if (b->spec_small[sa]) {
-                response_h_mxu2(ar, ai, NULL, NULL, g, vec, b->rr, b->ri);
+            if (vec && b->spec_vec[sa]) {
+                kern_dsp_response_h(ar, ai, NULL, NULL, g, vec, b->rr, b->ri);
                 k0 = vec;
             }
-#endif
             for (int k = k0; k < bins; k++) {
                 float mag = fast_expf(clamp_log(ar[k] + g)), sn, cs;
                 fast_sincosf(ai[k], &sn, &cs);
@@ -746,15 +427,10 @@ static void response(branch *b, const sources *src, int j) {
         } else {
             int sc = cep_spectrum(b, src, next);
             const float *cr = b->spec_re[sc], *ci = b->spec_im[sc];
-#ifdef TV_MXU2
-            response_h_mxu2(ar, ai, cr, ci, g, vec, b->rr, b->ri);
-            k0 = vec;
-#elif defined(TV_DSP_PS)
-            if (b->spec_small[sa] && b->spec_small[sc]) {
-                response_h_mxu2(ar, ai, cr, ci, g, vec, b->rr, b->ri);
+            if (vec && b->spec_vec[sa] && b->spec_vec[sc]) {
+                kern_dsp_response_h(ar, ai, cr, ci, g, vec, b->rr, b->ri);
                 k0 = vec;
             }
-#endif
             for (int k = k0; k < bins; k++) {
                 float mag = fast_expf(clamp_log(0.5f * (ar[k] + cr[k]) + g)), sn, cs;
                 fast_sincosf(0.5f * (ai[k] + ci[k]), &sn, &cs);
@@ -768,23 +444,18 @@ static void response(branch *b, const sources *src, int j) {
         int sa = cep_spectrum(b, src, f);
         const float *ar = b->spec_re[sa], *ai = b->spec_im[sa];
         if (b->phase_frame != f) {
-#ifdef TV_MXU2
-            phase_mxu2(ai, vec, b->ph_sin, b->ph_cos);
-            k0 = vec;
-#elif defined(TV_DSP_PS)
-            if (b->spec_small[sa]) {
-                phase_mxu2(ai, vec, b->ph_sin, b->ph_cos);
+            if (vec && b->spec_vec[sa]) {
+                kern_dsp_phase(ai, vec, b->ph_sin, b->ph_cos);
                 k0 = vec;
             }
-#endif
             for (int k = k0; k < bins; k++) fast_sincosf(ai[k], &b->ph_sin[k], &b->ph_cos[k]);
             b->phase_frame = f;
         }
         k0 = 0;
-#if defined(TV_MXU2) || defined(TV_DSP_PS)
-        response_n_mxu2(ar, b->ph_cos, b->ph_sin, g, vec, b->rr, b->ri);
-        k0 = vec;
-#endif
+        if (vec) {
+            kern_dsp_response_n(ar, b->ph_cos, b->ph_sin, g, vec, b->rr, b->ri);
+            k0 = vec;
+        }
         for (int k = k0; k < bins; k++) {
             float mag = fast_expf(clamp_log(ar[k] + g));
             b->rr[k] = mag * b->ph_cos[k]; b->ri[k] = mag * b->ph_sin[k];
@@ -807,40 +478,16 @@ static void branch_step(branch *b, sources *src) {
     response(b, src, m);
     tv_prof[TV_P_VOC_CEP] += tv_prof_time() - t0;
     t0 = tv_prof_time();
-    int i0 = 0, k0 = 0;
-#ifdef TV_MXU2
-    for (; i0 < fft_n; i0 += 4) VST(b->seg + i0, VMUL(VLD(b->win + i0), VLD(b->window + i0)));
-#endif
-#ifdef TV_DSP_PS
-    if (dsp_ps) i0 = fft_n, tv_ps_mul(b->win, b->window, b->seg, fft_n);
-#endif
+    int i0 = kern_dsp_mul(b->win, b->window, b->seg, fft_n), k0;
     for (int i = i0; i < fft_n; i++) b->seg[i] = b->win[i] * b->window[i];
     rfft(b->seg, fft_n, b->re, b->im, b->tr, b->ti);
-#ifdef TV_MXU2
-    for (; k0 + 4 <= b->bins; k0 += 4) {
-        v4f32 re = VLD(b->re + k0), im = VLD(b->im + k0), rr = VLD(b->rr + k0), ri = VLD(b->ri + k0);
-        VST(b->re + k0, VSUB(VMUL(re, rr), VMUL(im, ri)));
-        VST(b->im + k0, VADD(VMUL(re, ri), VMUL(im, rr)));
-    }
-#endif
-#ifdef TV_DSP_PS
-    if (dsp_ps) k0 = b->bins - 1, tv_ps_cmul(b->re, b->im, b->rr, b->ri, k0);
-#endif
+    k0 = kern_dsp_cmul(b->re, b->im, b->rr, b->ri, b->bins);
     for (int k = k0; k < b->bins; k++) {
         float x = b->re[k] * b->rr[k] - b->im[k] * b->ri[k], y = b->re[k] * b->ri[k] + b->im[k] * b->rr[k];
         b->re[k] = x; b->im[k] = y;
     }
     irfft(b->re, b->im, fft_n, b->seg, b->tr, b->ti);
-    i0 = 0;
-#ifdef TV_MXU2
-    for (; i0 < fft_n; i0 += 4) {
-        VST(b->ola + i0, VADD(VLD(b->ola + i0), VMUL(VLD(b->seg + i0), VLD(b->window + i0))));
-        VST(b->env + i0, VADD(VLD(b->env + i0), VLD(b->win2 + i0)));
-    }
-#endif
-#ifdef TV_DSP_PS
-    if (dsp_ps) i0 = fft_n, tv_ps_ola(b->ola, b->env, b->seg, b->window, b->win2, fft_n);
-#endif
+    i0 = kern_dsp_ola(b->ola, b->env, b->seg, b->window, b->win2, fft_n);
     for (int i = i0; i < fft_n; i++) {
         b->ola[i] += b->seg[i] * b->window[i];
         b->env[i] += b->win2[i];
@@ -874,9 +521,7 @@ static void branch_run(void *arg) {
 void tv_vocoder_stream(const float *h, const float *n, const float *f0, const float *noise, uint64_t seed, int T,
                        tv_audio_fn sink, void *user) {
     const int S = T * TV_HOP;
-#ifdef TV_DSP_PS
-    dsp_ps = tv_paired_single();
-#endif
+    kern_dsp_begin();
     branch *hb = malloc(sizeof(branch)), *nb = malloc(sizeof(branch));
     float *out = malloc(VOC_BLOCK * sizeof(float));
     sources src = {h, n, T, {f0, T, 0, 0, 0, 0}, noise, 0x9E3779B97F4A7C15ULL ^ (seed << 1 | 1), 0};

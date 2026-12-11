@@ -35,6 +35,7 @@ if [ ! -x "$DZ_OUT/ref_probe" ] || [ $T/ref_probe.cpp -nt "$DZ_OUT/ref_probe" ];
     $CC -O2 -std=gnu11 -Iengine -c engine/tv.c -o "$DZ_OUT/obj/tv.o" &
     $CC -O2 -std=gnu11 -Iengine -c engine/tv_dsp.c -o "$DZ_OUT/obj/tv_dsp.o" &
     $CC -O2 -std=gnu11 -Iengine -c engine/tv_kernels_ref.c -o "$DZ_OUT/obj/tv_kernels_ref.o" &
+    $CC -O2 -std=gnu11 -Iengine -c engine/kernels/float_none.c -o "$DZ_OUT/obj/float_none.o" &
     wait
     $CXX -O2 $DZ_LDFLAGS "$DZ_OUT"/obj/*.o -o "$DZ_OUT/ref_probe" -lm -lpthread
     rm -f "$DZ_OUT"/ref/*

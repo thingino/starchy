@@ -25,30 +25,33 @@ target=$1 out=$2
 OPT=${OPT:--Os}
 size="-flto -fno-asynchronous-unwind-tables -fmerge-all-constants -fno-ident"
 case $target in
-host) cc=${CC:-gcc}; engine_flags=""; link=""; isa=isa_none ;;
-t31) cc=$TC/mipsel-linux-gcc; engine_flags="-mmxu2 -DTV_MXU2 -DKERN_ISA_ALL"; link=""; isa=mips_mxu2 ;;
-mips) cc=$TC/mipsel-linux-gcc; engine_flags="-funroll-loops -DTV_DSP_PS"; link=""; isa=mips_ps ;;   # -10% on a T23, same output (-fno-math-errno is not: sqrt.s != uClibc sqrtf)
+host) cc=${CC:-gcc}; engine_flags=""; link=""; isa=isa_none; fl=float_none ;;
+t31) cc=$TC/mipsel-linux-gcc; engine_flags="-mmxu2 -DTV_MXU2 -DKERN_ISA_ALL"; link=""; isa=mips_mxu2; fl=mips_mxu2_float ;;
+mips) cc=$TC/mipsel-linux-gcc; engine_flags="-funroll-loops"; link=""; isa=mips_ps; fl=mips_ps_float ;;   # -10% on a T23, same output (-fno-math-errno is not: sqrt.s != uClibc sqrtf)
 # MXU3 matmul; GCC's MXU3 auto-vectorization of the float loops changes their rounding (fused
 # multiply-adds), so it is off: the same output as the mips build on the same CPU.
-xburst2) cc=$TC/mipsel-linux-gcc; engine_flags="-funroll-loops -mmxu3 -DTV_MXU3 -fno-tree-vectorize -fno-tree-slp-vectorize"; link=""; isa=mips_mxu3 ;;
+xburst2) cc=$TC/mipsel-linux-gcc; engine_flags="-funroll-loops -mmxu3 -DTV_MXU3 -fno-tree-vectorize -fno-tree-slp-vectorize"; link=""; isa=mips_mxu3; fl=float_none ;;
 *) echo "unknown target $target"; exit 2 ;;
 esac
 [ -n "$STATIC" ] && link="-static"
 obj=$out.obj; mkdir -p "$obj"
-# The engine: the portable kernels plus the instruction-set file of the target (engine/kernels/kern.h).
-for f in engine/tv.c engine/tv_dsp.c engine/kernels/generic.c engine/kernels/$isa.c starchy/sentences.c; do
+# The engine: the portable code plus the target's instruction-set files: $isa for the int8 kernels
+# (engine/kernels/kern.h), $fl for the float loops (kern_float.h). mips_ps_float.c is built below.
+engine="engine/tv.c engine/tv_dsp.c engine/kernels/generic.c engine/kernels/$isa.c starchy/sentences.c"
+[ $fl = mips_ps_float ] || engine="$engine engine/kernels/$fl.c"
+for f in $engine; do
     $cc -O2 -std=gnu11 $engine_flags $size -ffunction-sections -fdata-sections -Iengine -Istarchy -c $f -o "$obj/$(basename $f .c).o"
 done
 if [ $target = mips ]; then
-    # Paired-single vocoder loops: GCC only emits paired single for a 64-bit FPU, so this file is
+    # Paired-single float loops: GCC only emits paired single for a 64-bit FPU, so this file is
     # built as fp64 with the odd registers left alone, which is the register use of FR=0 paired
-    # single (engine/tv_dsp_ps.c). Without LTO (the flags must stay with this file) and without
+    # single (engine/kernels/mips_ps_float.c). Without LTO (the flags must stay with this file) and without
     # its fp64 ABI marks: the program stays an ordinary FR=0 o32 binary.
     # No -funroll-loops: 1.8 KB more and no faster here.
     odd="-ffixed-\$f1 -ffixed-\$f3 -ffixed-\$f5 -ffixed-\$f7 -ffixed-\$f9 -ffixed-\$f11 -ffixed-\$f13 -ffixed-\$f15"
     odd="$odd -ffixed-\$f17 -ffixed-\$f19 -ffixed-\$f21 -ffixed-\$f23 -ffixed-\$f25 -ffixed-\$f27 -ffixed-\$f29 -ffixed-\$f31"
-    $cc -O2 -std=gnu11 -DTV_DSP_PS -mfp64 -mpaired-single -mno-odd-spreg $odd -ffunction-sections -fdata-sections -Iengine -c engine/tv_dsp_ps.c -o "$obj/tv_dsp_ps.o"
-    $TC/mipsel-linux-objcopy -R .MIPS.abiflags -R .gnu.attributes "$obj/tv_dsp_ps.o"
+    $cc -O2 -std=gnu11 -mfp64 -mpaired-single -mno-odd-spreg $odd -ffunction-sections -fdata-sections -Iengine -c engine/kernels/mips_ps_float.c -o "$obj/mips_ps_float.o"
+    $TC/mipsel-linux-objcopy -R .MIPS.abiflags -R .gnu.attributes "$obj/mips_ps_float.o"
 fi
 for f in dizione_c/*.c starchy/starchy.c; do
     $cc $OPT -std=gnu11 -ffp-contract=off $size -ffunction-sections -fdata-sections -Wall -Wextra -Iengine -Istarchy -Idizione_c -c $f -o "$obj/$(basename $f .c).o"

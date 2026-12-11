@@ -24,8 +24,8 @@ the model code) and write to `out/`.
 
 | Path | What |
 |---|---|
-| `engine/` | The engine in C: `tv.c` model, `tv_dsp.c` vocoder (`tv_dsp_ps.c`: its paired-single loops, mips build), `tv_kernels.h` backend interface |
-| `engine/kernels/` | The kernel backend: `generic.c` (portable kernels) plus one instruction-set file per build target (`isa_none.c`, `mips_ps.c`, `mips_mxu2.c`, `mips_mxu3.c`) behind `kern.h` |
+| `engine/` | The engine in portable C: `tv.c` model, `tv_dsp.c` vocoder, `tv_kernels.h` backend interface |
+| `engine/kernels/` | The instruction-set code: `generic.c` (portable int8 kernels) plus, per build target, one kernel file behind `kern.h` (`isa_none.c`, `mips_ps.c`, `mips_mxu2.c`, `mips_mxu3.c`) and one float-loop file behind `kern_float.h` (`float_none.c`, `mips_ps_float.c`, `mips_mxu2_float.c`) |
 | `engine/tv_kernels_ref.c` | Portable reference backend; emulates the ESP32-S3 accumulator (20-bit saturating lanes) |
 | `engine/host/` | `tvhost`: runs the engine on a test vector and compares every tensor with the golden dump |
 | `dizione_c/` | The phonemizer in C (text normalization, dictionary, morphology, homographs, unknown-word GRU) |
@@ -109,8 +109,16 @@ does not take runs the portable code. Plain functions, not a table of pointers, 
 and folds them; `KERN_ISA_ALL` (the `t31` target) leaves the portable matmul and attention out
 of a build whose instruction-set file runs all of it.
 
-New CPU: copy `isa_none.c`, take over one kernel at a time, add a build target, and keep the
-output identical to `isa_none.c` on the same CPU (the six test vectors' md5).
+The float loops of `tv.c` and `tv_dsp.c` (quantize, LayerNorm, depthwise conv, rotary; the
+vocoder's FFT stages, real-FFT bins, exp/sincos per bin and per sample, complex multiply, window and
+overlap-add) work the same way through `kern_float.h`: each hook does a leading part of the work
+and returns how much, the portable loop does the rest. One float file per target
+(`float_none.c`, `mips_ps_float.c`, `mips_mxu2_float.c`). The one ISA test left in the portable
+code is `tv_dsp.c`'s `rintf`: the MXU2 build keeps libm's (its vector loops round by conversion).
+
+New CPU: copy `isa_none.c` and `float_none.c`, take over one kernel or loop at a time, add a build
+target in `starchy/build.sh`, and keep the output identical to the `_none` files on the same CPU
+(the six test vectors' md5).
 
 ## MXU2 (`engine/kernels/mips_mxu2.c`, `starchy/build.sh t31`)
 
@@ -178,7 +186,7 @@ about 2.4-3, and the integer multiplier runs beside the FPU. So:
   attention scores (4 queries x 2 keys over dimension pairs) share `ps_dot_4x2` (1.5 ns per
   multiply-add on a T21N at K = 128); weighted sums use `ps_wv16`.
 - **Vocoder:** two FFT stages per pass over the data; `rintf`/`floorf` inline (uClibc calls).
-  With paired single (`engine/tv_dsp_ps.c`, `TV_DSP_PS`, mips build only): exp/sincos per bin and
+  With paired single (`engine/kernels/mips_ps_float.c`, mips build only): exp/sincos per bin and
   per sample, FFT stages with half >= 4, the complex multiply, windowing and overlap-add, two
   values per instruction (vocoder 1.63 -> 1.14 s on a T21N). That file is plain C on GCC's `v2sf`
   vectors: GCC emits `.ps` only for `-mfp64`, so it is built with `-mfp64 -mno-odd-spreg` and
@@ -226,7 +234,8 @@ from XBurst1 in the last bits.
 
 TODO (XBurst2):
 - **Vocoder on MXU3** (exp/sincos per bin and per sample, FFT stages, complex multiply, window and
-  overlap-add: the loops `tv_dsp_ps.c` does in paired single on the T21/T23, ~30% of the time now).
+  overlap-add: the loops `mips_ps_float.c` does in paired single on the T21/T23, ~30% of the time now;
+  a `mips_mxu3_float.c` behind `kern_float.h`).
   To stay exact against the FPU, every multiply-add of the scalar code that GCC compiles to
   `madd.s` (unfused on XBurst2) must be `fmulw` then `faddw`/`fsubw` on MXU3, never a fused MXU3
   multiply-add; check against the plain build with the six test vectors' md5. The magic-number

@@ -1,15 +1,18 @@
-// Paired-single versions of float loops of the vocoder (tv_dsp.c) and of tv.c, for XBurst1 CPUs
-// without MXU (T21, T23): two floats per even/odd FPU register pair. Built only with
+// Paired-single versions of the engine's float loops (kern_float.h), for XBurst1 CPUs without MXU
+// (T21, T23): two floats per even/odd FPU register pair. Built only with
 // -mfp64 -mpaired-single -mno-odd-spreg and every odd FPU register fixed (starchy/build.sh), so
 // GCC treats each pair as one 64-bit register, which is how these cores run paired single with
 // FR=0. Each lane does the scalar operations of tv_dsp.c in the same order, with the same fused
 // multiply-adds (madd.ps rounds like madd.s on these cores), so the samples are bit-identical.
-// Callers use these only when tv_kernels found paired single working; n is even and the arrays
-// 8-byte aligned.
+// The hooks at the end run these only when tv_kernels found paired single working; n is even and
+// the arrays 8-byte aligned.
 #if defined(__mips__) && defined(__mips_paired_single_float)
+static int dsp_ps;                  // tv_paired_single(), read when the vocoder starts
 #include <stdint.h>
 #include "tv.h"
-#include "tv_dsp_ps.h"
+#include "kern_float.h"
+#include "tv_kernels.h"
+#include <stddef.h>
 #include <math.h>
 
 typedef float v2 __attribute__((vector_size(8)));
@@ -70,7 +73,7 @@ NOINLINE void vsincos(v2 x, v2 *s, v2 *c) {
 AI v2 clamp_log(v2 x) { return vmin(vmax(x, V(-14.0f)), V(6.0f)); }
 
 // tv_quant on x[0..n-1] (x 8-byte aligned, n even): the int8 is the low byte of each lane's bits.
-void tv_ps_quantize(const float *x, int n, float inv_, int8_t *q) {
+static void tv_ps_quantize(const float *x, int n, float inv_, int8_t *q) {
     const v2 inv = V(inv_);
     for (int i = 0; i < n; i += 2) {
         lanes y = {vmin(vmax(LD(x + i) * inv, V(-127.0f)), V(127.0f)) + V(MAGIC)};
@@ -82,7 +85,7 @@ void tv_ps_quantize(const float *x, int n, float inv_, int8_t *q) {
 // layer_norm (q NULL) or layer_norm_q8 of tv.c on 4 rows of C (even) values; all arrays 8-byte
 // aligned. The row sums run with one row per lane, each in its own order; the outputs two columns
 // at a time.
-void tv_ps_layer_norm4(const float *x, int C, const float *w, const float *b, float qinv, float *y, int8_t *q) {
+static void tv_ps_layer_norm4(const float *x, int C, const float *w, const float *b, float qinv, float *y, int8_t *q) {
     const float *x0 = x, *x1 = x + C, *x2 = x + 2 * C, *x3 = x + 3 * C;
     v2 s01 = V(0.0f), s23 = V(0.0f), v01 = V(0.0f), v23 = V(0.0f);
     for (int i = 0; i < C; i++) {
@@ -121,7 +124,7 @@ void tv_ps_layer_norm4(const float *x, int C, const float *w, const float *b, fl
 
 // One row of tv.c's depthwise conv away from the ends: ln = the K input rows of C (even) values,
 // wt = taps as [K][C]; two channels at a time, taps in the same order.
-void tv_ps_dw_row(const float *ln, int C, int K, const float *wt, const float *bias, float inv, int8_t *q) {
+static void tv_ps_dw_row(const float *ln, int C, int K, const float *wt, const float *bias, float inv, int8_t *q) {
     for (int ch = 0; ch < C; ch += 2) {
         v2 v = LD(bias + ch);
         for (int k = 0; k < K; k++) v += LD(wt + (size_t)k * C + ch) * LD(ln + (size_t)k * C + ch);
@@ -131,14 +134,14 @@ void tv_ps_dw_row(const float *ln, int C, int K, const float *wt, const float *b
     }
 }
 
-int tv_ps_small(const float *x, int n) {
+static int tv_ps_small(const float *x, int n) {
     const uint32_t *u = (const uint32_t *)x;
     uint32_t m = 0;
     for (int i = 0; i < n; i++) m |= u[i] & 0x7fffffffu;
     return m < 0x4AB71B00u;             // every |x| < 6e6
 }
 
-void tv_ps_response_h(const float *ar, const float *ai, const float *cr, const float *ci, float g_, int n, float *rr, float *ri) {
+static void tv_ps_response_h(const float *ar, const float *ai, const float *cr, const float *ci, float g_, int n, float *rr, float *ri) {
     const v2 g = V(g_);
     for (int k = 0; k < n; k += 2) {
         v2 x, ph, sn, cs;
@@ -156,7 +159,7 @@ void tv_ps_response_h(const float *ar, const float *ai, const float *cr, const f
     }
 }
 
-void tv_ps_response_n(const float *ar, const float *ph_cos, const float *ph_sin, float g_, int n, float *rr, float *ri) {
+static void tv_ps_response_n(const float *ar, const float *ph_cos, const float *ph_sin, float g_, int n, float *rr, float *ri) {
     const v2 g = V(g_);
     for (int k = 0; k < n; k += 2) {
         v2 mag = vexp(clamp_log(LD(ar + k) + g));
@@ -165,7 +168,7 @@ void tv_ps_response_n(const float *ar, const float *ph_cos, const float *ph_sin,
     }
 }
 
-void tv_ps_phase(const float *ai, int n, float *ph_sin, float *ph_cos) {
+static void tv_ps_phase(const float *ai, int n, float *ph_sin, float *ph_cos) {
     for (int k = 0; k < n; k += 2) {
         v2 sn, cs;
         vsincos(LD(ai + k), &sn, &cs);
@@ -174,7 +177,7 @@ void tv_ps_phase(const float *ai, int n, float *ph_sin, float *ph_cos) {
     }
 }
 
-void tv_ps_pulse_freq(float k0_, float dk_, int i0, int n, float *freq, float *inc) {
+static void tv_ps_pulse_freq(float k0_, float dk_, int i0, int n, float *freq, float *inc) {
     const v2 k0 = V(k0_), dk = V(dk_);
     v2 i = {(float)i0, (float)(i0 + 1)};
     for (int j = 0; j < n; j += 2) {
@@ -187,7 +190,7 @@ void tv_ps_pulse_freq(float k0_, float dk_, int i0, int n, float *freq, float *i
 
 // Two radix-2 stages of cfft (len and 2 len, half = len / 2 >= 4) over butterflies k, k + 1.
 // w1: the twiddles of stage len (k < half), w2: of stage 2 len (k < len).
-void tv_ps_fft2(float *re, float *im, int m, int len, const float *w1r, const float *w1i, const float *w2r, const float *w2i) {
+static void tv_ps_fft2(float *re, float *im, int m, int len, const float *w1r, const float *w1i, const float *w2r, const float *w2i) {
     const int half = len / 2;
     for (int k = 0; k < half; k += 2) {
         const v2 ar_ = LD(w1r + k), ai_ = LD(w1i + k), br_ = LD(w2r + k), bi_ = LD(w2i + k);
@@ -210,7 +213,7 @@ void tv_ps_fft2(float *re, float *im, int m, int len, const float *w1r, const fl
 }
 
 // One radix-2 stage of cfft (half = len / 2 >= 2), twiddles w (k < half).
-void tv_ps_fft1(float *re, float *im, int m, int len, const float *wr_, const float *wi_) {
+static void tv_ps_fft1(float *re, float *im, int m, int len, const float *wr_, const float *wi_) {
     const int half = len / 2;
     for (int i = 0; i < m; i += len)
         for (int k = 0; k < half; k += 2) {
@@ -223,7 +226,7 @@ void tv_ps_fft1(float *re, float *im, int m, int len, const float *wr_, const fl
         }
 }
 
-void tv_ps_cmul(float *re, float *im, const float *rr, const float *ri, int n) {
+static void tv_ps_cmul(float *re, float *im, const float *rr, const float *ri, int n) {
     for (int k = 0; k < n; k += 2) {
         v2 a = LD(re + k), b = LD(im + k), c = LD(rr + k), d = LD(ri + k);
         v2 x = a * c - b * d, y = a * d + b * c;
@@ -232,11 +235,11 @@ void tv_ps_cmul(float *re, float *im, const float *rr, const float *ri, int n) {
     }
 }
 
-void tv_ps_mul(const float *a, const float *b, float *out, int n) {
+static void tv_ps_mul(const float *a, const float *b, float *out, int n) {
     for (int i = 0; i < n; i += 2) ST(out + i, LD(a + i) * LD(b + i));
 }
 
-void tv_ps_ola(float *ola, float *env, const float *seg, const float *window, const float *win2, int n) {
+static void tv_ps_ola(float *ola, float *env, const float *seg, const float *window, const float *win2, int n) {
     for (int i = 0; i < n; i += 2) {
         ST(ola + i, LD(ola + i) + LD(seg + i) * LD(window + i));
         ST(env + i, LD(env + i) + LD(win2 + i));
@@ -249,7 +252,7 @@ AI v2 vfloor_pos(v2 x) {
     return __builtin_mips_movt_c_lt_ps(x, r, r, r - V(1.0f));
 }
 
-void tv_ps_pulse_trig(const float *phase, const float *harm, const float *whole, int n, float *den, float *s_core, float *prod) {
+static void tv_ps_pulse_trig(const float *phase, const float *harm, const float *whole, int n, float *den, float *s_core, float *prod) {
     for (int j = 0; j < n; j += 2) {
         v2 ph = LD(phase + j), wh = LD(whole + j), s_half, c_half, sc, cc, s_top, c_top;
         v2 th = V(6.28318531f) * ph;
@@ -261,5 +264,94 @@ void tv_ps_pulse_trig(const float *phase, const float *harm, const float *whole,
         ST(s_core + j, sc);
         ST(prod + j, (LD(harm + j) - wh) * c_top);
     }
+}
+
+// ---------------------------------------------------------------- the hooks
+// tv.c: quantize, LayerNorm and the depthwise conv check paired single per call (the vocoder once).
+int kern_f_quantize(const float *x, int n, float inv, int8_t *q) {
+    if (!tv_paired_single()) return 0;
+    int i = 0;
+    if ((uintptr_t)x & 7) q[0] = tv_quant(x[0], inv), i = 1;
+    tv_ps_quantize(x + i, (n - i) & ~1, inv, q + i);
+    return i + ((n - i) & ~1);
+}
+
+int kern_f_layer_norm(const float *x, int T, int C, const float *w, const float *b, float qinv, float *y, int8_t *q) {
+    if (!tv_paired_single() || C % 2 || (((uintptr_t)x | (uintptr_t)w | (uintptr_t)b | (uintptr_t)y) & 7)) return 0;
+    int t = 0;
+    for (; t + 4 <= T; t += 4) tv_ps_layer_norm4(x + (size_t)t * C, C, w, b, qinv, q ? NULL : y + (size_t)t * C, q ? q + (size_t)t * C : NULL);
+    return t;
+}
+
+int kern_f_dw_row(const float *x, int C, const float *wt, const float *bias, float inv, int8_t *q) {
+    if (!tv_paired_single() || C % 2 || TV_KERNEL / 2 != 3 || ((uintptr_t)bias & 7)) return 0;
+    tv_ps_dw_row(x, C, TV_KERNEL, wt, bias, inv, q);
+    return 1;
+}
+
+int kern_f_rotary(float *z, const float *cs, const float *sn, int n) { (void)z; (void)cs; (void)sn; (void)n; return 0; }
+
+void kern_dsp_begin(void) { dsp_ps = tv_paired_single(); }
+int kern_dsp_phase_ok(const float *ph, int n) { return dsp_ps && tv_ps_small(ph, n); }
+int kern_dsp_fft_first2(float *re, float *im, int m, const float *tw_re, const float *tw_im, float sign) {
+    (void)re; (void)im; (void)m; (void)tw_re; (void)tw_im; (void)sign;
+    return 0;
+}
+// st_re/st_imc hold tw_re[k * step] and -tw_im[k * step] exactly; a lone last stage (2 len > m).
+int kern_dsp_fft_stage(float *re, float *im, int m, int len, const float *wr, const float *wi) {
+    if (!dsp_ps || 2 * len <= m || len / 2 < 2) return 0;
+    tv_ps_fft1(re, im, m, len, wr, wi);
+    return 1;
+}
+int kern_dsp_fft_stage2(float *re, float *im, int m, int len, const float *w1r, const float *w1i, const float *w2r,
+                        const float *w2i) {
+    if (!dsp_ps || len / 2 < 4) return 0;
+    tv_ps_fft2(re, im, m, len, w1r, w1i, w2r, w2i);
+    return 1;
+}
+int kern_dsp_rfft_split(const float *x, int m, float *zr, float *zi) { (void)x; (void)m; (void)zr; (void)zi; return 0; }
+int kern_dsp_rfft_bins(const float *zr, const float *zi, const float *rw_re, const float *rw_im, int m, float *re,
+                       float *im) {
+    (void)zr; (void)zi; (void)rw_re; (void)rw_im; (void)m; (void)re; (void)im;
+    return 0;
+}
+int kern_dsp_irfft_bins(const float *re, const float *im, const float *rw_re, const float *rw_im, int m, float *zr,
+                        float *zi) {
+    (void)re; (void)im; (void)rw_re; (void)rw_im; (void)m; (void)zr; (void)zi;
+    return 0;
+}
+int kern_dsp_irfft_join(const float *zr, const float *zi, int m, float inv, float *x) {
+    (void)zr; (void)zi; (void)m; (void)inv; (void)x;
+    return 0;
+}
+int kern_dsp_pulse_step(void) { return dsp_ps ? 2 : 0; }
+void kern_dsp_pulse_freq(float k0, float dk, int i0, int n, float *freq, float *inc) { tv_ps_pulse_freq(k0, dk, i0, n, freq, inc); }
+void kern_dsp_pulse_trig(const float *phase, const float *harm, const float *whole, int n, float *den, float *s_core,
+                         float *prod) {
+    tv_ps_pulse_trig(phase, harm, whole, n, den, s_core, prod);
+}
+int kern_dsp_bins(int bins) { return dsp_ps ? (bins - 1) & ~1 : 0; }
+void kern_dsp_response_h(const float *ar, const float *ai, const float *cr, const float *ci, float g, int n, float *rr,
+                         float *ri) {
+    tv_ps_response_h(ar, ai, cr, ci, g, n, rr, ri);
+}
+void kern_dsp_response_n(const float *ar, const float *ph_cos, const float *ph_sin, float g, int n, float *rr, float *ri) {
+    tv_ps_response_n(ar, ph_cos, ph_sin, g, n, rr, ri);
+}
+void kern_dsp_phase(const float *ai, int n, float *ph_sin, float *ph_cos) { tv_ps_phase(ai, n, ph_sin, ph_cos); }
+int kern_dsp_mul(const float *a, const float *b, float *out, int n) {
+    if (!dsp_ps) return 0;
+    tv_ps_mul(a, b, out, n & ~1);
+    return n & ~1;
+}
+int kern_dsp_cmul(float *re, float *im, const float *rr, const float *ri, int n) {
+    if (!dsp_ps) return 0;
+    tv_ps_cmul(re, im, rr, ri, n & ~1);
+    return n & ~1;
+}
+int kern_dsp_ola(float *ola, float *env, const float *seg, const float *window, const float *win2, int n) {
+    if (!dsp_ps) return 0;
+    tv_ps_ola(ola, env, seg, window, win2, n & ~1);
+    return n & ~1;
 }
 #endif
