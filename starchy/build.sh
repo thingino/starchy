@@ -3,7 +3,9 @@
 #
 #   starchy/build.sh host OUT          x86 and the like: gcc, engine/tv_kernels_t31.c in plain C
 #   TC=/path/to/toolchain/bin starchy/build.sh t31 OUT      Ingenic T31: MXU2 kernels, stripped
-#   TC=/path/to/toolchain/bin starchy/build.sh mips OUT     any Ingenic (T21/T23 have no MXU2): plain C
+#   TC=/path/to/toolchain/bin starchy/build.sh mips OUT     T21/T23 (no MXU2), and T40/T41/A1 with the
+#                                                          XBurst2 toolchain (an XBurst1 binary runs there with
+#                                                          every float instruction emulated by the kernel)
 #
 # Camera builds link dynamically against the system uClibc (libc.so.0 only: uClibc has libm and
 # pthreads in libc); STATIC=1 links statically.

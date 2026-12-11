@@ -43,25 +43,30 @@ speaks; at `nice -n -10` it gains nothing.
 
 | SoC | CPU | SIMD | Build | Status |
 |---|---|---|---|---|
-| T31X | XBurst1 | MXU2 | `t31` | Tested: about 6x faster than real time while the camera streams video |
-| T31N, T31A, T31L | XBurst1 | MXU2 (T31L: after its licence key) | `t31` | Should work, untested |
-| T30X | XBurst1 | MXU2 | `t31` | Tested: 3.4x faster than real time while streaming, same audio as the T31 |
-| T20X | XBurst1 | MXU2 | `t31` | Tested: 3.7x faster than real time while streaming; on a 7.4 kernel the FPU rounds multiply-adds twice, so the audio differs from 3.10 kernels in the last bits |
-| T10L | XBurst1 | MXU2 | `t31` | Tested: 2.6x faster than real time while streaming, same audio as the T31. Its MXU2 converts floats and integers wrongly in one lane; starchy tests for that at start and redoes that lane |
+| T10 | XBurst1 | MXU2 | `t31` | Tested: 2.6x faster than real time while streaming, same audio as the T31. Its MXU2 converts floats and integers wrongly in one lane; starchy tests for that at start and redoes that lane |
+| T20 | XBurst1 | MXU2 | `t31` | Tested: 3.7x faster than real time while streaming, same audio as the T31 |
+| T21 | XBurst1 | paired-single FPU (no MXU2) | `mips` | Tested: 0.99x real time in CPU time (864 MHz), same audio as the T23, so speech starts after a few seconds |
+| T23 | XBurst1 | paired-single FPU | `mips` | Tested: 0.72x real time in CPU time while streaming, so speech starts after a short wait |
+| T30 | XBurst1 | MXU2 | `t31` | Tested: 3.4x faster than real time while streaming, same audio as the T31 |
+| T31 | XBurst1 | MXU2 | `t31` | Tested: about 6x faster than real time while the camera streams video |
 | T32 | XBurst1 | MXU2 | `t31` | Should work, untested |
-| T23N | XBurst1 | paired-single FPU | `mips` | Tested: 0.72x real time in CPU time while streaming, so speech starts after a short wait |
-| T21N | XBurst1 | paired-single FPU (no MXU2) | `mips` | Tested: 0.99x real time in CPU time (864 MHz), same audio as the T23, so speech starts after a few seconds |
-| T40, T41, A1 | XBurst2 | MXU3 | `mips` | Plain C for now, untested; MXU3 kernels later |
+| T40 | XBurst2 | MXU3 | `mips` (XBurst2 toolchain) | Tested: 2x faster than real time in plain C (video not running); MXU3 kernels later |
+| T41 | XBurst2 | MXU3 | `mips` (XBurst2 toolchain) | Tested: 1.6x faster than real time in plain C while streaming; MXU3 kernels later |
+| A1 | XBurst2 | MXU3 | `mips` (XBurst2 toolchain) | Should work, untested |
 
-The `t31` build must not run on a T21 or T23: its first MXU2 instruction kills the process.
+The `t31` build must not run on a T21, T23 or XBurst2: its first MXU2 instruction kills the process.
 
 ## Building
 
 ```sh
 starchy/build.sh host out/starchy                                       # this machine, plain C
 TC=/path/to/mipsel-thingino-linux-uclibc_sdk-buildroot/bin starchy/build.sh t31 out/starchy    # MXU2
-TC=/path/to/mipsel-thingino-linux-uclibc_sdk-buildroot/bin starchy/build.sh mips out/starchy   # no MXU2
+TC=/path/to/mipsel-thingino-linux-uclibc_sdk-buildroot/bin starchy/build.sh mips out/starchy   # T21, T23
+TC=/path/to/xburst2-toolchain/bin starchy/build.sh mips out/starchy                              # T40, T41, A1
 ```
+
+Use thingino's XBurst1 toolchain for `t31` and the T21/T23 `mips` build, and its XBurst2 toolchain
+for T40, T41 and A1: an XBurst1 binary runs on XBurst2 only with every float instruction emulated.
 
 The model and phonemizer files are exported from micro-voca; see "Exporting the model" in
 [AGENTS.md](AGENTS.md), which also documents the engine, the numerics, the T31 kernels and how
