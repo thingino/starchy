@@ -50,9 +50,9 @@ speaks; at `nice -n -10` it gains nothing.
 | T30 | XBurst1 | MXU2 | `t31` | Tested: 3.4x faster than real time while streaming, same audio as the T31 |
 | T31 | XBurst1 | MXU2 | `t31` | Tested: about 6x faster than real time while the camera streams video |
 | T32 | XBurst1 | MXU2 | `t31` | Should work, untested |
-| T40 | XBurst2 | MXU3 | `mips` (XBurst2 toolchain) | Tested: 2x faster than real time in plain C (video not running); MXU3 kernels later |
-| T41 | XBurst2 | MXU3 | `mips` (XBurst2 toolchain) | Tested: 1.6x faster than real time in plain C while streaming; MXU3 kernels later |
-| A1 | XBurst2 | MXU3 | `mips` (XBurst2 toolchain) | Should work, untested |
+| T40 | XBurst2 | MXU3 | `xburst2` | Tested: 4.2x faster than real time (video not running) |
+| T41 | XBurst2 | MXU3 | `xburst2` | Tested: 3.8x faster than real time while streaming |
+| A1 | XBurst2 | MXU3 | `xburst2` | Should work, untested |
 
 The `t31` build must not run on a T21, T23 or XBurst2: its first MXU2 instruction kills the process.
 
@@ -62,11 +62,13 @@ The `t31` build must not run on a T21, T23 or XBurst2: its first MXU2 instructio
 starchy/build.sh host out/starchy                                       # this machine, plain C
 TC=/path/to/mipsel-thingino-linux-uclibc_sdk-buildroot/bin starchy/build.sh t31 out/starchy    # MXU2
 TC=/path/to/mipsel-thingino-linux-uclibc_sdk-buildroot/bin starchy/build.sh mips out/starchy   # T21, T23
-TC=/path/to/xburst2-toolchain/bin starchy/build.sh mips out/starchy                              # T40, T41, A1
+TC=/path/to/xburst2-toolchain/bin starchy/build.sh xburst2 out/starchy                           # T40, T41, A1
 ```
 
 Use thingino's XBurst1 toolchain for `t31` and the T21/T23 `mips` build, and its XBurst2 toolchain
 for T40, T41 and A1: an XBurst1 binary runs on XBurst2 only with every float instruction emulated.
+The `xburst2` build needs a GCC with MXU3 support (`-mmxu3`); with an XBurst2 GCC without it,
+`starchy/build.sh mips` gives the plain C build (about 2x slower, same audio).
 
 The model and phonemizer files are exported from micro-voca; see "Exporting the model" in
 [AGENTS.md](AGENTS.md), which also documents the engine, the numerics, the T31 kernels and how

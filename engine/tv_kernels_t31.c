@@ -1031,8 +1031,13 @@ typedef struct {
     int T, heads, hd, G;            // G groups allocated per head
     int8_t *kp, *vp;                // MXU2 layout (above)
     int8_t *kr, *vr;                // plain C: [head][position][dim]
-    int32_t *sc;                    // plain C: scores of a call's queries [ATT_TILE][T]
+    int32_t *sc;                    // plain C: scores of a call's queries [ATT_TILE][T] (MXU3: [ATT_TILE][U])
     uint8_t kmax[TV_HEADS * TV_HEAD_DIM_MAX];   // largest |key| per head and dim over the positions put so far
+    // MXU3 (head_dim 32), positions padded to U (a multiple of 64, zeros past T):
+    int8_t *k3;                     // keys [head][U/16][8][16 positions][4 dims]
+    int8_t *v3;                     // values [head][U/4][2][16 dims][4 positions]
+    uint8_t *wb;                    // weights of a call's queries [ATT_TILE][U]
+    int U;
 } t31_attn;
 
 static void *attn_create(int T, int heads, int head_dim) {
@@ -1056,11 +1061,26 @@ static void *attn_create(int T, int heads, int head_dim) {
     a->sc = tv_alloc((size_t)ATT_TILE * T * sizeof(int32_t));
     a->kp = a->vp = NULL;
 #endif
+#ifdef TV_MXU3
+    a->k3 = a->v3 = NULL; a->wb = NULL;
+    if (head_dim == 32) {
+        a->U = (T + 63) & ~63;
+        size_t sz = (size_t)heads * a->U * head_dim;
+        a->k3 = tv_alloc(sz); a->v3 = tv_alloc(sz);
+        memset(a->k3, 0, sz); memset(a->v3, 0, sz);
+        a->wb = tv_alloc((size_t)ATT_TILE * a->U);
+        tv_free(a->sc);
+        a->sc = tv_alloc((size_t)ATT_TILE * a->U * sizeof(int32_t));
+    }
+#endif
     return a;
 }
 
 static void attn_destroy(void *p) {
     t31_attn *a = p;
+#ifdef TV_MXU3
+    tv_free(a->k3); tv_free(a->v3); tv_free(a->wb);
+#endif
     tv_free(a->kp); tv_free(a->vp); tv_free(a->kr); tv_free(a->vr); tv_free(a->sc); tv_free(a);
 }
 
@@ -1073,6 +1093,17 @@ static void attn_put_kv(void *p, int t, const int8_t *k, const int8_t *v) {
         memcpy(a->kr + ((size_t)h * a->T + t) * hd, k + h * hd, hd);
         memcpy(a->vr + ((size_t)h * a->T + t) * hd, v + h * hd, hd);
     }
+#ifdef TV_MXU3
+    if (a->k3)
+        for (int h = 0; h < a->heads; h++) {
+            int8_t *kb = a->k3 + (size_t)h * a->U * 32 + (size_t)(t / 16) * 512 + (t % 16) * 4;
+            int8_t *vb = a->v3 + (size_t)h * a->U * 32 + (size_t)(t / 4) * 128 + t % 4;
+            for (int d = 0; d < 32; d++) {
+                kb[(d / 4) * 64 + d % 4] = k[h * 32 + d];
+                vb[(d / 16) * 64 + (d % 16) * 4] = v[h * 32 + d];
+            }
+        }
+#endif
     return;
 #endif
     for (int h = 0; h < a->heads; h++) {
@@ -1124,6 +1155,83 @@ static void attn_head_c(const t31_attn *a, int h, const int8_t *q, int q_stride,
 // they spill the 16 KB L1 and the 64 KB L2) and are converted to float a tile of positions at a
 // time, each tile used by all the call's queries while it is in L1.
 #define ATT_PT 32                   // positions per tile: 4 KB of floats at head_dim 32
+
+#ifdef TV_MXU3
+// MXU3 attention for head_dim 32, all in exact integers like the plain path below: scores with
+// sr1macssb (16 positions x 4 dims per key vector, a query word broadcast), then the weighted sums
+// over every position with sr1macsub (16 dims x 4 positions per value vector, 4 unsigned weights
+// broadcast), zero weights included: denser than the plain path's list and still the same sums.
+static __attribute__((noinline)) void att_scores_mxu3(const int8_t *kb, const int8_t *q0, const int8_t *q1, const int8_t *q2,
+                                                      const int8_t *q3, int32_t *o, int stride) {
+    v16i32 c0 = _mx512_sumz(0), c1 = _mx512_sumz(0), c2 = _mx512_sumz(0), c3 = _mx512_sumz(0);
+    const v64i8 a0 = *(const v64i8 *)q0, a1 = *(const v64i8 *)q1, a2 = *(const v64i8 *)q2, a3 = *(const v64i8 *)q3;
+#define ATT3_S(j) do { const v64i8 k_ = *(const v64i8 *)(kb + (j) * 64); \
+    c0 = _mx512_sr1macssb(c0, 0, k_, a0, j); c1 = _mx512_sr1macssb(c1, 0, k_, a1, j); \
+    c2 = _mx512_sr1macssb(c2, 0, k_, a2, j); c3 = _mx512_sr1macssb(c3, 0, k_, a3, j); } while (0)
+    ATT3_S(0); ATT3_S(1); ATT3_S(2); ATT3_S(3); ATT3_S(4); ATT3_S(5); ATT3_S(6); ATT3_S(7);
+#undef ATT3_S
+    *(v16i32 *)o = c0; *(v16i32 *)(o + stride) = c1; *(v16i32 *)(o + 2 * stride) = c2; *(v16i32 *)(o + 3 * stride) = c3;
+}
+
+static __attribute__((noinline)) void att_wsum_mxu3(const int8_t *vh, int groups, const uint8_t *w0, const uint8_t *w1,
+                                                    int32_t *o0, int32_t *o1) {
+    v16i32 c0 = _mx512_sumz(0), c1 = _mx512_sumz(0), c2 = _mx512_sumz(0), c3 = _mx512_sumz(0);
+    for (int g0 = 0; g0 < groups; g0 += 16) {
+        const v64u8 a0 = *(const v64u8 *)(w0 + g0 * 4), a1 = *(const v64u8 *)(w1 + g0 * 4);
+        const int8_t *vg = vh + (size_t)g0 * 128;
+#define ATT3_W(j) do { const v64i8 v0_ = *(const v64i8 *)(vg + (j) * 128), v1_ = *(const v64i8 *)(vg + (j) * 128 + 64); \
+    c0 = _mx512_sr1macsub(c0, 0, v0_, a0, j); c1 = _mx512_sr1macsub(c1, 0, v1_, a0, j); \
+    c2 = _mx512_sr1macsub(c2, 0, v0_, a1, j); c3 = _mx512_sr1macsub(c3, 0, v1_, a1, j); } while (0)
+        ATT3_W(0); ATT3_W(1); ATT3_W(2); ATT3_W(3); ATT3_W(4); ATT3_W(5); ATT3_W(6); ATT3_W(7);
+        ATT3_W(8); ATT3_W(9); ATT3_W(10); ATT3_W(11); ATT3_W(12); ATT3_W(13); ATT3_W(14); ATT3_W(15);
+#undef ATT3_W
+    }
+    *(v16i32 *)o0 = c0; *(v16i32 *)(o0 + 16) = c1; *(v16i32 *)o1 = c2; *(v16i32 *)(o1 + 16) = c3;
+}
+
+static void attn_head_mxu3(const t31_attn *a, int h, const int8_t *q, int q_stride, int rows, const uint8_t *lut, int lim,
+                           int32_t *acc, int acc_stride, int32_t *sum) {
+    const int T = a->T, U = a->U, blocks = (T + 15) / 16;
+    const int8_t *kh = a->k3 + (size_t)h * U * 32, *vh = a->v3 + (size_t)h * U * 32;
+    int32_t *sc = a->sc;
+    uint8_t *wb = a->wb;
+    int8_t qb[ATT_TILE + 4][64] __attribute__((aligned(64)));
+    int32_t ob[2][32] __attribute__((aligned(64)));
+    const uint64_t tq = tv_prof_time();
+    for (int r = 0; r < rows + 3 && r < ATT_TILE + 4; r++) {
+        memcpy(qb[r], q + (size_t)(r < rows ? r : rows - 1) * q_stride + h * 32, 32);
+        memset(qb[r] + 32, 0, 32);
+    }
+    for (int r0 = 0; r0 < rows; r0 += 4) {
+        const int s = r0 + 4 <= rows ? r0 : rows - 4 >= 0 ? rows - 4 : 0;     // a group of 4 inside the call
+        const int8_t *q0 = qb[s], *q1 = qb[s + 1], *q2 = qb[s + 2], *q3 = qb[s + 3];
+        for (int b = 0; b < blocks; b++) att_scores_mxu3(kh + (size_t)b * 512, q0, q1, q2, q3, sc + (size_t)s * U + b * 16, U);
+    }
+    const uint64_t tp = tv_prof_time();
+    tv_prof[TV_P_ATTN_DOT] += tp - tq;
+    for (int r = 0; r < rows; r++) {
+        const int32_t *si = sc + (size_t)r * U;
+        uint8_t *wr = wb + (size_t)r * U;
+        int32_t m = INT32_MIN, total = 0;
+        for (int u = 0; u < T; u++) if (si[u] > m) m = si[u];
+        for (int u = 0; u < T; u++) {
+            const uint32_t gap = (uint32_t)(m - si[u]), ok = gap < (uint32_t)lim;
+            const int32_t w = lut[ok ? gap : 0] & -(int32_t)ok;
+            wr[u] = (uint8_t)w;
+            total += w;
+        }
+        memset(wr + T, 0, U - T);
+        sum[r] = total;
+    }
+    for (int r = 0; r < rows; r += 2) {
+        const int r1 = r + 1 < rows ? r + 1 : r;
+        att_wsum_mxu3(vh, U / 4, wb + (size_t)r * U, wb + (size_t)r1 * U, ob[0], ob[1]);
+        memcpy(acc + (size_t)r * acc_stride, ob[0], 32 * sizeof(int32_t));
+        if (r1 != r) memcpy(acc + (size_t)r1 * acc_stride, ob[1], 32 * sizeof(int32_t));
+    }
+    tv_prof[TV_P_ATTN_PV] += tv_prof_time() - tp;
+}
+#endif
 
 static void attn_head_plain(const t31_attn *a, int h, const int8_t *q, int q_stride, int rows, const uint8_t *lut, int lim,
                             int32_t *acc, int acc_stride, int32_t *sum) {
@@ -1545,6 +1653,10 @@ static void attn_run(void *p, const int8_t *q, int rows, const uint8_t *lut, int
 #ifdef TV_MXU2
             attn_head_c(a, h, qt, C, n, lut, lim, acc, hd, sum);
 #else
+#ifdef TV_MXU3
+            if (a->k3) attn_head_mxu3(a, h, qt, C, n, lut, lim, acc, hd, sum);
+            else
+#endif
             attn_head_plain(a, h, qt, C, n, lut, lim, acc, hd, sum);
             t0 = tv_prof_time();
 #endif
