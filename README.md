@@ -1,16 +1,22 @@
 # starchy
 
-Text to speech on an Ingenic camera, on the camera. A small neural voice
+Text to speech for small embedded Linux devices, on the device. A small neural voice
 ([micro-voca](https://huggingface.co/oddadmix/micro-voca-english), 2.3M parameters, 4-bit
 weights), a phonemizer that reads numbers, dates, times, money, IP addresses and unknown words,
-and one small C binary that streams 16 kHz PCM to the speaker as it speaks.
+and one small C binary that streams 16 kHz PCM to the speaker as it speaks. No network, no
+C++ runtime, libc and libm only.
+
+The engine is portable C; the SIMD and FPU tricks of a CPU sit in separate instruction-set files
+picked at build time, each giving the same audio as the portable build on that CPU. The first
+targets are the Ingenic camera SoCs that [thingino](https://github.com/themactep/thingino-firmware)
+runs on.
 
 ```sh
 starchy "Motion detected at the front door at 3:45 PM." | play -s -r 16000
 ```
 
-Runs about six times faster than real time on a T31 while the camera streams video, and needs
-about 2.5 MB of flash and 8-11 MB of RAM while speaking:
+On an Ingenic T31 camera it runs about six times faster than real time while the camera streams
+video, and needs about 2.5 MB of flash and 8-11 MB of RAM while speaking:
 
 | File | Size | On flash (squashfs, xz) |
 |---|---|---|
@@ -39,7 +45,9 @@ sentences where synthesis falls behind (never within one). Running starchy at a 
 (`nice -n -19`) makes it about 20% faster on a T23 but delays video frames by up to 0.36 s while it
 speaks; at `nice -n -10` it gains nothing.
 
-## Supported SoCs
+## Supported hardware
+
+Ingenic camera SoCs, measured on thingino cameras (5.5 s test sentence):
 
 | SoC | CPU | SIMD | Build | Status |
 |---|---|---|---|---|
@@ -56,10 +64,15 @@ speaks; at `nice -n -10` it gains nothing.
 
 The `t31` build must not run on a T21, T23 or XBurst2: its first MXU2 instruction kills the process.
 
+Other CPUs (ARM SoCs such as SigmaStar and Novatek, anything with a C compiler) run the portable
+build; adding SIMD for one is a new instruction-set file and build target (see "Kernel backends" in
+[AGENTS.md](AGENTS.md)).
+
 ## Building
 
 ```sh
-starchy/build.sh host out/starchy                                       # this machine, plain C
+starchy/build.sh host out/starchy                                       # this machine, portable C
+CC=arm-linux-gnueabihf-gcc starchy/build.sh host out/starchy            # any other CPU, portable C
 TC=/path/to/mipsel-thingino-linux-uclibc_sdk-buildroot/bin starchy/build.sh t31 out/starchy    # MXU2
 TC=/path/to/mipsel-thingino-linux-uclibc_sdk-buildroot/bin starchy/build.sh mips out/starchy   # T21, T23
 TC=/path/to/xburst2-toolchain/bin starchy/build.sh xburst2 out/starchy                           # T40, T41, A1
@@ -71,15 +84,15 @@ The `xburst2` build needs a GCC with MXU3 support (`-mmxu3`); with an XBurst2 GC
 `starchy/build.sh mips` gives the plain C build (about 2x slower, same audio).
 
 The model and phonemizer files are exported from micro-voca; see "Exporting the model" in
-[AGENTS.md](AGENTS.md), which also documents the engine, the numerics, the T31 kernels and how
-changes are validated.
+[AGENTS.md](AGENTS.md), which also documents the engine, the numerics, the instruction-set
+backends and how changes are validated.
 
 ## Training better voices
 
 The engine reads layer sizes and the voice count from the model file, so a smaller or better
 model trained with [tiny-voca](https://github.com/n4ze3m/tiny-voca) drops in without a rebuild.
 Smaller models (a single-voice student, quantization-aware training) are the next step for
-flash-constrained cameras and for real time on SoCs without SIMD: see [docs/TRAINING.md](docs/TRAINING.md).
+flash-constrained devices and for real time on SoCs without SIMD: see [docs/TRAINING.md](docs/TRAINING.md).
 
 ## License
 

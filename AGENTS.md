@@ -4,11 +4,12 @@ Technical notes for working on starchy. The user-facing guide is [README.md](REA
 
 ## What this is
 
-A small neural text-to-speech for Ingenic camera SoCs running thingino (uClibc, static binaries,
-a few MB of flash): the dizione phonemizer, a tiny-voca/micro-voca engine with int8 weights and
-activations, and the `starchy` command that streams PCM to the camera's speaker. All C (C11 with
-GNU extensions, libc and libm only). Target today: the T31 (XBurst1, MXU2); the engine also runs
-on any host in plain C.
+A small neural text-to-speech for embedded Linux devices (a few MB of flash, uClibc is fine):
+the dizione phonemizer, a tiny-voca/micro-voca engine with int8 weights and activations, and the
+`starchy` command that streams PCM to the device's speaker. All C (C11 with GNU extensions, libc
+and libm only). The engine is portable; per-CPU SIMD lives in `engine/kernels/`. First targets:
+the Ingenic camera SoCs thingino runs on (XBurst1 with MXU2 or paired single, XBurst2 with MXU3);
+anything else runs the portable build.
 
 The engine started as [ngxson/tiny-voca-esp32s3](https://github.com/ngxson/tiny-voca-esp32s3)
 (ESP32-S3; its PIE kernels, firmware and board code are not carried here). The phonemizer is a C
