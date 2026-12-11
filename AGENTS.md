@@ -133,7 +133,7 @@ Checks: `-DTV_KERNEL_CHECK` repeats every matmul and attention head in scalar co
 `tvhost ... --bench` times the production path, `--profile` adds the breakdown; the output WAV
 of a build must have the md5 of the previous build's for the same input.
 
-## Plain C (T21, T23, XBurst2 for now: `tv_kernels_t31.c` without `TV_MXU2`)
+## Plain C (T21, T23: `tv_kernels_t31.c` without `TV_MXU2`)
 
 The T21 and T23 have no MXU at all (checked on the silicon: MXU1 and MXU2 instructions raise
 Reserved Instruction even with Status.CU2 set; Config1.C2 = 0), but their FPU runs **paired
@@ -186,6 +186,42 @@ paired-single vocoder, quantize, LayerNorm and depthwise conv (0.72x real time).
 sentences now synthesize faster than real time on both. Wall-clock real time while the camera
 streams needs about 4.2 s CPU on the T23N; a T21N has no margin left, and more needs a smaller
 model (docs/TRAINING.md).
+
+## XBurst2 (T40, T41, A1: `starchy/build.sh xburst2`, `-mmxu3 -DTV_MXU3`)
+
+The plain C backend plus MXU3 for the integer work; needs an XBurst2 GCC with MXU3 support.
+Same output as the plain C build (`starchy/build.sh mips` with the XBurst2 toolchain) on the same
+CPU. XBurst2's FPU runs multiply-adds unfused in this mode (FP64, NaN-2008), so its output differs
+from XBurst1 in the last bits.
+
+- **Matmul:** `sr1macssb` adds to each of 16 int32 lanes the 4 products of that lane's weight word
+  with an input word broadcast from the second operand (`n`). Weights [N/16][K/4][16][4], 4 input
+  rows per weight load, one sum register (VSR, 4 exist) each; exact int32 into `epi_tile`.
+- **Attention (head_dim 32):** scores with `sr1macssb` (keys [U/16][8][16 positions][4 dims]),
+  weighted sums dense over all positions with `sr1macsub` (values [U/4][2][16 dims][4 positions],
+  unsigned weights broadcast), zero weights included. Exact integers like the plain path.
+- **Rules:** build with `-fno-tree-vectorize -fno-tree-slp-vectorize`: with `-mmxu3` GCC turns float
+  loops into MXU3 code, whose fused multiply-adds change the bits. A T40's CPU 1 has no MXU3 (its
+  4.4 kernel still lists it in /proc/cpuinfo): `tv_kernels_init` pins the process to CPU 0 when the
+  device tree says `ingenic,t40`; pinning on a T41 costs attention a third of its speed (CPU 0
+  shares the video pipeline). Clear MCSR first (`ctcmxu(31, 0)`): a new process inherits stale bits.
+  Only instructions common to MXU3.0 (T40) and 3.1 (T41, A1) are used.
+- vec_s2 (5.47 s of audio): T41 streaming 3.08 s plain -> 1.45 s; T40 2.98 -> 1.30 s. Profile on
+  the T41 after: matmul ~30%, vocoder ~30%, attention pass 2 (the scalar weight loop) ~19%.
+
+TODO (XBurst2):
+- **Vocoder on MXU3** (exp/sincos per bin and per sample, FFT stages, complex multiply, window and
+  overlap-add: the loops `tv_dsp_ps.c` does in paired single on the T21/T23, ~30% of the time now).
+  To stay exact against the FPU, every multiply-add of the scalar code that GCC compiles to
+  `madd.s` (unfused on XBurst2) must be `fmulw` then `faddw`/`fsubw` on MXU3, never a fused MXU3
+  multiply-add; check against the plain build with the six test vectors' md5. The magic-number
+  rounding (`rint_inline`) and the quadrant/exponent bit tricks carry over as integer lane ops.
+  512-bit vectors are 16 floats: the 257/129-bin loops need a scalar tail.
+- **Attention weight loop:** the per-query max and `lut` lookup over all positions is scalar now
+  (~19%); MXU3 has lane max and byte table lookups to try.
+- **Toolchain:** the 12-09 MXU3 GCC spills the VSR accumulators to memory every loop iteration
+  (fixed later in the toolchain work); rebuild with the current one and re-measure the matmul.
+- **A1:** untested (RAM boot only on the bench).
 
 ## Phonemizer (`dizione_c/`)
 
