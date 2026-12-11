@@ -1,3 +1,5 @@
+<p align="center"><img src="docs/starchy.webp" alt="starchy" width="280"></p>
+
 # starchy
 
 Text to speech for small embedded Linux devices, on the device. A small neural voice
