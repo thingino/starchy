@@ -1,3 +1,6 @@
+#ifdef TV_MXU3
+#define _GNU_SOURCE                 // sched_setaffinity
+#endif
 // Ingenic T31 backend: single core, int32 accumulation, optional MXU2 (-mmxu2 -DTV_MXU2).
 // Results equal tv_kernels_ref.c whenever the reference reports no QACC saturation:
 // without saturation the per-chunk preload cancels and the sum is the same.
@@ -57,8 +60,31 @@ static TV_KERNEL_FN unsigned cvt_test(void) {
 }
 #endif
 
+#ifdef TV_MXU3
+#include <mxu3.h>
+#include <sched.h>
+#endif
+
 void tv_kernels_init(void) {
     tv_attn_fast = &attn_ops;
+#ifdef TV_MXU3
+    // A T40's second core has no MXU3: its first MXU3 instruction traps, and on some kernels hangs
+    // the board, while /proc/cpuinfo still lists the unit on both cores. On a T40 keep this
+    // process, and the threads it creates later, on CPU 0 (the T41 and A1 have it on both).
+    // Then clear the MXU3 control register, which a new process inherits with stale bits.
+    char dt[256] = {0};
+    FILE *f = fopen("/proc/device-tree/compatible", "rb");
+    size_t n = f ? fread(dt, 1, sizeof dt - 1, f) : 0;
+    if (f) fclose(f);
+    for (size_t i = 0; i < n; i++) if (!dt[i]) dt[i] = ' ';
+    if (strstr(dt, "ingenic,t40") || strstr(dt, "ingenic,shark")) {
+        cpu_set_t cpus;
+        CPU_ZERO(&cpus);
+        CPU_SET(0, &cpus);
+        sched_setaffinity(0, sizeof cpus, &cpus);
+    }
+    _mx512_ctcmxu(31, 0);
+#endif
 #ifdef TV_MXU2
     tv_cvt_bad = cvt_test();
 #endif
@@ -76,11 +102,13 @@ typedef struct {
     int run;            // 16-byte steps an int16 lane can accumulate without overflow, 0 = none
     int nib;            // plain C: all weights in [-7, 7], stored + 8 (see mm_mix)
     int32_t *wsum;      // plain C, nib: sum of each output's weights [N4]
+    int mxu3;           // XBurst2 MXU3: w is [N16/16][K/4][16][4] (16 outputs x 4 k per 64-byte vector)
 } t31_linear;
 
 int tv_linear_prepare(tv_linear *L) {
     int N4 = (L->N + 3) & ~3, K = L->K;
     t31_linear *B = tv_alloc(sizeof *B);
+    B->mxu3 = 0;
     int8_t *w = tv_alloc((size_t)N4 * K);
     memset(w, 0, (size_t)N4 * K);
     for (int n = 0; n < L->N; n++) {
@@ -116,6 +144,20 @@ int tv_linear_prepare(tv_linear *L) {
     tv_free(w);
     B->w = wi;
 #else
+#ifdef TV_MXU3
+    if (K % 64 == 0) {
+        const int N16 = (L->N + 15) & ~15;
+        int8_t *w3 = tv_alloc((size_t)N16 * K);
+        memset(w3, 0, (size_t)N16 * K);
+        for (int n = 0; n < L->N; n++)
+            for (int k = 0; k < K; k++) w3[((size_t)(n / 16) * (K / 4) + k / 4) * 64 + (n % 16) * 4 + k % 4] = w[(size_t)n * K + k];
+        tv_free(w);
+        B->w = w3;
+        B->mxu3 = 1;
+        L->backend = B;
+        return 0;
+    }
+#endif
     if (K > 1024) return -1;        // the float sums below are exact only up to K = 1024
     if (g_ps && K % 8 == 0) {       // paired single: row-major [N4][K], converted to float a block at a time
         B->w = w;
@@ -857,7 +899,56 @@ static long linear_run_ps(const tv_linear *L, const int8_t *x, int T, void *out,
     return 0;
 }
 
+#ifdef TV_MXU3
+// MXU3 matmul (XBurst2): sr1macssb adds, to each of 16 int32 lanes, the 4 products of that lane's
+// 4 weight bytes with 4 input bytes broadcast from word j of the input vector. Exact integer sums
+// as in the plain path, and the same epilogue, so the output is the same. 4 input rows share each
+// weight load, one sum register each.
+#define MXU3_FN __attribute__((noinline))
+static MXU3_FN void mm_mxu3_block(const int8_t *wb, const int8_t *x0, const int8_t *x1, const int8_t *x2, const int8_t *x3,
+                                  int K, int32_t *acc) {
+    v16i32 c0 = _mx512_sumz(0), c1 = _mx512_sumz(0), c2 = _mx512_sumz(0), c3 = _mx512_sumz(0);
+    for (int k0 = 0; k0 < K; k0 += 64) {
+        const v64i8 a0 = *(const v64i8 *)(x0 + k0), a1 = *(const v64i8 *)(x1 + k0);
+        const v64i8 a2 = *(const v64i8 *)(x2 + k0), a3 = *(const v64i8 *)(x3 + k0);
+        const int8_t *wk = wb + (size_t)(k0 / 4) * 64;
+#define MXU3_MAC(j) do { const v64i8 w_ = *(const v64i8 *)(wk + (j) * 64); \
+        c0 = _mx512_sr1macssb(c0, 0, w_, a0, j); c1 = _mx512_sr1macssb(c1, 0, w_, a1, j); \
+        c2 = _mx512_sr1macssb(c2, 0, w_, a2, j); c3 = _mx512_sr1macssb(c3, 0, w_, a3, j); } while (0)
+        MXU3_MAC(0); MXU3_MAC(1); MXU3_MAC(2); MXU3_MAC(3); MXU3_MAC(4); MXU3_MAC(5); MXU3_MAC(6); MXU3_MAC(7);
+        MXU3_MAC(8); MXU3_MAC(9); MXU3_MAC(10); MXU3_MAC(11); MXU3_MAC(12); MXU3_MAC(13); MXU3_MAC(14); MXU3_MAC(15);
+#undef MXU3_MAC
+    }
+    *(v16i32 *)acc = c0; *(v16i32 *)(acc + 16) = c1; *(v16i32 *)(acc + 32) = c2; *(v16i32 *)(acc + 48) = c3;
+}
+
+static long linear_run_mxu3(const tv_linear *L, const int8_t *x, int T, void *out, const tv_epilogue *e) {
+    const t31_linear *B = L->backend;
+    const int K = L->K, N = L->N;
+    int32_t acc[64] __attribute__((aligned(64)));
+    float v[32];
+    for (int t0 = 0; t0 < T; t0 += 4) {
+        const int rows = T - t0 < 4 ? T - t0 : 4;
+        const int8_t *xr[4];
+        for (int r = 0; r < 4; r++) xr[r] = x + (size_t)(t0 + (r < rows ? r : rows - 1)) * K;
+        for (int n0 = 0; n0 < N; n0 += 16) {
+            mm_mxu3_block(B->w + (size_t)(n0 / 16) * K * 16, xr[0], xr[1], xr[2], xr[3], K, acc);
+            for (int h = 0; h < 16 && n0 + h < N; h += 8) {
+                const int cols = N - n0 - h < 8 ? N - n0 - h : 8;
+                for (int r = 0; r < rows; r++)
+                    for (int j = 0; j < cols; j++) v[r * 8 + j] = (float)acc[r * 16 + h + j];
+                epi_tile(e, out, (size_t)t0 * N + n0 + h, N, v, B->scale + n0 + h, L->bias + n0 + h, rows, cols);
+            }
+        }
+    }
+    return 0;
+}
+#endif
+
 long tv_linear_run(const tv_linear *L, const int8_t *x, int T, void *out, const tv_epilogue *e) {
+#ifdef TV_MXU3
+    if (((const t31_linear *)L->backend)->mxu3) return linear_run_mxu3(L, x, T, out, e);
+#endif
     if (g_ps && L->K % 8 == 0) return linear_run_ps(L, x, T, out, e);
     const t31_linear *B = L->backend;
     const int K = L->K, N = L->N, N4 = (N + 3) & ~3, nib = B->nib;

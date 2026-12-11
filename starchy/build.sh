@@ -6,6 +6,8 @@
 #   TC=/path/to/toolchain/bin starchy/build.sh mips OUT     T21/T23 (no MXU2), and T40/T41/A1 with the
 #                                                          XBurst2 toolchain (an XBurst1 binary runs there with
 #                                                          every float instruction emulated by the kernel)
+#   TC=/path/to/toolchain/bin starchy/build.sh xburst2 OUT  T40/T41/A1 with MXU3: needs an XBurst2 GCC with
+#                                                          MXU3 support (-mmxu3, <mxu3.h>)
 #
 # Camera builds link dynamically against the system uClibc (libc.so.0 only: uClibc has libm and
 # pthreads in libc); STATIC=1 links statically.
@@ -19,13 +21,16 @@
 # starchy/tests/gate.sh).
 set -e
 target=$1 out=$2
-[ -n "$out" ] || { echo "usage: starchy/build.sh host|t31 OUT"; exit 2; }
+[ -n "$out" ] || { echo "usage: starchy/build.sh host|t31|mips|xburst2 OUT"; exit 2; }
 OPT=${OPT:--Os}
 size="-flto -fno-asynchronous-unwind-tables -fmerge-all-constants -fno-ident"
 case $target in
 host) cc=${CC:-gcc}; engine_flags=""; link="" ;;
 t31) cc=$TC/mipsel-linux-gcc; engine_flags="-mmxu2 -DTV_MXU2"; link="" ;;
 mips) cc=$TC/mipsel-linux-gcc; engine_flags="-funroll-loops -DTV_DSP_PS"; link="" ;;   # -10% on a T23, same output (-fno-math-errno is not: sqrt.s != uClibc sqrtf)
+# MXU3 matmul; GCC's MXU3 auto-vectorization of the float loops changes their rounding (fused
+# multiply-adds), so it is off: the same output as the mips build on the same CPU.
+xburst2) cc=$TC/mipsel-linux-gcc; engine_flags="-funroll-loops -mmxu3 -DTV_MXU3 -fno-tree-vectorize -fno-tree-slp-vectorize"; link="" ;;
 *) echo "unknown target $target"; exit 2 ;;
 esac
 [ -n "$STATIC" ] && link="-static"
