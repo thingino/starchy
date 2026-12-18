@@ -1,0 +1,82 @@
+name: release
+
+# A pushed v* tag builds the static binaries and publishes them as that tag's release.
+# A manual run builds the same set as a check and publishes nothing.
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Check out
+        run: |
+          git init -q .
+          git fetch -q --depth 1 "https://github.com/$GITHUB_REPOSITORY" "$GITHUB_SHA"
+          git checkout -q FETCH_HEAD
+
+      - name: Install cross compilers
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends musl-tools \
+            gcc-aarch64-linux-gnu libc6-dev-arm64-cross binutils-aarch64-linux-gnu \
+            gcc-arm-linux-gnueabihf libc6-dev-armhf-cross binutils-arm-linux-gnueabihf
+
+      # Ingenic GCC with MXU2 (xburst1) and MXU3 (xburst2) support, from thingino's releases.
+      - name: Fetch thingino toolchains
+        run: |
+          mkdir -p tc
+          for a in xburst1 xburst2; do
+            f="thingino-toolchain-x86_64_${a}_uclibc_gcc16-linux-mipsel.tar.gz"
+            gh release download toolchain-x86_64 -R themactep/thingino-firmware -p "$f" -D tc
+            mkdir -p "tc/$a"
+            tar -xzf "tc/$f" -C "tc/$a" --strip-components=1
+            rm "tc/$f"
+            if [ -x "tc/$a/relocate-sdk.sh" ]; then (cd "tc/$a" && ./relocate-sdk.sh >/dev/null); fi
+          done
+
+      - name: Build
+        run: |
+          mkdir -p dist
+          export STATIC=1
+          CC=musl-gcc starchy/build.sh host dist/starchy-x86_64
+          strip dist/starchy-x86_64
+          CC=aarch64-linux-gnu-gcc starchy/build.sh host dist/starchy-aarch64
+          aarch64-linux-gnu-strip dist/starchy-aarch64
+          CC=arm-linux-gnueabihf-gcc starchy/build.sh host dist/starchy-armv7
+          arm-linux-gnueabihf-strip dist/starchy-armv7
+          TC="$PWD/tc/xburst1/bin" starchy/build.sh t31 dist/starchy-mips-t31
+          TC="$PWD/tc/xburst1/bin" starchy/build.sh mips dist/starchy-mips-xburst1
+          TC="$PWD/tc/xburst2/bin" starchy/build.sh xburst2 dist/starchy-mips-xburst2
+          cd dist
+          sha256sum starchy-* > SHA256SUMS
+          ls -l
+          cat SHA256SUMS
+
+      - name: Publish the release
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          cat > notes.md <<'EOF'
+          Static starchy binaries; each needs only the kernel. The model (`starchy.tvq`) and
+          phonemizer (`phonemizer.bin`) are separate files: see the README.
+
+          | Binary | For |
+          |---|---|
+          | `starchy-x86_64` | x86-64 Linux (musl) |
+          | `starchy-aarch64` | 64-bit ARM Linux |
+          | `starchy-armv7` | 32-bit ARM Linux, hard float (Cortex-A7 and later) |
+          | `starchy-mips-t31` | Ingenic T31, T10, T20, T30, T32, T33 (MXU2) |
+          | `starchy-mips-xburst1` | Ingenic T21, T23 (paired single) |
+          | `starchy-mips-xburst2` | Ingenic T40, T41, A1 (MXU3) |
+          EOF
+          gh release create "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" \
+            --title "$GITHUB_REF_NAME" --notes-file notes.md dist/starchy-* dist/SHA256SUMS
