@@ -17,6 +17,17 @@ runs on.
 starchy "Motion detected at the front door at 3:45 PM." | play -s -r 16000
 ```
 
+### Samples
+
+The default voice at 16 kHz, as a camera speaker gets it (4-bit model):
+
+| Text | Listen |
+|---|---|
+| Motion detected at the front door at 3:45 PM. | [motion.mp3](docs/samples/motion.mp3) |
+| The camera's IP address is 192.168.1.42. | [ip.mp3](docs/samples/ip.mp3) |
+| Today is Friday, December 18, 2026. It is -4°C outside. | [weather.mp3](docs/samples/weather.mp3) |
+| Warning: the SD card is 93% full. Recording will stop in about 2 hours. | [storage.mp3](docs/samples/storage.mp3) |
+
 On an Ingenic T31 camera it runs about six times faster than real time while the camera streams
 video, and needs about 2.5 MB of flash and 8-11 MB of RAM while speaking:
 
