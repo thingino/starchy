@@ -93,7 +93,6 @@ static bool write_pcm(const int16_t *p, size_t n) {
 }
 static void out_release(void) {}
 static double out_queued_seconds(void) { return (double)g_out.pushed / g_out.rate; }
-static bool out_finish(void) { return true; }
 #else
 // Output goes through an unbounded queue drained by a writer thread: a pipe holds only ~2 s of
 // audio, and the player drops what arrives late, so synthesis must be free to run ahead of it
