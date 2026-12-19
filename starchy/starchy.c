@@ -1,7 +1,7 @@
 // starchy: speak text on a camera. Each sentence is phonemized, synthesized and streamed to
 // stdout as raw PCM16 LE mono while it is generated:  starchy "text" | play -s -r 16000
 //
-// usage: starchy [-m model] [-p phonemizer] [-v voice] [-s speed] [-r 16000|24000] [-w seconds] [text...]
+// usage: starchy [-m model] [-p phonemizer] [-v voice] [-s speed] [-r 16000|24000] [-w seconds] [-h] [text...]
 // Text comes from the arguments, or from stdin when there are none.
 // 16 kHz by default: rac on raptor plays 24 kHz PCM silently.
 //
@@ -468,6 +468,28 @@ static void release_early(const Stream *s) {
     if (covered(queued + rest, rest / speed)) out_release();
 }
 
+static void usage(FILE *f) {
+    fputs("usage: starchy [options] [text...]\n"
+          "\n"
+          "Speaks the text (the arguments, or stdin when there are none) as raw PCM16 LE mono\n"
+          "on stdout.\n"
+          "\n"
+          "  -m FILE     model (default /usr/share/starchy/starchy.tvq)\n"
+          "  -p FILE     phonemizer (default /usr/share/starchy/phonemizer.bin)\n"
+          "  -v N        voice (default 0)\n"
+          "  -s SPEED    speed, 0.5 to 2 (default 1.0)\n"
+          "  -r RATE     sample rate, 16000 or 24000 (default 16000)\n"
+          "  -w SECONDS  start speaking after at most this long; pause between sentences\n"
+          "              instead where synthesis falls behind\n"
+          "  -h          this help\n"
+          "\n"
+          "STARCHY_TIMING=1 prints per-sentence timings to stderr.\n"
+          "\n"
+          "  starchy \"Motion detected at the front door.\" | aplay -f S16_LE -r 16000 -c 1\n"
+          "  starchy \"Hello.\" | ffplay -nodisp -autoexit -f s16le -ar 16000 -ch_layout mono -\n",
+          f);
+}
+
 int main(int argc, char **argv) {
     const double t_start = now();
     const char *model_path = "/usr/share/starchy/starchy.tvq", *phon_path = "/usr/share/starchy/phonemizer.bin";
@@ -484,8 +506,11 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "-s") && i + 1 < argc) sp.speed = (float)atof(argv[++i]);
         else if (!strcmp(argv[i], "-r") && i + 1 < argc) sp.stream.rate = atoi(argv[++i]);
         else if (!strcmp(argv[i], "-w") && i + 1 < argc) plan.max_wait = atof(argv[++i]);
+        else if (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")) { usage(stdout); return 0; }
         else break;
     }
+    // Nothing to say and nothing piped in: help instead of waiting on the terminal.
+    if (i == argc && isatty(0)) { usage(stderr); return 2; }
     if (sp.stream.rate != 16000 && sp.stream.rate != 24000) { fprintf(stderr, "starchy: -r must be 16000 or 24000\n"); return 2; }
     if (!(sp.speed >= 0.5f && sp.speed <= 2.0f)) { fprintf(stderr, "starchy: -s must be 0.5 to 2\n"); return 2; }
     // The text, with two bytes of room after it for tv_finish_text's mark.

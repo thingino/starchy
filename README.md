@@ -14,7 +14,7 @@ targets are the Ingenic camera SoCs that [thingino](https://github.com/themactep
 runs on.
 
 ```sh
-starchy "Motion detected at the front door at 3:45 PM." | play -s -r 16000
+starchy "Motion detected at the front door at 3:45 PM." | aplay -f S16_LE -r 16000 -c 1
 ```
 
 ### Samples
@@ -47,7 +47,26 @@ starchy [-m model] [-p phonemizer] [-v voice] [-s speed] [-r 16000|24000] [-w se
 
 Text comes from the arguments, or from stdin when there are none. Output is raw PCM16 LE mono on
 stdout. Defaults: `/usr/share/starchy/starchy.tvq`, `/usr/share/starchy/phonemizer.bin`, voice 0,
-speed 1.0, 16 kHz. `STARCHY_TIMING=1` prints per-sentence timings to stderr.
+speed 1.0, 16 kHz. `STARCHY_TIMING=1` prints per-sentence timings to stderr. `starchy -h` prints
+the options.
+
+### On a PC
+
+Download `starchy-<version>.zip` from the [releases page](https://github.com/thingino/starchy/releases)
+and unzip it. The output is raw PCM with no header, so the player must be told its format
+(16 kHz, signed 16-bit, mono; at `-r 24000` say 24000):
+
+```sh
+cd starchy-v0.1.0
+bin/starchy-x86_64 -m starchy.tvq -p phonemizer.bin "Hello from starchy." \
+    | ffplay -nodisp -autoexit -f s16le -ar 16000 -ch_layout mono -    # FFmpeg 5.1 or later
+bin/starchy-x86_64 -m starchy.tvq -p phonemizer.bin "Hello." | aplay -f S16_LE -r 16000 -c 1
+bin/starchy-x86_64 -m starchy.tvq -p phonemizer.bin "Hello." | play -t raw -e signed -b 16 -c 1 -r 16000 -
+```
+
+To a WAV file: `... | ffmpeg -f s16le -ar 16000 -ch_layout mono -i - hello.wav`. Use
+`starchy-aarch64` on a 64-bit ARM machine (Raspberry Pi OS 64-bit) and `starchy-armv7` on 32-bit
+ARM. Copy `starchy.tvq` and `phonemizer.bin` to `/usr/share/starchy/` to drop `-m` and `-p`.
 
 starchy phonemizes the whole text first, then holds playback just long enough that synthesis
 never falls behind the speaker (when it would, it pads with silence rather than lose audio). It
