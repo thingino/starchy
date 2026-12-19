@@ -57,12 +57,17 @@ jobs:
           TC="$PWD/tc/xburst1/bin" starchy/build.sh t31 dist/starchy-mips-t31
           TC="$PWD/tc/xburst1/bin" starchy/build.sh mips dist/starchy-mips-xburst1
           TC="$PWD/tc/xburst2/bin" starchy/build.sh xburst2 dist/starchy-mips-xburst2
-          name="starchy-${GITHUB_REF_NAME//\//-}"
-          mkdir -p "pkg/$name/bin"
-          cp dist/starchy-* "pkg/$name/bin/"
-          cp data/starchy.tvq data/phonemizer.bin data/LICENSE.cmudict data/LICENSE.homograph-data \
-            LICENSE NOTICE README.md "pkg/$name/"
-          (cd pkg && zip -q -r -X "../dist/$name.zip" "$name")
+          # One zip per platform: its binary as plain `starchy`, the data files and the licenses.
+          ver="${GITHUB_REF_NAME//\//-}"
+          for b in dist/starchy-*; do
+            arch="${b#dist/starchy-}"
+            name="starchy-$ver-$arch"
+            mkdir -p "pkg/$name"
+            cp "$b" "pkg/$name/starchy"
+            cp data/starchy.tvq data/phonemizer.bin data/LICENSE.cmudict data/LICENSE.homograph-data \
+              LICENSE NOTICE README.md "pkg/$name/"
+            (cd pkg && zip -q -r -X "../dist/$name.zip" "$name")
+          done
           cd dist
           sha256sum starchy-* > SHA256SUMS
           ls -l
@@ -72,12 +77,13 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v')
         run: |
           cat > notes.md <<'EOF'
-          Static starchy binaries; each needs only the kernel. The zip holds everything: all
-          binaries (`bin/`), the model (`starchy.tvq`), the phonemizer (`phonemizer.bin`) and the
-          licenses. Run `bin/starchy-<arch> -m starchy.tvq -p phonemizer.bin "Hello."`, or copy the
-          two data files to `/usr/share/starchy/`.
+          Static starchy binaries; each needs only the kernel. Download the zip for your platform:
+          it holds `starchy`, the model (`starchy.tvq`), the phonemizer (`phonemizer.bin`) and the
+          licenses. Run `./starchy -m starchy.tvq -p phonemizer.bin "Hello."` (raw PCM: see the
+          README for player flags), or copy the two data files to `/usr/share/starchy/`. The bare
+          binaries are attached too, for devices that already have the data files.
 
-          | Binary | For |
+          | Platform | For |
           |---|---|
           | `starchy-x86_64` | x86-64 Linux (musl) |
           | `starchy-aarch64` | 64-bit ARM Linux |

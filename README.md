@@ -52,21 +52,21 @@ the options.
 
 ### On a PC
 
-Download `starchy-<version>.zip` from the [releases page](https://github.com/thingino/starchy/releases)
-and unzip it. The output is raw PCM with no header, so the player must be told its format
-(16 kHz, signed 16-bit, mono; at `-r 24000` say 24000):
+Download the zip for your machine from the [releases page](https://github.com/thingino/starchy/releases)
+(`starchy-<version>-x86_64.zip`; `-aarch64` for 64-bit ARM such as Raspberry Pi OS 64-bit,
+`-armv7` for 32-bit ARM) and unzip it. The output is raw PCM with no header, so the player must be
+told its format (16 kHz, signed 16-bit, mono; at `-r 24000` say 24000):
 
 ```sh
-cd starchy-v0.1.0
-bin/starchy-x86_64 -m starchy.tvq -p phonemizer.bin "Hello from starchy." \
+cd starchy-v0.1.2-x86_64
+./starchy -m starchy.tvq -p phonemizer.bin "Hello from starchy." \
     | ffplay -nodisp -autoexit -f s16le -ar 16000 -ch_layout mono -    # FFmpeg 5.1 or later
-bin/starchy-x86_64 -m starchy.tvq -p phonemizer.bin "Hello." | aplay -f S16_LE -r 16000 -c 1
-bin/starchy-x86_64 -m starchy.tvq -p phonemizer.bin "Hello." | play -t raw -e signed -b 16 -c 1 -r 16000 -
+./starchy -m starchy.tvq -p phonemizer.bin "Hello." | aplay -f S16_LE -r 16000 -c 1
+./starchy -m starchy.tvq -p phonemizer.bin "Hello." | play -t raw -e signed -b 16 -c 1 -r 16000 -
 ```
 
-To a WAV file: `... | ffmpeg -f s16le -ar 16000 -ch_layout mono -i - hello.wav`. Use
-`starchy-aarch64` on a 64-bit ARM machine (Raspberry Pi OS 64-bit) and `starchy-armv7` on 32-bit
-ARM. Copy `starchy.tvq` and `phonemizer.bin` to `/usr/share/starchy/` to drop `-m` and `-p`.
+To a WAV file: `... | ffmpeg -f s16le -ar 16000 -ch_layout mono -i - hello.wav`. Copy
+`starchy.tvq` and `phonemizer.bin` to `/usr/share/starchy/` to drop `-m` and `-p`.
 
 starchy phonemizes the whole text first, then holds playback just long enough that synthesis
 never falls behind the speaker (when it would, it pads with silence rather than lose audio). It
@@ -116,8 +116,8 @@ The `xburst2` build needs a GCC with MXU3 support (`-mmxu3`); with an XBurst2 GC
 `starchy/build.sh mips` gives the plain C build (about 2x slower, same audio).
 
 Prebuilt static binaries for x86-64, ARM and the Ingenic SoCs are on the
-[releases page](https://github.com/thingino/starchy/releases), in one zip with the model and
-phonemizer.
+[releases page](https://github.com/thingino/starchy/releases), one zip per platform with the
+model and phonemizer.
 
 The model and phonemizer files are in [data/](data/), exported from micro-voca (keep
 `LICENSE.cmudict` and `LICENSE.homograph-data` with `phonemizer.bin`); see "Exporting the model" in
