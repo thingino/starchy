@@ -1,0 +1,52 @@
+name: pages
+
+# Builds the browser demo (web/ + `starchy/build.sh wasm` + data/) and publishes it as the
+# gh-pages branch, which GitHub Pages serves. Runs on a v* tag, or by hand.
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  pages:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Check out
+        run: |
+          git init -q .
+          git fetch -q --depth 1 "https://github.com/$GITHUB_REPOSITORY" "$GITHUB_SHA"
+          git checkout -q FETCH_HEAD
+
+      - name: Install Emscripten
+        run: |
+          git clone -q --depth 1 --branch 4.0.10 https://github.com/emscripten-core/emsdk.git "$RUNNER_TEMP/emsdk"
+          "$RUNNER_TEMP/emsdk/emsdk" install 4.0.10 >/dev/null
+          "$RUNNER_TEMP/emsdk/emsdk" activate 4.0.10 >/dev/null
+
+      - name: Build
+        run: |
+          . "$RUNNER_TEMP/emsdk/emsdk_env.sh" >/dev/null 2>&1
+          mkdir -p site
+          starchy/build.sh wasm site/starchy
+          cp web/index.html web/worker.js data/starchy.tvq data/phonemizer.bin docs/starchy.webp site/
+          touch site/.nojekyll
+          ls -l site
+
+      - name: Publish to gh-pages
+        run: |
+          cd site
+          git init -q -b gh-pages
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -q -m "Demo from ${GITHUB_SHA::12} ($GITHUB_REF_NAME)"
+          git push -q -f "https://x-access-token:${{ github.token }}@github.com/$GITHUB_REPOSITORY" gh-pages

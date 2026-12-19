@@ -35,6 +35,7 @@ typedef struct {
     size_t size;
 } Mapped;
 
+#ifndef __EMSCRIPTEN__
 static bool map_file(Mapped *m, const char *path) {
     int fd = open(path, O_RDONLY);
     if (fd < 0) return false;
@@ -46,6 +47,7 @@ static bool map_file(Mapped *m, const char *path) {
     m->data = p, m->size = (size_t)st.st_size;
     return true;
 }
+#endif
 
 typedef struct {
     int16_t *p;
@@ -69,6 +71,30 @@ static double now(void) {
     return ts.tv_sec + ts.tv_nsec * 1e-9;
 }
 
+#ifdef __EMSCRIPTEN__
+// Browser build (starchy/build.sh wasm): each block goes straight to JavaScript, which queues it
+// for Web Audio itself; no thread, no holding back.
+#include <emscripten.h>
+EM_JS(void, js_pcm, (const int16_t *p, int n), { Module.onPcm(HEAP16.slice(p >> 1, (p >> 1) + n)); });
+static struct {
+    bool held, started;
+    double t0;
+    long pushed;
+    int rate;
+} g_out;
+static bool out_start(int rate) { g_out.rate = rate, g_out.pushed = 0; return true; }
+static bool write_pcm(const int16_t *p, size_t n) {
+    if (n) {
+        if (!g_out.started) g_out.started = true, g_out.t0 = now();
+        js_pcm(p, (int)n);
+    }
+    g_out.pushed += (long)n;
+    return true;
+}
+static void out_release(void) {}
+static double out_queued_seconds(void) { return (double)g_out.pushed / g_out.rate; }
+static bool out_finish(void) { return true; }
+#else
 // Output goes through an unbounded queue drained by a writer thread: a pipe holds only ~2 s of
 // audio, and the player drops what arrives late, so synthesis must be free to run ahead of it
 // while the next sentence's transformer pass (no audio yet) is computed.
@@ -202,6 +228,7 @@ static bool out_finish(void) {
     pthread_join(g_out.th, NULL);
     return !g_out.failed;
 }
+#endif
 
 static int16_t to_pcm(float v) {
     v = v > 0.99f ? 0.99f : v < -0.99f ? -0.99f : v;
@@ -468,6 +495,109 @@ static void release_early(const Stream *s) {
     if (covered(queued + rest, rest / speed)) out_release();
 }
 
+// The model and phonemizer, read in place from memory. 0 on success; 1 bad file, 2 bad voice.
+static int load(const void *model, size_t model_n, const char *model_name, const void *phon, size_t phon_n,
+                const char *phon_name) {
+    if (tv_model_init(&sp.model, model, model_n)) { fprintf(stderr, "starchy: %s: %s\n", model_name, sp.model.error); return 1; }
+    if (sp.voice < 0 || sp.voice >= sp.model.n_voices) { fprintf(stderr, "starchy: voice must be 0..%d\n", sp.model.n_voices - 1); return 2; }
+    tv_file pfile;
+    if (tv_file_open(&pfile, phon, phon_n)) { fprintf(stderr, "starchy: %s is not a phonemizer file\n", phon_name); return 1; }
+    if (!(has_blob(&pfile, "lexicon.lxc") || has_blob(&pfile, "lexicon.tsv")) || !has_blob(&pfile, "align.json")) {
+        fprintf(stderr, "starchy: phonemizer data incomplete\n");
+        return 1;
+    }
+    sp.phonemizer = dz_open(phon, phon_n);
+    if (!sp.phonemizer) { fprintf(stderr, "starchy: phonemizer: %s\n", dz_error(NULL)); return 1; }
+    return 0;
+}
+
+// Speaks text, which must have two bytes of room after its terminator (tv_finish_text's mark).
+static bool speak(char *text, double t_start) {
+    const double max_wait = plan.max_wait;
+    memset(&plan, 0, sizeof plan);
+    plan.max_wait = max_wait;
+    tv_finish_text(text);
+    char *parts[256];
+    int k = tv_split_sentences(text, parts, 256);
+    // Phonemize everything first: the phoneme counts drive when playback may start.
+    Tokens *tokens = must(calloc((size_t)(k ? k : 1), sizeof(Tokens)));
+    bool *skip = must(calloc((size_t)(k ? k : 1), sizeof(bool)));
+    for (int s = 0; s < k; s++) {
+        skip[s] = !phonemize(parts[s], &tokens[s]);
+        if (skip[s]) tokens[s].n = 0;
+    }
+
+    plan.t_start = t_start;
+    plan.tokens = tokens;
+    plan.skip = skip;
+    plan.k = k;
+    const bool timing = getenv("STARCHY_TIMING") != NULL;
+    if (timing) fprintf(stderr, "starchy: ready after %.2f s\n", now() - t_start);
+    bool ok = true;
+    for (int s = 0; s < k && ok; s++) {
+        if (skip[s]) continue;
+        const double before = out_queued_seconds(), t0 = now();
+        const bool was_held = g_out.held;
+        plan.cur = s;
+        plan.before = before;
+        sp.stream.t_first = 0;
+        sp.stream.raw = sp.stream.raw_first = 0;
+        ok = say(parts[s], 0, &tokens[s]);
+        const double t1 = now();
+        plan.n_sum += (double)tokens[s].n;
+        plan.first_sum += (sp.stream.t_first ? sp.stream.t_first : t1) - t0;
+        plan.total_sum += t1 - t0;
+        plan.audio_sum += out_queued_seconds() - before;
+        if (timing)
+            fprintf(stderr, "starchy: %3zu phonemes  first audio %5.2f s  done %5.2f s  audio %5.2f s  queued %5.2f s%s\n",
+                    (size_t)tokens[s].n, (sp.stream.t_first ? sp.stream.t_first : t1) - t0, t1 - t0,
+                    out_queued_seconds() - before, out_queued_seconds(),
+                    g_out.held ? "  (held)" : was_held ? "  (released during it)" : "");
+        if (g_out.held && (covered(out_queued_seconds(), 0) || out_queued_seconds() >= 8.0 ||
+                           (plan.max_wait > 0 && now() - t_start >= plan.max_wait)))
+            out_release();
+    }
+    free(tokens);
+    free(skip);
+    return ok;
+}
+
+static void init_defaults(void) {
+    sp.speed = 1.0f;
+    sp.stream.ok = true;
+    sp.stream.rate = 16000;
+    sp.stream.trim.block = 160;
+    rs_init(&sp.stream.rs);
+}
+
+#ifdef __EMSCRIPTEN__
+// JavaScript API: starchy_load once with the two files' bytes (kept, read in place), then
+// starchy_speak per text; audio arrives in Module.onPcm(Int16Array) blocks as it is made.
+EMSCRIPTEN_KEEPALIVE int starchy_load(const void *model, int model_n, const void *phon, int phon_n) {
+    init_defaults();
+    return load(model, (size_t)model_n, "model", phon, (size_t)phon_n, "phonemizer");
+}
+
+EMSCRIPTEN_KEEPALIVE int starchy_voices(void) { return sp.model.n_voices; }
+
+// rate 16000 or 24000; 0 on success.
+EMSCRIPTEN_KEEPALIVE int starchy_speak(const char *utf8, int voice, float speed, int rate) {
+    if (rate != 16000 && rate != 24000) return 2;
+    if (!(speed >= 0.5f && speed <= 2.0f) || voice < 0 || voice >= sp.model.n_voices) return 2;
+    sp.voice = voice;
+    sp.speed = speed;
+    sp.stream.rate = rate;
+    sp.stream.ok = true;
+    const size_t n = strlen(utf8);
+    char *text = must(malloc(n + 2));
+    memcpy(text, utf8, n);
+    text[n] = text[n + 1] = '\0';
+    out_start(rate);
+    const bool ok = speak(text, now());
+    free(text);
+    return ok ? 0 : 1;
+}
+#else
 static void usage(FILE *f) {
     fputs("usage: starchy [options] [text...]\n"
           "\n"
@@ -490,14 +620,11 @@ static void usage(FILE *f) {
           f);
 }
 
+
 int main(int argc, char **argv) {
     const double t_start = now();
     const char *model_path = "/usr/share/starchy/starchy.tvq", *phon_path = "/usr/share/starchy/phonemizer.bin";
-    sp.speed = 1.0f;
-    sp.stream.ok = true;
-    sp.stream.rate = 16000;
-    sp.stream.trim.block = 160;
-    rs_init(&sp.stream.rs);
+    init_defaults();
     int i = 1;
     for (; i < argc; i++) {
         if (!strcmp(argv[i], "-m") && i + 1 < argc) model_path = argv[++i];
@@ -539,60 +666,13 @@ int main(int argc, char **argv) {
     Mapped mf, pf;
     if (!map_file(&mf, model_path)) { fprintf(stderr, "starchy: cannot open %s\n", model_path); return 1; }
     if (!map_file(&pf, phon_path)) { fprintf(stderr, "starchy: cannot open %s\n", phon_path); return 1; }
-    if (tv_model_init(&sp.model, mf.data, mf.size)) { fprintf(stderr, "starchy: %s: %s\n", model_path, sp.model.error); return 1; }
-    if (sp.voice < 0 || sp.voice >= sp.model.n_voices) { fprintf(stderr, "starchy: voice must be 0..%d\n", sp.model.n_voices - 1); return 2; }
-    tv_file pfile;
-    if (tv_file_open(&pfile, pf.data, pf.size)) { fprintf(stderr, "starchy: %s is not a phonemizer file\n", phon_path); return 1; }
-    if (!(has_blob(&pfile, "lexicon.lxc") || has_blob(&pfile, "lexicon.tsv")) || !has_blob(&pfile, "align.json")) {
-        fprintf(stderr, "starchy: phonemizer data incomplete\n");
-        return 1;
-    }
-    sp.phonemizer = dz_open(pf.data, pf.size);                      // reads the mapped file in place
-    if (!sp.phonemizer) { fprintf(stderr, "starchy: phonemizer: %s\n", dz_error(NULL)); return 1; }
-
-    tv_finish_text(text);
-    char *parts[256];
-    int k = tv_split_sentences(text, parts, 256);
+    const int rc = load(mf.data, mf.size, model_path, pf.data, pf.size, phon_path);   // reads the mapped files in place
+    if (rc) return rc;
     if (!out_start(sp.stream.rate)) { fprintf(stderr, "starchy: cannot start the writer\n"); return 1; }
-    // Phonemize everything first: the phoneme counts drive when playback may start.
-    Tokens *tokens = must(calloc((size_t)(k ? k : 1), sizeof(Tokens)));
-    bool *skip = must(calloc((size_t)(k ? k : 1), sizeof(bool)));
-    for (int s = 0; s < k; s++) {
-        skip[s] = !phonemize(parts[s], &tokens[s]);
-        if (skip[s]) tokens[s].n = 0;
-    }
-
-    plan.t_start = t_start;
-    plan.tokens = tokens;
-    plan.skip = skip;
-    plan.k = k;
-    const bool timing = getenv("STARCHY_TIMING") != NULL;
-    if (timing) fprintf(stderr, "starchy: ready after %.2f s\n", now() - t_start);
-    bool ok = true;
-    for (int s = 0; s < k && ok; s++) {
-        if (skip[s]) continue;
-        const double before = out_queued_seconds(), t0 = now();
-        const bool was_held = g_out.held;
-        plan.cur = s;
-        plan.before = before;
-        sp.stream.t_first = 0;
-        sp.stream.raw = sp.stream.raw_first = 0;
-        ok = say(parts[s], 0, &tokens[s]);
-        const double t1 = now();
-        plan.n_sum += (double)tokens[s].n;
-        plan.first_sum += (sp.stream.t_first ? sp.stream.t_first : t1) - t0;
-        plan.total_sum += t1 - t0;
-        plan.audio_sum += out_queued_seconds() - before;
-        if (timing)
-            fprintf(stderr, "starchy: %3zu phonemes  first audio %5.2f s  done %5.2f s  audio %5.2f s  queued %5.2f s%s\n",
-                    (size_t)tokens[s].n, (sp.stream.t_first ? sp.stream.t_first : t1) - t0, t1 - t0,
-                    out_queued_seconds() - before, out_queued_seconds(),
-                    g_out.held ? "  (held)" : was_held ? "  (released during it)" : "");
-        if (g_out.held && (covered(out_queued_seconds(), 0) || out_queued_seconds() >= 8.0 ||
-                           (plan.max_wait > 0 && now() - t_start >= plan.max_wait)))
-            out_release();
-    }
+    const bool ok = speak(text, t_start);
     const bool finished = out_finish();
-    if (timing && g_out.started) fprintf(stderr, "starchy: sound after %.2f s, end after %.2f s\n", g_out.t0 - t_start, now() - t_start);
+    if (getenv("STARCHY_TIMING") && g_out.started)
+        fprintf(stderr, "starchy: sound after %.2f s, end after %.2f s\n", g_out.t0 - t_start, now() - t_start);
     return finished && ok ? 0 : 1;
 }
+#endif

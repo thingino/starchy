@@ -6,6 +6,7 @@
 #   TC=/path/to/toolchain/bin starchy/build.sh mips OUT     T21/T23 (no MXU2), and T40/T41/A1 with the
 #                                                          XBurst2 toolchain (an XBurst1 binary runs there with
 #                                                          every float instruction emulated by the kernel)
+#   starchy/build.sh wasm OUT                               browser (Emscripten): OUT.js + OUT.wasm
 #   TC=/path/to/toolchain/bin starchy/build.sh xburst2 OUT  T40/T41/A1 with MXU3: needs an XBurst2 GCC with
 #                                                          MXU3 support (-mmxu3, <mxu3.h>)
 #
@@ -21,7 +22,7 @@
 # starchy/tests/gate.sh).
 set -e
 target=$1 out=$2
-[ -n "$out" ] || { echo "usage: starchy/build.sh host|t31|mips|xburst2 OUT"; exit 2; }
+[ -n "$out" ] || { echo "usage: starchy/build.sh host|t31|mips|xburst2|wasm OUT"; exit 2; }
 OPT=${OPT:--Os}
 size="-flto -fno-asynchronous-unwind-tables -fmerge-all-constants -fno-ident"
 case $target in
@@ -31,6 +32,10 @@ mips) cc=$TC/mipsel-linux-gcc; engine_flags="-DTV_NO_DEBUG -funroll-loops"; link
 # MXU3 matmul; GCC's MXU3 auto-vectorization of the float loops changes their rounding (fused
 # multiply-adds), so it is off: the same output as the mips build on the same CPU.
 xburst2) cc=$TC/mipsel-linux-gcc; engine_flags="-DTV_NO_DEBUG -funroll-loops -mmxu3 -DTV_MXU3 -fno-tree-vectorize -fno-tree-slp-vectorize"; link=""; isa=mips_mxu3; fl=float_none ;;
+# Browser: emcc (Emscripten); OUT.js + OUT.wasm, an ES module factory for a web worker (web/).
+# The portable kernels: wasm has no fused multiply-add, so the audio is the x86-64 build's.
+wasm) cc=emcc; engine_flags="-DTV_NO_DEBUG"; isa=isa_none; fl=float_none
+      link="-sMODULARIZE -sEXPORT_ES6 -sENVIRONMENT=worker,node -sALLOW_MEMORY_GROWTH -sEXPORTED_RUNTIME_METHODS=HEAPU8,stringToNewUTF8 -sEXPORTED_FUNCTIONS=_malloc,_free" ;;
 *) echo "unknown target $target"; exit 2 ;;
 esac
 [ -n "$STATIC" ] && link="-static"
@@ -56,6 +61,12 @@ fi
 for f in dizione_c/*.c starchy/starchy.c; do
     $cc $OPT -std=gnu11 -ffp-contract=off $size -ffunction-sections -fdata-sections -Wall -Wextra -Iengine -Istarchy -Idizione_c -c $f -o "$obj/$(basename $f .c).o"
 done
+if [ $target = wasm ]; then
+    $cc $link -O2 -flto "$obj"/*.o -o "$out.js"
+    rm -r "$obj"
+    ls -l "$out.js" "$out.wasm"
+    exit 0
+fi
 $cc $link $size -Wl,--gc-sections -Wl,--as-needed -Wl,-z,max-page-size=0x1000 "$obj"/*.o -o "$out" -lm -lpthread
 [ $target = host ] || $TC/mipsel-linux-strip "$out"
 rm -r "$obj"

@@ -17,6 +17,9 @@ runs on.
 starchy "Motion detected at the front door at 3:45 PM." | aplay -f S16_LE -r 16000 -c 1
 ```
 
+**[Try it in your browser](https://thingino.github.io/starchy/)**: the same engine compiled to
+WebAssembly (`starchy/build.sh wasm`, page in [web/](web/)), running locally on your machine.
+
 ### Samples
 
 The default voice at 16 kHz, as a camera speaker gets it (4-bit model):

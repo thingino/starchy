@@ -1,0 +1,222 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>starchy demo</title>
+<meta name="description" content="starchy: on-device text to speech for small embedded Linux devices, running in your browser.">
+<link rel="icon" href="starchy.webp">
+<style>
+:root {
+    --bg: #faf8f5; --fg: #1d1b18; --muted: #6b665e; --line: #e4dfd7; --card: #ffffff;
+    --accent: #c4581c; --accent-fg: #ffffff; --soft: #f3ede6;
+}
+@media (prefers-color-scheme: dark) {
+    :root {
+        --bg: #161513; --fg: #ece8e1; --muted: #9c968c; --line: #2e2b27; --card: #1e1c19;
+        --accent: #f08030; --accent-fg: #1a1208; --soft: #262320;
+    }
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body {
+    margin: 0; background: var(--bg); color: var(--fg);
+    font: 16px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+}
+main { max-width: 720px; margin: 0 auto; padding: 32px 16px 48px; }
+header { display: flex; align-items: center; gap: 16px; margin-bottom: 8px; }
+header img { width: 72px; height: 72px; object-fit: contain; border-radius: 14px; }
+h1 { font-size: 28px; margin: 0; letter-spacing: -0.01em; }
+.lede { color: var(--muted); margin: 4px 0 24px; }
+.card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 16px; }
+textarea {
+    width: 100%; min-height: 120px; resize: vertical; padding: 12px; border-radius: 8px;
+    border: 1px solid var(--line); background: var(--bg); color: var(--fg); font: inherit;
+}
+textarea:focus, select:focus, button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.samples { display: flex; flex-wrap: wrap; gap: 8px; margin: 12px 0 4px; }
+.samples button {
+    border: 1px solid var(--line); background: var(--soft); color: var(--fg); border-radius: 999px;
+    padding: 4px 12px; font: inherit; font-size: 14px; cursor: pointer;
+}
+.controls { display: flex; flex-wrap: wrap; align-items: center; gap: 12px 20px; margin-top: 16px; }
+label { font-size: 14px; color: var(--muted); display: flex; align-items: center; gap: 8px; }
+select, input[type=range] { font: inherit; accent-color: var(--accent); }
+select { padding: 4px 8px; border-radius: 6px; border: 1px solid var(--line); background: var(--bg); color: var(--fg); }
+.speed-value { min-width: 2.5em; color: var(--fg); font-variant-numeric: tabular-nums; }
+.actions { display: flex; gap: 8px; margin-left: auto; }
+.actions button {
+    font: inherit; font-weight: 600; border-radius: 8px; padding: 8px 18px; cursor: pointer; white-space: nowrap;
+    border: 1px solid var(--line); background: var(--soft); color: var(--fg);
+}
+.actions button.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-fg); }
+.actions button:disabled { opacity: 0.45; cursor: default; }
+.status { margin-top: 16px; font-size: 14px; color: var(--muted); min-height: 1.5em; font-variant-numeric: tabular-nums; }
+.status.error { color: #d0342c; }
+.about { margin-top: 28px; font-size: 14px; color: var(--muted); }
+.about a { color: var(--accent); }
+@media (max-width: 520px) { .actions { margin-left: 0; width: 100%; } .actions button { flex: 1; padding: 8px 10px; } }
+</style>
+</head>
+<body>
+<main>
+    <header>
+        <img src="starchy.webp" alt="">
+        <div>
+            <h1>starchy</h1>
+        </div>
+    </header>
+    <p class="lede">On-device text to speech for small embedded Linux devices: the same C engine that
+        speaks on a thingino camera, compiled to WebAssembly. Everything runs in your browser; no text
+        leaves this page.</p>
+
+    <div class="card">
+        <textarea id="text" aria-label="Text to speak">Motion detected at the front door at 3:45 PM.</textarea>
+        <div class="samples" id="samples"></div>
+        <div class="controls">
+            <label>Speed
+                <input id="speed" type="range" min="0.5" max="2" step="0.05" value="1">
+                <span class="speed-value" id="speedValue">1.00</span>
+            </label>
+            <label>Quality
+                <select id="rate">
+                    <option value="16000">16 kHz (as a camera plays it)</option>
+                    <option value="24000">24 kHz (the model's own rate)</option>
+                </select>
+            </label>
+            <label id="voiceLabel" hidden>Voice <select id="voice"></select></label>
+            <div class="actions">
+                <button id="stop" disabled>Stop</button>
+                <button id="wav" disabled>Save WAV</button>
+                <button id="speak" class="primary" disabled>Speak</button>
+            </div>
+        </div>
+        <div class="status" id="status" role="status">Loading the model (3.4 MB)…</div>
+    </div>
+
+    <p class="about">2.3M-parameter <a href="https://huggingface.co/oddadmix/micro-voca-english">micro-voca</a>
+        voice with 4-bit weights and the dizione phonemizer, which reads numbers, dates, times, money and IP
+        addresses. Source, camera builds and licenses:
+        <a href="https://github.com/thingino/starchy">github.com/thingino/starchy</a>.</p>
+</main>
+
+<script>
+const SAMPLES = [
+    'Motion detected at the front door at 3:45 PM.',
+    "The camera's IP address is 192.168.1.42.",
+    'Today is Friday, December 18, 2026. It is -4°C outside.',
+    'Warning: the SD card is 93% full. Recording will stop in about 2 hours.',
+    'A package worth $129.99 was delivered on 12/18 at 10:05 AM.',
+];
+const $ = id => document.getElementById(id);
+const status = (text, error) => { $('status').textContent = text; $('status').classList.toggle('error', !!error); };
+
+const worker = new Worker('worker.js', { type: 'module' });
+let ctx = null, nextTime = 0, sources = [], chunks = [], rate = 16000, current = 0, speaking = false;
+let firstAt = 0, startedAt = 0;
+
+for (const s of SAMPLES) {
+    const b = document.createElement('button');
+    b.textContent = s.length > 34 ? s.slice(0, 32) + '…' : s;
+    b.title = s;
+    b.onclick = () => { $('text').value = s; speak(); };
+    $('samples').append(b);
+}
+$('speed').oninput = () => { $('speedValue').textContent = Number($('speed').value).toFixed(2); };
+
+function stopPlayback() {
+    for (const s of sources) { try { s.stop(); } catch (e) {} }
+    sources = [];
+}
+
+function speak() {
+    const text = $('text').value.trim();
+    if (!text || $('speak').disabled) return;
+    if (!ctx) ctx = new AudioContext();
+    ctx.resume();
+    stopPlayback();
+    current++;
+    chunks = [];
+    rate = Number($('rate').value);
+    nextTime = 0;
+    firstAt = 0;
+    startedAt = performance.now();
+    speaking = true;
+    $('speak').disabled = true;
+    $('stop').disabled = false;
+    $('wav').disabled = true;
+    status('Speaking…');
+    worker.postMessage({ id: current, text, voice: Number($('voice').value || 0),
+                         speed: Number($('speed').value), rate });
+}
+
+function play(pcm) {
+    const buf = ctx.createBuffer(1, pcm.length, rate);
+    const f = buf.getChannelData(0);
+    for (let i = 0; i < pcm.length; i++) f[i] = pcm[i] / 32768;
+    const src = ctx.createBufferSource();
+    src.buffer = buf;
+    src.connect(ctx.destination);
+    if (nextTime < ctx.currentTime + 0.05) nextTime = ctx.currentTime + 0.05;
+    src.start(nextTime);
+    nextTime += buf.duration;
+    sources.push(src);
+    src.onended = () => { sources = sources.filter(s => s !== src); };
+}
+
+worker.onmessage = e => {
+    const m = e.data;
+    if (m.type === 'ready') {
+        $('speak').disabled = false;
+        if (m.voices > 1) {
+            for (let v = 0; v < m.voices; v++) $('voice').add(new Option(`Voice ${v}`, v));
+            $('voiceLabel').hidden = false;
+        }
+        status('Ready. Type something and press Speak (Ctrl+Enter).');
+    } else if (m.type === 'error') {
+        status(`Could not start: ${m.text}`, true);
+    } else if (m.type === 'log') {
+        console.log(m.text);
+    } else if (m.id !== current) {
+        return;                                     // a stopped run still finishing in the worker
+    } else if (m.type === 'pcm') {
+        if (!firstAt) firstAt = performance.now();
+        chunks.push(m.pcm);
+        if (speaking) play(m.pcm);
+    } else if (m.type === 'done') {
+        const samples = chunks.reduce((n, c) => n + c.length, 0), secs = samples / rate;
+        $('speak').disabled = false;
+        $('wav').disabled = samples === 0;
+        if (m.rc) { status('Synthesis failed; see the browser console.', true); return; }
+        const x = secs / (m.ms / 1000);
+        status(`${secs.toFixed(2)} s of speech made in ${(m.ms / 1000).toFixed(2)} s ` +
+               `(${x.toFixed(1)}× real time), first sound after ${((firstAt || performance.now()) - startedAt).toFixed(0)} ms.`);
+        const left = Math.max(0, nextTime - (ctx ? ctx.currentTime : 0));
+        setTimeout(() => { if (m.id === current) $('stop').disabled = true; }, left * 1000);
+    }
+};
+worker.onerror = e => status(`Worker failed: ${e.message || 'see the console'}`, true);
+
+$('speak').onclick = speak;
+$('stop').onclick = () => { speaking = false; stopPlayback(); $('stop').disabled = true; status('Stopped.'); };
+$('text').addEventListener('keydown', e => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); speak(); } });
+
+$('wav').onclick = () => {
+    const n = chunks.reduce((s, c) => s + c.length, 0);
+    const out = new DataView(new ArrayBuffer(44 + 2 * n));
+    const str = (o, s) => { for (let i = 0; i < s.length; i++) out.setUint8(o + i, s.charCodeAt(i)); };
+    str(0, 'RIFF'); out.setUint32(4, 36 + 2 * n, true); str(8, 'WAVEfmt ');
+    out.setUint32(16, 16, true); out.setUint16(20, 1, true); out.setUint16(22, 1, true);
+    out.setUint32(24, rate, true); out.setUint32(28, 2 * rate, true); out.setUint16(32, 2, true);
+    out.setUint16(34, 16, true); str(36, 'data'); out.setUint32(40, 2 * n, true);
+    let o = 44;
+    for (const c of chunks) for (let i = 0; i < c.length; i++, o += 2) out.setInt16(o, c[i], true);
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(new Blob([out], { type: 'audio/wav' }));
+    a.download = 'starchy.wav';
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+};
+</script>
+</body>
+</html>
