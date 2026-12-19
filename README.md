@@ -96,7 +96,12 @@ for T40, T41 and A1: an XBurst1 binary runs on XBurst2 only with every float ins
 The `xburst2` build needs a GCC with MXU3 support (`-mmxu3`); with an XBurst2 GCC without it,
 `starchy/build.sh mips` gives the plain C build (about 2x slower, same audio).
 
-The model and phonemizer files are exported from micro-voca; see "Exporting the model" in
+Prebuilt static binaries for x86-64, ARM and the Ingenic SoCs are on the
+[releases page](https://github.com/thingino/starchy/releases), in one zip with the model and
+phonemizer.
+
+The model and phonemizer files are in [data/](data/), exported from micro-voca (keep
+`LICENSE.cmudict` and `LICENSE.homograph-data` with `phonemizer.bin`); see "Exporting the model" in
 [AGENTS.md](AGENTS.md), which also documents the engine, the numerics, the instruction-set
 backends and how changes are validated.
 
