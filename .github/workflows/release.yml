@@ -69,7 +69,7 @@ jobs:
             (cd pkg && zip -q -r -X "../dist/$name.zip" "$name")
           done
           cd dist
-          sha256sum starchy-* > SHA256SUMS
+          sha256sum starchy-*.zip > SHA256SUMS
           ls -l
           cat SHA256SUMS
 
@@ -80,17 +80,16 @@ jobs:
           Static starchy binaries; each needs only the kernel. Download the zip for your platform:
           it holds `starchy`, the model (`starchy.tvq`), the phonemizer (`phonemizer.bin`) and the
           licenses. Run `./starchy -m starchy.tvq -p phonemizer.bin "Hello."` (raw PCM: see the
-          README for player flags), or copy the two data files to `/usr/share/starchy/`. The bare
-          binaries are attached too, for devices that already have the data files.
+          README for player flags), or copy the two data files to `/usr/share/starchy/`.
 
           | Platform | For |
           |---|---|
-          | `starchy-x86_64` | x86-64 Linux (musl) |
-          | `starchy-aarch64` | 64-bit ARM Linux |
-          | `starchy-armv7` | 32-bit ARM Linux, hard float (Cortex-A7 and later) |
-          | `starchy-mips-t31` | Ingenic T31, T10, T20, T30, T32, T33 (MXU2) |
-          | `starchy-mips-xburst1` | Ingenic T21, T23 (paired single) |
-          | `starchy-mips-xburst2` | Ingenic T40, T41, A1 (MXU3) |
+          | `x86_64` | x86-64 Linux (musl) |
+          | `aarch64` | 64-bit ARM Linux |
+          | `armv7` | 32-bit ARM Linux, hard float (Cortex-A7 and later) |
+          | `mips-t31` | Ingenic T31, T10, T20, T30, T32, T33 (MXU2) |
+          | `mips-xburst1` | Ingenic T21, T23 (paired single) |
+          | `mips-xburst2` | Ingenic T40, T41, A1 (MXU3) |
           EOF
           gh release create "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" \
-            --title "$GITHUB_REF_NAME" --notes-file notes.md dist/starchy-* dist/SHA256SUMS
+            --title "$GITHUB_REF_NAME" --notes-file notes.md dist/starchy-*.zip dist/SHA256SUMS
