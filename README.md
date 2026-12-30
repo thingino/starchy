@@ -153,7 +153,8 @@ The `xburst2` build needs a GCC with MXU3 support (`-mmxu3`); with an XBurst2 GC
 
 Prebuilt static binaries for x86-64, ARM and the Ingenic SoCs are on the
 [releases page](https://github.com/thingino/starchy/releases), one zip per platform with the
-model and phonemizer.
+model and phonemizer, and a much smaller one (`starchy-small-*`) with the
+[Kanti Tiny voice](#the-small-build-kanti-tiny-voice).
 
 The model and phonemizer files are in [data/](data/), exported from micro-voca (keep
 `LICENSE.cmudict` and `LICENSE.homograph-data` with `phonemizer.bin`); see "Exporting the model" in
