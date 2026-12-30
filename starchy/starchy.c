@@ -374,6 +374,10 @@ typedef struct {
     bool ok;
     double t_first;             // when the current sentence produced its first audio
     long raw, raw_first;        // vocoder samples of the current sentence; in its first block
+#ifdef STARCHY_KANTI
+    double t_text;              // when the sentence went to the engine
+    bool clause;                // only part of the sentence went to the engine
+#endif
 } Stream;
 
 static void release_early(const Stream *s);
@@ -465,6 +469,8 @@ static bool say(char *text, int depth, const Tokens *t) {
     if (full) fprintf(stderr, "starchy: sentence cut short, too long: %.40s...\n", text);
     rs_reset(&sp.stream.rs);
     trim_reset(&sp.stream.trim, sp.stream.rate);
+    sp.stream.t_text = now();
+    sp.stream.clause = depth > 0;
     if (kt_speak(t->ids, t->n, KANTI_SEED, on_pcm, &sp.stream) < 0) {
         fprintf(stderr, "starchy: synthesis failed: %s\n", text);
         return true;
@@ -585,14 +591,38 @@ static bool covered(double avail, double elapsed) {
 #define HEAD_START 0.6
 #endif
 
-// Once a sentence has audio only its vocoder is left, which runs faster than real time even on a
-// T21. From the second block on, its measured speed says whether this sentence can start playing
+#ifdef STARCHY_KANTI
+// Below that speed the last sentence can still start as soon as the queue holds what it will fall
+// behind by, its length being known. The load on a camera changes from one tenth of a second to the
+// next, so the measured rate gets a margin and is never taken for better than RATE_MIN.
+#define TRUST 0.4       // seconds of audio before the measured rate means anything
+#define RATE_MARGIN 1.2
+#define RATE_MIN 1.25   // seconds of work per second of audio
+#define SLACK 0.4       // late blocks, and trailing silence that will be trimmed
+static bool outlasts(const Stream *s, double queued) {
+    const double made = (double)(s->raw - s->raw_first) / 24000.0;
+    if (s->clause || made < TRUST) return false;
+    for (int j = plan.cur + 1; j < plan.k; j++)
+        if (!plan.skip[j]) return false;
+    float later;
+    const double left = (double)(kt_samples(&later) - s->raw) / 24000.0;
+    const double rate = fmax(RATE_MARGIN * (now() - s->t_first) / made, RATE_MIN);
+    return queued >= SLACK + (rate - 1) * left + later * (s->t_first - s->t_text);
+}
+#endif
+
+// Once a sentence has audio only its vocoder is left, which runs faster than real time on an idle
+// camera. From the second block on, its measured speed says whether this sentence can start playing
 // now and stay ahead.
 static void release_early(const Stream *s) {
     if (!g_out.held || s->raw == s->raw_first) return;
     const double dt = now() - s->t_first, queued = out_queued_seconds();
     const double speed = (double)(s->raw - s->raw_first) / 24000.0 / dt;
+#ifdef STARCHY_KANTI
+    if (queued < HEAD_START || (speed < 1.5 && !outlasts(s, queued))) return;
+#else
     if (speed < 1.5 || queued < HEAD_START) return;
+#endif
     if (plan.max_wait > 0 && now() - plan.t_start >= plan.max_wait) { out_release(); return; }
     double rest = 0;                                                // audio of this sentence still to come
     if (plan.n_sum > 0) {

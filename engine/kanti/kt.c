@@ -144,6 +144,8 @@ static int16_t r_sh[2048], r_sn[2048]; static float g_ola[WIN], g_aH[2][NBP] A16
 typedef struct { uint32_t ph, rs; int src, T, n, done, K; float rK; kt_sink out; void *user; } kt_syn;
 static kt_syn Q; static float hz[256]; static uint8_t vu[256];                       /* pitch and voicing of the frames (ring) */
 typedef struct { int j, n, last; float C[(KW + 1) * KT_NC]; } kt_job;
+static long g_prior; static int g_later, g_piece;                                    /* kt_speak's earlier pieces (samples), and the symbols after and of this one */
+long kt_samples(float *later) { *later = g_later ? (float)g_later / g_piece : 0; return g_prior + Q.n + (long)(*later * Q.n); }
 
 /* one hop of source from frame centre i0 to i1: a pulse train with all harmonics up to 11 kHz at equal strength, sum of sin(kx) in closed form, and white noise */
 static void source(int i0, int i1, int s0, int s1) {
@@ -347,7 +349,7 @@ COLD int kt_speak(const uint8_t *ids, int n, uint32_t seed, kt_sink out, void *u
             for (int i = a + 20; i < e; i++) { if (ids[i] == ESP_PH_DOT || ids[i] == ESP_PH_QUEST || ids[i] == ESP_PH_EXCL) f = i + 1; if (ids[i] >= ESP_PH_COMMA && ids[i] <= ESP_PH_QUEST) c = i + 1; if (ids[i] == ESP_PH_SPACE) s = i + 1; }
             e = f ? f : c ? c : s ? s : e;
         }
-        pc[0] = 0; memcpy(pc + 1, ids + a, (size_t)(e - a)); pc[e - a + 1] = 0; const int r = kt_ids(pc, e - a + 2, seed + (uint32_t)a, out, user); if (r < 0) return tot ? tot : r;
+        pc[0] = 0; memcpy(pc + 1, ids + a, (size_t)(e - a)); pc[e - a + 1] = 0; g_prior = tot; g_later = n - e; g_piece = e - a; const int r = kt_ids(pc, e - a + 2, seed + (uint32_t)a, out, user); if (r < 0) return tot ? tot : r;
         tot += r; a = e; while (a < n && ids[a] == ESP_PH_SPACE) a++;
     }
     return tot;

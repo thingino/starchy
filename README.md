@@ -63,8 +63,9 @@ To a WAV file: `... | ffmpeg -f s16le -ar 16000 -ch_layout mono -i - hello.wav`.
 starchy phonemizes the whole text first, then holds playback just long enough that synthesis
 never falls behind the speaker (when it would, it pads with silence rather than lose audio). It
 can start in the middle of a sentence: once a sentence has audio only its vocoder is left, which
-outruns the speaker even on a T21. On slow SoCs (T21, T23) a long text can wait several seconds
-before it speaks; `-w SECONDS` starts it after at most that long instead and pauses between
+outruns the speaker even on a T21 (the Kanti build about keeps pace there, and starts a last
+sentence once enough is queued to cover what it will fall behind). On slow SoCs (T21, T23) a long
+text can wait several seconds before it speaks; `-w SECONDS` starts it after at most that long instead and pauses between
 sentences where synthesis falls behind (never within one). Running starchy at a higher priority
 (`nice -n -19`) makes it about 20% faster on a T23 but delays video frames by up to 0.36 s while it
 speaks; at `nice -n -10` it gains nothing.

@@ -12,5 +12,8 @@ void kt_speed(float speed);                                                 /* 1
 int kt_say(const char *text, uint32_t seed, kt_sink out, void *user);      /* returns samples written, < 0 on error */
 int kt_text(const char *text, uint8_t *ids, int max);                      /* phoneme ids: ids[1..n-1]; returns n (max-1 when cut short) */
 int kt_speak(const uint8_t *ids, int n, uint32_t seed, kt_sink out, void *user);
+/* From inside the sink: the samples the whole kt_speak() will give. Text over KT_MAX_TOK is encoded in
+ * pieces: *later is how many more, in lengths of this one, and their samples are estimated. */
+long kt_samples(float *later);
 int kt_ids(const uint8_t *ids, int n, uint32_t seed, kt_sink out, void *user);
 #endif

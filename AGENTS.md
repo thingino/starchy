@@ -142,8 +142,9 @@ sentences plus camera sentences; `TARGET=t31|mips|xburst2` builds the checker fo
   these four predate the kernel that reads the nibbles itself).
   XBurst2 unpacks once into the `sr1macssb` layout. A failed allocation falls back to the portable
   matmul.
-- **T21/T23 speed**, 3.7 s sentence: 2.8 s CPU on a T21N, 2.1 s on a T23N (camera streaming; early
-  playback works on the T23N, not on the T21N). What it took (`kt_ps.c`, `kt_ps_float.c`):
+- **T21/T23 speed**, 3.7 s sentence: 2.8 s CPU on a T21N, 2.1 s on a T23N (camera streaming; the T21N
+  runs at 0.9-1.1 s of work per second of audio, so it starts early by the deficit rule below).
+  What it took (`kt_ps.c`, `kt_ps_float.c`):
   - `madd.ps` issues every 2 cycles with one integer slot beside it, and its result takes ~13: a
     loop with one chain of float operations waits. Run 4 rows or 8 lanes side by side.
   - The 16 KB L1: rows of 656 weights go in chunks of at most 336, for 16 output pairs at a time.
@@ -339,7 +340,12 @@ micro-voca, news female, 4 bits: a 5.5 s sentence synthesizes in 0.95 s (about 0
 `starchy`: ready after ~0.15 s, first sound after ~0.4 s for a short first sentence; it phonemizes
 all text first and holds playback until the queued audio covers the remaining sentences' compute.
 From a sentence's second vocoder block on it measures the vocoder's speed and may release playback
-there (T23 0.3-1.9 s sooner, T21N 0.6-2 s, T31 0.15 s, same output, no padding), with 0.6 s of audio queued, or 0.2 s in the Kanti build. `-w` caps the hold;
+there (T23 0.3-1.9 s sooner, T31 0.15 s, same output, no padding), with 0.6 s of audio queued, or 0.2 s in the Kanti build.
+Kanti's vocoder below 1.5x real time (T21N) still starts the last sentence early: `kt_samples()`
+gives its exact length, and the queue need only hold what it will fall behind by (rate measured
+over 0.4 s of audio, +20%, at least 1.25 s/s, plus 0.4 s; blocks of 64 ms take 59 ms median,
+110 ms at p95, 190 ms at worst while the camera streams). T21N sound after 1.4-2.8 s for one
+sentence, was 3.8-8.8; 5.4-11 s under a CPU hog, was 8-17; no padding. `-w` caps the hold;
 the deficit then becomes pauses between sentences (T21N: sound after 3.6-5.8 s instead of 10-20 s,
 with 6-11 s of pauses). Priority does not help without hurting video: on the T23 `nice -19` is ~20%
 faster but main-stream frames arrive up to 364 ms late (41 ms at nice 0); `nice -10` gains nothing
