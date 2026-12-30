@@ -599,6 +599,12 @@ static bool covered(double avail, double elapsed) {
 #define RATE_MARGIN 1.2
 #define RATE_MIN 1.25   // seconds of work per second of audio
 #define SLACK 0.4       // late blocks, and trailing silence that will be trimmed
+// A T10 runs at about 1.2 but its first blocks can burst past 1.5: below SURE, judge over TRUST.
+#ifdef TV_MXU2
+#define SURE 1.8
+#else
+#define SURE 1.5
+#endif
 static bool outlasts(const Stream *s, double queued) {
     const double made = (double)(s->raw - s->raw_first) / 24000.0;
     if (s->clause || made < TRUST) return false;
@@ -619,7 +625,8 @@ static void release_early(const Stream *s) {
     const double dt = now() - s->t_first, queued = out_queued_seconds();
     const double speed = (double)(s->raw - s->raw_first) / 24000.0 / dt;
 #ifdef STARCHY_KANTI
-    if (queued < HEAD_START || (speed < 1.5 && !outlasts(s, queued))) return;
+    const bool fast = speed >= SURE || (speed >= 1.5 && s->raw - s->raw_first >= TRUST * 24000);
+    if (queued < HEAD_START || (!fast && !outlasts(s, queued))) return;
 #else
     if (speed < 1.5 || queued < HEAD_START) return;
 #endif
