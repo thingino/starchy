@@ -663,7 +663,12 @@ static void release_early(const Stream *s) {
         if (rest < 0) rest = 0;
     } else {
         for (int j = plan.cur + 1; j < plan.k; j++)
-            if (!plan.skip[j]) return;                              // no rates yet to judge the rest
+            if (!plan.skip[j]) {                                    // no rates yet to judge the rest
+#ifdef STARCHY_KANTI
+                if (outlasts(s, queued)) out_margin = HEAD_START / 2, out_release();
+#endif
+                return;
+            }
     }
     if (!covered(queued + rest, rest / speed)) return;
 #ifdef STARCHY_KANTI
