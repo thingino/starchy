@@ -106,10 +106,8 @@ on the same board:
 | A1 | MXU3 | `xburst2` | 0.66 (idle) | 0.66 (idle) | | 2.2 MB |
 
 "Idle" rows ran with nothing else on the camera; the others while it streamed video. On a T21
-neither build synthesizes much faster than real time while streaming. A camera that already has
-almost no free memory can slow to a crawl under either build: a T41 with 30 MB for Linux and
-about 6 MB available while streaming reached a load of 14 over a long run. ARM and other CPUs
-run the portable C.
+neither build synthesizes much faster than real time while streaming. ARM and other CPUs run
+the portable C.
 
 Every build of the Kanti Tiny engine gives the same samples as upstream's engine built for x86-64,
 on every board tested. `tests/kanti/gate.sh` checks that.

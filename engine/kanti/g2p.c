@@ -707,7 +707,8 @@ int esp_g2p_text_to_ids(const char *text,
                 p += 3;
                 emit_number_0_99(&out, hour, 0);
                 /* with seconds, a zero field is "oh oh" and no pause separates the seconds */
-                const int sec = p[0] == ':' && is_digit(p[1]) && is_digit(p[2]) && !is_digit(p[3]);
+                int sec = p[0] == ':' && is_digit(p[1]) && is_digit(p[2]) && !is_digit(p[3]);
+                if (sec && p[1] == '0' && p[2] == '0') { sec = 0; p += 3; }      /* 10:30:00 is "ten thirty" */
                 for (int field = mins, n = sec; ; n--) {
                     if (field == 0 && !sec) {
                         /* Check for trailing am/pm before saying o'clock */
