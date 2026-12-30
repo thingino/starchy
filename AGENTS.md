@@ -148,10 +148,12 @@ sentences plus camera sentences; `TARGET=t31|mips|xburst2` builds the checker fo
   - `madd.ps` issues every 2 cycles with one integer slot beside it, and its result takes ~13: a
     loop with one chain of float operations waits. Run 4 rows or 8 lanes side by side.
   - The 16 KB L1: rows of 656 weights go in chunks of at most 336, for 16 output pairs at a time.
+  - The gain and phase layers run 4 frames at a time (`heads()`): a pass of 2 rows costs as much as 4.
+    2-3% on the T21 and T31. Carrying each row's absmax to the next quantize would save under 0.4%.
   - The matmul kernel reads nibble bytes and loads the float pair from a table into the register.
     A separate nibble-to-float pass cost 4.3 ns a weight however it was written.
-- **Sizes** (dynamic, stripped / squashfs xz): t31 304,904 / 261,399, mips 309,044 / 264,023,
-  xburst2 300,828 / 260,451 bytes. `-Os` for the engine saves 1-4 KB at most: not worth the speed.
+- **Sizes** (dynamic, stripped / squashfs xz): t31 304,912 / 261,763, mips 309,048 / 264,539,
+  xburst2 300,832 / 260,991 bytes. `-Os` for the engine saves 1-4 KB at most: not worth the speed.
 - **Camera text** (added to `g2p.c`): MAC and IPv6 addresses character by character, seconds in
   hh:mm:ss without a pause, IR, PIR, SSID, OTA, PoE and IPv4/IPv6 as letters, IPv4 addresses digit
   by digit with "dot" (also :port and /length). `tests/kanti/text.tsv`
@@ -342,7 +344,7 @@ all text first and holds playback until the queued audio covers the remaining se
 From a sentence's second vocoder block on it measures the vocoder's speed and may release playback
 there (T23 0.3-1.9 s sooner, T31 0.15 s, same output, no padding), with 0.6 s of audio queued, or 0.2 s in the Kanti build.
 Kanti's vocoder below 1.5x real time (T21N) still starts the last sentence early: `kt_samples()`
-gives its exact length, and the queue need only hold what it will fall behind by (rate measured
+gives its exact length (on MXU2, 1.5-1.8x also counts only over 0.4 s: a T10 runs at 1.2x and bursts), and the queue need only hold what it will fall behind by (rate measured
 over 0.4 s of audio, +20%, at least 1.25 s/s, plus 0.4 s; blocks of 64 ms take 59 ms median,
 110 ms at p95, 190 ms at worst while the camera streams). T21N sound after 1.4-2.8 s for one
 sentence, was 3.8-8.8; 5.4-11 s under a CPU hog, was 8-17; no padding. `-w` caps the hold;
