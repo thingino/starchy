@@ -331,7 +331,7 @@ micro-voca, news female, 4 bits: a 5.5 s sentence synthesizes in 0.95 s (about 0
 `starchy`: ready after ~0.15 s, first sound after ~0.4 s for a short first sentence; it phonemizes
 all text first and holds playback until the queued audio covers the remaining sentences' compute.
 From a sentence's second vocoder block on it measures the vocoder's speed and may release playback
-there (T23 0.3-1.9 s sooner, T21N 0.6-2 s, T31 0.15 s, same output, no padding). `-w` caps the hold;
+there (T23 0.3-1.9 s sooner, T21N 0.6-2 s, T31 0.15 s, same output, no padding), with 0.6 s of audio queued, or 0.2 s in the Kanti build. `-w` caps the hold;
 the deficit then becomes pauses between sentences (T21N: sound after 3.6-5.8 s instead of 10-20 s,
 with 6-11 s of pauses). Priority does not help without hurting video: on the T23 `nice -19` is ~20%
 faster but main-stream frames arrive up to 364 ms late (41 ms at nice 0); `nice -10` gains nothing

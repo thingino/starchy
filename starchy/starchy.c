@@ -102,6 +102,9 @@ static bool write_pcm(const int16_t *p, size_t n) {
     return true;
 }
 static void out_release(void) {}
+#ifdef STARCHY_KANTI
+static double out_margin;
+#endif
 static double out_queued_seconds(void) { return (double)g_out.pushed / g_out.rate; }
 #else
 // Output goes through an unbounded queue drained by a writer thread: a pipe holds only ~2 s of
@@ -131,6 +134,13 @@ static struct {
     pthread_t th;
 } g_out = {.mu = PTHREAD_MUTEX_INITIALIZER, .live = true, .held = true, .rate = 16000};
 
+// Seconds kept queued at the speaker.
+#ifdef STARCHY_KANTI
+static double out_margin = 0.3;                                     // set only before out_release
+#else
+static const double out_margin = 0.3;
+#endif
+
 static bool out_emit(const int16_t *p, size_t n) {
     if (!g_out.started) { g_out.started = true; g_out.t0 = now(); }
     g_out.written += (long)n;
@@ -141,13 +151,12 @@ static void *out_drain(void *unused) {
     (void)unused;
     const size_t pad_n = (size_t)g_out.rate / 20;                   // 50 ms
     int16_t *pad = must(calloc(pad_n ? pad_n : 1, sizeof(int16_t)));
-    const double margin = 0.3;                                      // seconds kept queued at the speaker
     for (;;) {
         pthread_mutex_lock(&g_out.mu);
         while (g_out.held && !g_out.done) pthread_cond_wait(&g_out.cv, &g_out.mu);
         while (!g_out.first && !g_out.done) {
             double lead = g_out.started && g_out.live ? (double)g_out.written / g_out.rate - (now() - g_out.t0) : 1e9;
-            if (lead < margin) break;
+            if (lead < out_margin) break;
             struct timespec ts;
             clock_gettime(CLOCK_MONOTONIC, &ts);
             ts.tv_nsec += 20000000;
@@ -568,6 +577,14 @@ static bool covered(double avail, double elapsed) {
     return true;
 }
 
+// Seconds of audio to have before playback starts during a sentence. Kanti's comes in even 8 ms
+// steps, so less will do.
+#ifdef STARCHY_KANTI
+#define HEAD_START 0.2
+#else
+#define HEAD_START 0.6
+#endif
+
 // Once a sentence has audio only its vocoder is left, which runs faster than real time even on a
 // T21. From the second block on, its measured speed says whether this sentence can start playing
 // now and stay ahead.
@@ -575,7 +592,7 @@ static void release_early(const Stream *s) {
     if (!g_out.held || s->raw == s->raw_first) return;
     const double dt = now() - s->t_first, queued = out_queued_seconds();
     const double speed = (double)(s->raw - s->raw_first) / 24000.0 / dt;
-    if (speed < 1.5 || queued < 0.6) return;
+    if (speed < 1.5 || queued < HEAD_START) return;
     if (plan.max_wait > 0 && now() - plan.t_start >= plan.max_wait) { out_release(); return; }
     double rest = 0;                                                // audio of this sentence still to come
     if (plan.n_sum > 0) {
@@ -585,7 +602,11 @@ static void release_early(const Stream *s) {
         for (int j = plan.cur + 1; j < plan.k; j++)
             if (!plan.skip[j]) return;                              // no rates yet to judge the rest
     }
-    if (covered(queued + rest, rest / speed)) out_release();
+    if (!covered(queued + rest, rest / speed)) return;
+#ifdef STARCHY_KANTI
+    out_margin = HEAD_START / 2;
+#endif
+    out_release();
 }
 
 #ifndef STARCHY_KANTI
