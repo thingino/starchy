@@ -95,8 +95,8 @@ jobs:
           Static starchy binaries; each needs only the kernel. Two voices, one zip per platform each.
           Hear both in the [browser demo](https://thingino.github.io/starchy/).
 
-          - `starchy-small-*`: the Kanti Tiny voice, one file of about 0.3 to 0.5 MB with nothing else
-            to install. Run `./starchy "Hello."`.
+          - `starchy-small-*`: the Kanti Tiny voice, one file with nothing else to install (0.3 to
+            0.9 MB; about 0.46 MB for cameras). Run `./starchy "Hello."`.
           - `starchy-v*`: the standard voice, better with rare words and names. The zip holds
             `starchy`, the model (`starchy.tvq`) and the phonemizer (`phonemizer.bin`). Run
             `./starchy -m starchy.tvq -p phonemizer.bin "Hello."`, or copy the two data files to
