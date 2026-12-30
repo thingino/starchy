@@ -550,6 +550,29 @@ static G2P_NOINLINE const char *emit_address(g2p_out_t *o, const char *p) {
     return e;
 }
 
+/* An IPv4 address, digit by digit with "dot" between the groups, then an optional :port or /length.
+ * Returns its end, or NULL when p does not start four groups of 0..255. */
+static G2P_NOINLINE const char *emit_ipv4(g2p_out_t *o, const char *p) {
+    const char *e = p;
+    for (int g = 0; g < 4; g++) {
+        int v = 0, n = 0;
+        if (g && *e++ != '.') return NULL;
+        for (; is_digit(*e) && n < 4; n++) v = v * 10 + (*e++ - '0');
+        if (!n || n > 3 || v > 255) return NULL;
+    }
+    if (is_alpha(*e) || (*e == '.' && is_digit(e[1]))) return NULL;
+    for (; p < e; p++) {
+        if (*p == '.') emit_word(o, "dot");
+        else emit_digits_individually(o, p, 1);
+    }
+    if ((*p == ':' || *p == '/') && is_digit(p[1])) {
+        if (*p == ':') out_punct(o, ESP_PH_COLON);
+        else emit_word(o, "slash");
+        for (p++; is_digit(*p); p++) emit_digits_individually(o, p, 1);
+    }
+    return p;
+}
+
 /* -------------------------------------------------------------------------
  * 6. Prosody Flags Pass (exact match to Neural TTS v2 build_prosody_feats)
  * ------------------------------------------------------------------------- */
@@ -603,8 +626,11 @@ int esp_g2p_text_to_ids(const char *text,
             continue;
         }
 
-        const char *addr = (p == text || !(is_alpha(p[-1]) || is_digit(p[-1]))) ? emit_address(&out, p) : NULL;
-        if (addr) { p = addr; continue; }
+        if (p == text || !(is_alpha(p[-1]) || is_digit(p[-1]))) {
+            const char *addr = emit_address(&out, p);
+            if (!addr) addr = emit_ipv4(&out, p);
+            if (addr) { p = addr; continue; }
+        }
 
         if (cx_norm(&out, text, &p)) continue;
 
