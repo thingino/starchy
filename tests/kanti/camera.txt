@@ -8,3 +8,9 @@ Is the garage door still open? I can't tell!
 Person detected in the driveway on Friday, December 18, 2026 at 14:05.
 The temperature reached 72°F, or 22.5 °C.
 Your package has arrived. Someone is at the back gate.
+The IR cut filter is on, and the PIR sensor is ready.
+The SSID was sent over OTA to the PoE camera.
+IPv4 is 192.168.1.10 and IPv6 is 2001:db8::1.
+The MAC address is aa:bb:cc:dd:ee:ff.
+Recording started at 23:59:10 and stopped at 07:05:09.
+Sir Ira led the way past the iron gate at 3:00 PM.

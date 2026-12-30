@@ -487,8 +487,8 @@ static int handle_abbreviation(g2p_out_t *o, const char *raw, int raw_len,
         "vip ufc dui ibm nyc usc pta ieee espn irs ncaa gop fda epa oem utc nih aol faa aclu oecd nyse mit ngo uv av cfo cto coo tsa uae faq ev "
         "adhd suv mri rfid aws omg sos mma ucla amd pga atm bmi diy isp ups hvac seo abc bbc ny la ussr amc asap php gpa eta isbn ecg eeg ivf imf "
         "itv ocd ipo roi eps usps nsa dea esa aaa ac iq ama ira nda usda ucl uci ptsd aka "
-        "ap hbo ufo cio uss ems atp afl iv.", raw, 0)) ||
-        strcmp(raw, "IoT") == 0) { emit_acronym(o, raw, raw_len); return 1; }
+        "ap hbo ufo cio uss ems atp afl ir pir ssid ota iv.", raw, 0)) ||
+        !strcmp(raw, "IoT") || !strcmp(raw, "IPv") || !strcmp(raw, "PoE")) { emit_acronym(o, raw, raw_len); return 1; }
 
     if (raw_len > 4 && raw[raw_len - 2] == '\'' && raw[raw_len - 1] == 's' && is_upper(raw[raw_len - 3])) {     /* the NBA's */
         low[raw_len - 2] = 0;
@@ -500,7 +500,7 @@ static int handle_abbreviation(g2p_out_t *o, const char *raw, int raw_len,
         int k = 0;
         while (is_upper(raw[k])) k++;
         /* SEALs and PACs are said as words, like SEAL and PAC */
-        if (k == raw_len - 1 && (k < 4 || !has_vowel) && !cx_find("Apacs arms aids mods cons his.", raw, 0)) { emit_acronym(o, raw, k); o->len = append_plural_s(o->buf, o->len, o->cap); return 1; }
+        if (k == raw_len - 1 && (k < 4 || !has_vowel || !strncmp(raw, "SSID", 4)) && !cx_find("Apacs arms aids mods cons his.", raw, 0)) { emit_acronym(o, raw, k); o->len = append_plural_s(o->buf, o->len, o->cap); return 1; }
     }
 
     /* Units (case-sensitive where needed to avoid clashing with common words) */
@@ -513,6 +513,41 @@ static int handle_abbreviation(g2p_out_t *o, const char *raw, int raw_len,
     }
 
     return 0;
+}
+
+/* A MAC or IPv6 address, read character by character with a pause between groups. Returns its end, or NULL.
+ * Two colons alone are a time (23:59:10) unless there is a hex letter or "::". */
+static G2P_NOINLINE const char *emit_address(g2p_out_t *o, const char *p) {
+    const char *e = p;
+    int colons = 0, hex = 0, run = 0;
+    for (;; e++) {
+        if (*e == ':') {
+            colons++;
+            run = 0;
+            if (e[1] == ':') hex = 1;
+        } else if (is_digit(*e) || (to_lower(*e) >= 'a' && to_lower(*e) <= 'f')) {
+            if (++run > 4) return NULL;
+            if (!is_digit(*e)) hex = 1;
+        } else {
+            break;
+        }
+    }
+    if (is_alpha(*e)) return NULL;
+    if (e > p && e[-1] == ':' && e[-2] != ':') { e--; colons--; }
+    if (colons < 3 && (colons < 2 || !hex)) return NULL;
+    for (const char *s = p; s < e; ) {
+        if (*s == ':') {
+            if (s > p && s[-1] != ':') out_punct(o, ESP_PH_COMMA);
+            s++;
+        } else if (is_digit(*s)) {
+            emit_digits_individually(o, s++, 1);
+        } else {
+            const char *a = s;
+            while (s < e && is_alpha(*s)) s++;
+            emit_acronym(o, a, (int)(s - a));
+        }
+    }
+    return e;
 }
 
 /* -------------------------------------------------------------------------
@@ -567,6 +602,9 @@ int esp_g2p_text_to_ids(const char *text,
             p++;
             continue;
         }
+
+        const char *addr = (p == text || !(is_alpha(p[-1]) || is_digit(p[-1]))) ? emit_address(&out, p) : NULL;
+        if (addr) { p = addr; continue; }
 
         if (cx_norm(&out, text, &p)) continue;
 
@@ -642,16 +680,22 @@ int esp_g2p_text_to_ids(const char *text,
                 int mins = parse_uint(p + 1, 2);
                 p += 3;
                 emit_number_0_99(&out, hour, 0);
-                if (mins == 0) {
-                    /* Check for trailing am/pm before saying o'clock */
-                    if (!((to_lower(p[0]) == 'a' || to_lower(p[0]) == 'p') && to_lower(p[1]) == 'm')) {
-                        emit_word(&out, "o'clock");
+                /* with seconds, a zero field is "oh oh" and no pause separates the seconds */
+                const int sec = p[0] == ':' && is_digit(p[1]) && is_digit(p[2]) && !is_digit(p[3]);
+                for (int field = mins, n = sec; ; n--) {
+                    if (field == 0 && !sec) {
+                        /* Check for trailing am/pm before saying o'clock */
+                        if (!((to_lower(p[0]) == 'a' || to_lower(p[0]) == 'p') && to_lower(p[1]) == 'm')) {
+                            emit_word(&out, "o'clock");
+                        }
+                    } else {
+                        if (field < 10) emit_word(&out, "oh");
+                        if (field) emit_number_0_99(&out, field, 0);
+                        else emit_word(&out, "oh");
                     }
-                } else if (mins < 10) {
-                    emit_word(&out, "oh");
-                    emit_number_0_99(&out, mins, 0);
-                } else {
-                    emit_number_0_99(&out, mins, 0);
+                    if (!n) break;
+                    field = parse_uint(p + 1, 2);
+                    p += 3;
                 }
                 if ((to_lower(p[0]) == 'a' || to_lower(p[0]) == 'p') && to_lower(p[1]) == 'm' && !is_alpha(p[2])) {
                     emit_acronym(&out, (to_lower(p[0]) == 'a') ? "AM" : "PM", 2);

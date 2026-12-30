@@ -141,11 +141,12 @@ sentences plus camera sentences; `TARGET=t31|mips|xburst2` builds the checker fo
   4.5 s / 1.9 MB, unpack per call 6.5 s / 1.35 MB, float copy 4.2 s / 3.5 MB (kept nibble pairs).
   XBurst2 unpacks once into the `sr1macssb` layout. A failed allocation falls back to the portable
   matmul.
-- **Sizes** (dynamic, stripped / squashfs xz): t31 300,788 / 260,165, mips 300,824 / 261,141,
-  xburst2 300,808 / 259,249 bytes. `-Os` for the engine saves 1-4 KB at most: not worth the speed.
-- **Text front end** reads wrong: MAC addresses ("aa:bb" as "ah, b"), IPv6 address groups (as
-  numbers), "IR" and "PIR" (as words, not letters), "IPv6" (as "ipv six"). Times with seconds get a
-  pause before the seconds.
+- **Sizes** (dynamic, stripped / squashfs xz): t31 300,792 / 260,605, mips 304,924 / 261,669,
+  xburst2 300,812 / 259,709 bytes. `-Os` for the engine saves 1-4 KB at most: not worth the speed.
+- **Camera text** (added to `g2p.c`): MAC and IPv6 addresses character by character, seconds in
+  hh:mm:ss without a pause, IR, PIR, SSID, OTA, PoE and IPv4/IPv6 as letters. `tests/kanti/text.tsv`
+  pairs each with its spelled-out form and the gate compares the phonemes. "Mbps" is spelled, not
+  expanded; "10:00:00" reads "ten oh oh oh oh".
 - Not carried over from upstream: the ESP32 code and its second-core mode.
 
 ## MXU2 (`engine/kernels/mips_mxu2.c`, `starchy/build.sh t31`)

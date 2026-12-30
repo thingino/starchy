@@ -17,3 +17,6 @@ echo "KANTI GATE PASS: $(wc -l < "$out/sentences.got") upstream sentences, sampl
 "$out/check" tests/kanti/camera.txt > "$out/camera.got"
 cmp "$out/camera.got" tests/kanti/camera.expected
 echo "KANTI GATE PASS: camera sentences"
+${CC:-gcc} -O1 -Iengine/kanti tests/kanti/text.c engine/kanti/g2p.c -o "$out/text"
+"$out/text" tests/kanti/text.tsv
+echo "KANTI GATE PASS: camera readings"
