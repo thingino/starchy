@@ -17,6 +17,9 @@ echo "KANTI GATE PASS: $(wc -l < "$out/sentences.got") upstream sentences, sampl
 "$out/check" tests/kanti/camera.txt > "$out/camera.got"
 cmp "$out/camera.got" tests/kanti/camera.expected
 echo "KANTI GATE PASS: camera sentences"
+for s in 0.5 0.75 1.5 2; do echo "speed $s"; "$out/check" tests/kanti/camera.txt $s; done > "$out/speed.got"
+cmp "$out/speed.got" tests/kanti/speed.expected
+echo "KANTI GATE PASS: camera sentences at 0.5, 0.75, 1.5 and 2 times the speed"
 ${CC:-gcc} -O1 -Iengine/kanti tests/kanti/text.c engine/kanti/g2p.c -o "$out/text"
 "$out/text" tests/kanti/text.tsv
 echo "KANTI GATE PASS: camera readings"

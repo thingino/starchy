@@ -208,6 +208,8 @@ static void synth_job(void *arg) {
 
 /* ---- the network half */
 static int8_t g_enc[KT_MAX_TOK * KT_DP]; static float g_es[KT_MAX_TOK];               /* encoder output, 8 bits and a scale per symbol */
+static float g_slow = 1.0f;                                                          /* durations times this; 1 leaves them exactly as they were */
+void kt_speed(float speed) { g_slow = 1.0f / speed; }
 static COLD void encode(const uint8_t *ids, int L, uint8_t *dur) {
     static float x[KW * KT_DP]; const int D = KT_DP; float mu[KT_DP] = {0}; const uint8_t *q = kt_ram; 
 #if KT_CTX
@@ -232,7 +234,8 @@ static COLD void encode(const uint8_t *ids, int L, uint8_t *dur) {
         if (!go) { i++; if (i == L) { const float n = f_recip((float)L); for (int c = 0; c < D; c++) mu[c] *= n; } continue; }
         in += m; const int n = push(&kt_enc, &R, x, m, D, L);
         for (int j = 0; j < n && out < L; j++, out++) {
-            const float *r = x + j * D; float ld, a = 1e-20f; lin(&g_wk, &kt_dur, r, 1, D, &ld, 1); const int v = f_round(f_exp(ld) - 1.0f);
+            const float *r = x + j * D; float ld, a = 1e-20f; lin(&g_wk, &kt_dur, r, 1, D, &ld, 1); const float len = f_exp(ld) - 1.0f; int v = f_round(len * g_slow);
+            if (v < 1 && f_round(len) > 0) v = 1;          /* no sound is lost at high speed */
             dur[out] = (uint8_t)(v < 0 ? 0 : v > 255 ? 255 : v);
             for (int c = 0; c < D; c++) { const float b = f_abs(r[c]); if (b > a) a = b; } g_es[out] = a * (1.0f / 127.0f); a = 127.0f * f_recip(a); for (int c = 0; c < D; c++) g_enc[out * D + c] = (int8_t)f_round(r[c] * a);
         }

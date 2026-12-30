@@ -398,6 +398,7 @@ typedef struct {
 } Tokens;
 
 static struct {
+    float speed;
     Stream stream;
 } sp;
 
@@ -658,9 +659,7 @@ static bool speak(char *text, double t_start) {
 }
 
 static void init_defaults(void) {
-#ifndef STARCHY_KANTI
     sp.speed = 1.0f;
-#endif
     sp.stream.ok = true;
     sp.stream.rate = 16000;
     sp.stream.trim.block = 160;
@@ -670,7 +669,7 @@ static void init_defaults(void) {
 #ifdef __EMSCRIPTEN__
 // JavaScript API: starchy_load once with the two files' bytes (kept, read in place), then
 // starchy_speak per text; audio arrives in Module.onPcm(Int16Array) blocks as it is made.
-// The small build has no files: it ignores starchy_load's arguments, and speed must be 1.
+// The small build has no files: it ignores starchy_load's arguments.
 EMSCRIPTEN_KEEPALIVE int starchy_load(const void *model, int model_n, const void *phon, int phon_n) {
     init_defaults();
 #ifdef STARCHY_KANTI
@@ -692,7 +691,8 @@ EMSCRIPTEN_KEEPALIVE int starchy_voices(void) { return sp.model.n_voices; }
 EMSCRIPTEN_KEEPALIVE int starchy_speak(const char *utf8, int voice, float speed, int rate) {
     if (rate != 16000 && rate != 24000) return 2;
 #ifdef STARCHY_KANTI
-    if (speed != 1.0f || voice != 0) return 2;
+    if (!(speed >= 0.5f && speed <= 2.0f) || voice != 0) return 2;
+    kt_speed(speed);
 #else
     if (!(speed >= 0.5f && speed <= 2.0f) || voice < 0 || voice >= sp.model.n_voices) return 2;
     sp.voice = voice;
@@ -721,7 +721,7 @@ static void usage(FILE *f) {
           "  -w SECONDS  start speaking after at most this long; pause between sentences\n"
           "              instead where synthesis falls behind\n"
           "  -v 0        the only voice\n"
-          "  -s 1        the only speed\n"
+          "  -s SPEED    speed, 0.5 to 2 (default 1.0)\n"
           "  -h          this help\n"
           "\n"
           "STARCHY_TIMING=1 prints per-sentence timings to stderr.\n"
@@ -768,15 +768,13 @@ int main(int argc, char **argv) {
             return 2;
         } else if (!strcmp(argv[i], "-v") && i + 1 < argc) {
             if (strcmp(argv[++i], "0")) { fprintf(stderr, "starchy: this build has one voice: -v 0\n"); return 2; }
-        } else if (!strcmp(argv[i], "-s") && i + 1 < argc) {
-            if (atof(argv[++i]) != 1.0) { fprintf(stderr, "starchy: this build cannot change the speed: -s 1\n"); return 2; }
         }
 #else
         if (!strcmp(argv[i], "-m") && i + 1 < argc) model_path = argv[++i];
         else if (!strcmp(argv[i], "-p") && i + 1 < argc) phon_path = argv[++i];
         else if (!strcmp(argv[i], "-v") && i + 1 < argc) sp.voice = atoi(argv[++i]);
-        else if (!strcmp(argv[i], "-s") && i + 1 < argc) sp.speed = (float)atof(argv[++i]);
 #endif
+        else if (!strcmp(argv[i], "-s") && i + 1 < argc) sp.speed = (float)atof(argv[++i]);
         else if (!strcmp(argv[i], "-r") && i + 1 < argc) sp.stream.rate = atoi(argv[++i]);
         else if (!strcmp(argv[i], "-w") && i + 1 < argc) plan.max_wait = atof(argv[++i]);
         else if (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")) { usage(stdout); return 0; }
@@ -785,9 +783,7 @@ int main(int argc, char **argv) {
     // Nothing to say and nothing piped in: help instead of waiting on the terminal.
     if (i == argc && isatty(0)) { usage(stderr); return 2; }
     if (sp.stream.rate != 16000 && sp.stream.rate != 24000) { fprintf(stderr, "starchy: -r must be 16000 or 24000\n"); return 2; }
-#ifndef STARCHY_KANTI
     if (!(sp.speed >= 0.5f && sp.speed <= 2.0f)) { fprintf(stderr, "starchy: -s must be 0.5 to 2\n"); return 2; }
-#endif
     // The text, with two bytes of room after it for tv_finish_text's mark.
     char *text = NULL;
     size_t text_n = 0, text_cap = 0;
@@ -813,6 +809,7 @@ int main(int argc, char **argv) {
 
 #ifdef STARCHY_KANTI
     kt_init();
+    kt_speed(sp.speed);
 #else
     Mapped mf, pf;
     if (!map_file(&mf, model_path)) { fprintf(stderr, "starchy: cannot open %s\n", model_path); return 1; }

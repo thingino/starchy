@@ -3,6 +3,7 @@
 // does (FNV-1a of the 24 kHz PCM): expected.txt is its output, and every build must give it.
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include "kt.h"
 
@@ -16,9 +17,10 @@ static void checksum(const int16_t *pcm, int n, void *user) {
 }
 
 int main(int argc, char **argv) {
-    FILE *in = argc == 2 ? fopen(argv[1], "r") : NULL;
-    if (!in) { fprintf(stderr, "usage: check FILE\n"); return 2; }
+    FILE *in = argc == 2 || argc == 3 ? fopen(argv[1], "r") : NULL;
+    if (!in) { fprintf(stderr, "usage: check FILE [SPEED]\n"); return 2; }
     kt_init();
+    if (argc == 3) kt_speed((float)atof(argv[2]));
     char line[2000];
     for (int i = 1; fgets(line, sizeof line, in); i++) {
         line[strcspn(line, "\r\n")] = 0;

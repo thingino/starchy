@@ -8,6 +8,7 @@
 #define KT_HOP 192
 typedef void (*kt_sink)(const int16_t *pcm, int n, void *user);          /* up to 192 samples (8 ms) per call */
 void kt_init(void);                                                        /* unpack the tables */
+void kt_speed(float speed);                                                 /* 1 = the voice's own timing (default); 2 = twice as fast */
 int kt_say(const char *text, uint32_t seed, kt_sink out, void *user);      /* returns samples written, < 0 on error */
 int kt_text(const char *text, uint8_t *ids, int max);                      /* phoneme ids: ids[1..n-1]; returns n (max-1 when cut short) */
 int kt_speak(const uint8_t *ids, int n, uint32_t seed, kt_sink out, void *user);

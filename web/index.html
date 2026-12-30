@@ -104,7 +104,7 @@ select { min-width: 0; max-width: 100%; padding: 4px 8px; border-radius: 6px; bo
         voice with 4-bit weights and the dizione phonemizer, which reads numbers, dates, times, money and IP
         addresses. Small: the
         <a href="https://github.com/kantiai/kanti-tts">Kanti Tiny</a> voice by Kanti AI with its own text
-        reader, for cameras short on flash; one speed, and more mistakes on rare words and names
+        reader, for cameras short on flash; it makes more mistakes on rare words and names
         (<a href="KANTI-NOTICE.txt">notice</a>, <a href="CMUDICT-LICENSE.txt">CMUdict license</a>).
         Source, camera builds and licenses:
         <a href="https://github.com/thingino/starchy">github.com/thingino/starchy</a>.</p>
@@ -158,7 +158,7 @@ function speak() {
     $('wav').disabled = true;
     status('Speaking…');
     engine.worker.postMessage({ id: current, text, voice: engine.small ? 0 : Number($('voice').value || 0),
-                                speed: engine.small ? 1 : Number($('speed').value), rate });
+                                speed: Number($('speed').value), rate });
 }
 
 function play(pcm) {
@@ -176,9 +176,6 @@ function play(pcm) {
 }
 
 function showEngine() {
-    $('speed').disabled = engine.small;
-    $('speed').title = engine.small ? 'The small voice has one speed' : '';
-    $('speedValue').textContent = engine.small ? '1.00' : Number($('speed').value).toFixed(2);
     $('voiceLabel').hidden = engine.small || $('voice').length < 2;
     $('speak').disabled = !engine.ready;
     if (engine.error) status(engine.error, true);

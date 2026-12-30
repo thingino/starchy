@@ -81,7 +81,8 @@ starchy "Motion detected at the front door." | aplay -f S16_LE -r 16000 -c 1
 ```
 
 Same text input and raw PCM output, 16 kHz by default or `-r 24000` (the voice's own rate), and `-w`.
-It has one voice and one speed: `-m`, `-p`, other `-v` and other `-s` are refused with a message.
+`-s` works as in the standard build. It has one voice: `-m`, `-p` and other `-v` are refused with a
+message.
 The [browser demo](https://thingino.github.io/starchy/) has both voices (`KANTI=1 starchy/build.sh wasm`).
 
 | | starchy | Kanti Tiny build |
