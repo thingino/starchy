@@ -139,7 +139,7 @@ COLD static int push(const kt_stack *S, kt_run *R, float *x, int J, int D, int t
 }
 
 /* ---- the sound half */
-static int16_t r_sh[2048], r_sn[2048]; static float g_ola[WIN], g_aH[2][NBP] A16, g_aN[2][NBP] A16, g_ph[2][NBP] A16, g_Y[4][NBP] A16, g_S[4][NBP] A16;
+static int16_t r_sh[2048], r_sn[2048]; static float g_H[4][NBP] A16, g_N[4][NBP] A16, g_P[4 * KT_NPH] A16, g_ola[WIN], g_aH[2][NBP] A16, g_aN[2][NBP] A16, g_ph[2][NBP] A16, g_Y[4][NBP] A16, g_S[4][NBP] A16;
 #define SRC 4096.0f             /* fixed point of the two source rings */
 typedef struct { uint32_t ph, rs; int src, T, n, done, K; float rK; kt_sink out; void *user; } kt_syn;
 static kt_syn Q; static float hz[256]; static uint8_t vu[256];                       /* pitch and voicing of the frames (ring) */
@@ -184,16 +184,25 @@ COLD static void emit(int j) {                                                  
     if (k) { Q.out(pcm, k, Q.user); Q.done += k; }
     memmove(g_ola, g_ola + HOP, (WIN - HOP) * sizeof(float)); memset(g_ola + WIN - HOP, 0, HOP * sizeof(float));
 }
-static void frames2(int j, const float *C, int two) {                                /* frames j and j + 1 (two = 0: only j) */
-    const int8_t *mt = (const int8_t *)kt_ram + KT_MEANS; const uint8_t *ks = kt_ram + KT_BSCALE; float x[2 * KT_NC]; const int nr = two + 1;
-    for (int r = 0; r < nr; r++) for (int k = 0; k < KT_NC; k++) x[r * KT_NC + k] = C[r * KT_NC + k] * g_scale[ks[k] ^ 128] * kt_bss;
+/* The three gain and phase layers for up to 4 frames at once: the matmul kernels take 4 rows a pass. */
+static void heads(const float *C, int n, int voiced) {
+    const uint8_t *ks = kt_ram + KT_BSCALE; float x[4 * KT_NC];
+    for (int r = 0; r < n; r++) for (int k = 0; k < KT_NC; k++) x[r * KT_NC + k] = C[r * KT_NC + k] * g_scale[ks[k] ^ 128] * kt_bss;
+    PF(6, if (voiced) lin(&g_wk, &kt_BH, x, n, KT_NC, g_H[0], NBP); lin(&g_wk, &kt_BN, x + KT_RH, n, KT_NC, g_N[0], NBP));
+#if KT_RP
+    if (voiced) lin(&g_wk, &kt_BP, x + KT_RH + KT_RN, n, KT_NC, g_P, KT_NPH);
+#endif
+}
+static void frames2(int j, int at, int two) {                                        /* frames j and j + 1 (two = 0: only j), rows at.. of heads() */
+    const int8_t *mt = (const int8_t *)kt_ram + KT_MEANS; const int nr = two + 1;
     const int voiced = sounds(r_sh, j) || (two && sounds(r_sh, j + 1));   /* else neither aH nor the phase is read */
-    PF(6, if (voiced) lin(&g_wk, &kt_BH, x, nr, KT_NC, g_aH[0], NBP); lin(&g_wk, &kt_BN, x + KT_RH, nr, KT_NC, g_aN[0], NBP)); if (!two) memset(g_aH[1], 0, sizeof g_aH[1]);
+    if (voiced) memcpy(g_aH, g_H[at], (size_t)nr * sizeof g_aH[0]);
+    memcpy(g_aN, g_N[at], (size_t)nr * sizeof g_aN[0]); if (!two) memset(g_aH[1], 0, sizeof g_aH[1]);
     for (int r = 0; r < nr; r++) for (int b = 0; b < NB; b++) { if (voiced) { float a = g_aH[r][b] + (float)mt[b] * kt_mHs; g_aH[r][b] = a > 6.0f ? 6.0f : a < -12.0f ? -12.0f : a; } float a = g_aN[r][b] + (float)mt[NB + b] * kt_mNs; g_aN[r][b] = a > 6.0f ? 6.0f : a; }
     /* phase: alpha x minimum phase + beta + a learned part below 4 kHz */
     PF(7, if (voiced) { join2(g_aH[0], NULL, g_aH[1], NULL); for (int i = 0; i < NFFT; i++) { const float w = i == 0 || i == NFFT / 2 ? 1.0f / NFFT : i < NFFT / 2 ? 2.0f / NFFT : 0.0f; g_fr[i] *= w; g_fi[i] *= w; } fftn(g_fr, g_fi); split2(NULL, g_ph[0], NULL, g_ph[1]); });
 #if KT_RP
-    float *rp = g_Y[0]; if (voiced) lin(&g_wk, &kt_BP, x + KT_RH + KT_RN, nr, KT_NC, rp, KT_NPH);
+    const float *rp = g_P + at * KT_NPH;
     for (int r = 0; voiced && r < nr; r++) for (int b = 0; b < NB; b++) { g_ph[r][b] = g_ph[r][b] * ((float)mt[2 * NB + b] * kt_pas) + (float)mt[3 * NB + b] * kt_pbs + (b < KT_NPH ? rp[r * KT_NPH + b] : 0.0f); }
 #endif
     for (int r = 0; r < nr; r++) {
@@ -210,10 +219,12 @@ static void frames2(int j, const float *C, int two) {                           
 }
 static void synth_job(void *arg) {
     const kt_job *q = arg;
-    for (int k = 0; k < q->n; k += 2) {
-        const int two = k + 1 < q->n, end = q->last && k + 2 >= q->n; int need = (q->j + k + two) * HOP + WIN / 2; if (need > Q.n || end) need = Q.n;
+    for (int k = 0; k < q->n; k += 4) {
+        const int n = q->n - k < 4 ? q->n - k : 4, end = q->last && k + 4 >= q->n; int need = (q->j + k + n - 1) * HOP + WIN / 2; if (need > Q.n || end) need = Q.n;
         while (Q.src < need) { int i0 = Q.src < HOP / 2 ? 0 : (Q.src - HOP / 2) / HOP, i1 = i0 + 1 < Q.T ? i0 + 1 : Q.T - 1, e = (i0 + 1) * HOP + HOP / 2; if (Q.src < HOP / 2) { i1 = 0; e = HOP / 2; } if (e > need) e = need; PF(12, source(i0, i1, Q.src, e)); Q.src = e; }
-        frames2(q->j + k, q->C + k * KT_NC, two);
+        int voiced = 0; for (int i = 0; i < n && !voiced; i++) voiced = sounds(r_sh, q->j + k + i);
+        heads(q->C + k * KT_NC, n, voiced);
+        for (int i = 0; i < n; i += 2) frames2(q->j + k + i, i, i + 1 < n);
     }
     if (q->last) { emit(q->j + q->n); emit(q->j + q->n + 1); }
 }
