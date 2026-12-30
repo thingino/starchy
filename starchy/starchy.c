@@ -552,6 +552,15 @@ static bool has_blob(const tv_file *f, const char *name) {
 // total time, seconds of audio); or until 8 s are queued. STALL trades a slightly longer pause for
 // an earlier start; the writer's silence padding covers it and any misjudgment.
 #define STALL 0.5
+#ifdef STARCHY_KANTI
+#define TRUST 0.4       // seconds of audio before the measured rate means anything
+#define RATE_MARGIN 1.2
+#define RATE_MIN 1.25   // a chip making audio less than this many times faster than real time is slow
+// A vocoder chunk's blocks come out milliseconds apart: a T21N running at 1.0x reads 5x over 10 ms
+// of audio, up to 1.4x over 70 ms and 1.2x over TRUST. At SURE_RATE, SURE_AFTER of audio is enough.
+#define SURE_AFTER 0.1
+#define SURE_RATE 1.5
+#endif
 static struct {
     const Tokens *tokens;
     const bool *skip;
@@ -568,7 +577,11 @@ static bool covered(double avail, double elapsed) {
     for (int j = plan.cur + 1; j < plan.k; j++) any |= !plan.skip[j];
     if (!any) return true;
     if (plan.n_sum == 0) return false;
-    const double first = plan.first_sum / plan.n_sum, total = plan.total_sum / plan.n_sum, audio = plan.audio_sum / plan.n_sum;
+    double first = plan.first_sum / plan.n_sum, total = plan.total_sum / plan.n_sum, audio = plan.audio_sum / plan.n_sum;
+#ifdef STARCHY_KANTI
+    // A slow chip has no room to be wrong: margins on its rate, and no pause taken knowingly.
+    if (total * RATE_MIN > audio) total = fmax(total * RATE_MARGIN, audio * RATE_MIN), avail -= STALL;
+#endif
     for (int j = plan.cur + 1; j < plan.k; j++) {
         if (plan.skip[j]) continue;
         const double n = (double)plan.tokens[j].n;
@@ -592,13 +605,10 @@ static bool covered(double avail, double elapsed) {
 #endif
 
 #ifdef STARCHY_KANTI
-// Below that speed it can still start as soon as the queue holds what the rest of the text will fall
+// Below that rate it can still start as soon as the queue holds what the rest of the text will fall
 // behind by. The current sentence's length is known, a later one is taken at the most its phoneme
 // ids can give. The load on a camera changes from one tenth of a second to the next, so the measured
 // rate gets a margin and is never taken for better than RATE_MIN.
-#define TRUST 0.4       // seconds of audio before the measured rate means anything
-#define RATE_MARGIN 1.2
-#define RATE_MIN 1.25   // seconds of work per second of audio
 #define SLACK 0.4       // late blocks, and trailing silence that will be trimmed
 #define LATER_S 0.6     // a later sentence has at most this much audio at speed 1, plus LATER_ID_S per
 #define LATER_ID_S 0.065 // phoneme id and LATER_PAUSE_S per punctuation mark among them (measured over
@@ -606,12 +616,6 @@ static bool covered(double avail, double elapsed) {
 #define LATER_WAIT 0.2  // and before its first block this much plus the current one's time to it, scaled
 #define FIXED_IDS 30    // by the ids, a sentence's fixed cost counting as this many
 #define LONG_IDS 30     // shorter sentences give no usable rate for the ones after them
-// A T10 runs at about 1.2 but its first blocks can burst past 1.5: below SURE, judge over TRUST.
-#ifdef TV_MXU2
-#define SURE 1.8
-#else
-#define SURE 1.5
-#endif
 static bool outlasts(const Stream *s, double queued) {
     const double made = (double)(s->raw - s->raw_first) / 24000.0;
     if (s->clause || made < TRUST) return false;
@@ -642,7 +646,8 @@ static void release_early(const Stream *s) {
     const double dt = now() - s->t_first, queued = out_queued_seconds();
     const double speed = (double)(s->raw - s->raw_first) / 24000.0 / dt;
 #ifdef STARCHY_KANTI
-    const bool fast = speed >= SURE || (speed >= 1.5 && s->raw - s->raw_first >= TRUST * 24000);
+    const double made = (double)(s->raw - s->raw_first) / 24000.0;
+    const bool fast = (speed >= SURE_RATE && made >= SURE_AFTER) || (speed >= RATE_MIN && made >= TRUST);
     if (queued < HEAD_START) return;
     if (!fast) {
         if (outlasts(s, queued)) out_margin = HEAD_START / 2, out_release();

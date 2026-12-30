@@ -343,19 +343,19 @@ micro-voca, news female, 4 bits: a 5.5 s sentence synthesizes in 0.95 s (about 0
 all text first and holds playback until the queued audio covers the remaining sentences' compute.
 From a sentence's second vocoder block on it measures the vocoder's speed and may release playback
 there (T23 0.3-1.9 s sooner, T31 0.15 s, same output, no padding), with 0.6 s of audio queued, or 0.2 s in the Kanti build.
-Kanti's vocoder below 1.5x real time (T21N) can still start early: `kt_samples()`
-gives the current sentence's exact length, a later one is bounded from its phoneme ids
-((0.6 + 0.065 per id + 0.1 per punctuation mark) / speed seconds, never exceeded over 750 sentences)
-plus its encoding time, and only while the current sentence has at least 30 ids (a shorter one gives
-no usable rate). (On MXU2, 1.5-1.8x also counts only over 0.4 s: a T10 runs at 1.2x and bursts.) The
-queue need only hold what the rest will fall behind by (rate measured over 0.4 s of audio, +20%, at
-least 1.25 s/s, plus 0.4 s; blocks of 64 ms take 59 ms median, 110 ms at p95, 190 ms at worst while
-the camera streams). T21N sound after 1.4-2.8 s for one sentence, was 3.8-8.8; long texts of several
-sentences 9 -> 4 s. Not free of padding on a T21N: of 65 live runs over 13 texts, streaming padded
-6-10 (1.5-1.8 s in all), with an RTSP client 25 (15 s), mostly 50 ms steps in texts of short
-sentences and as often without the later-sentence rule; v0.2.1 padded 30 (61 s) and 32 (81 s). Under
-a CPU hog (39 runs): 77 s, 82 s without the rule, v0.2.1 67 s with first sound twice as late.
-`-w` caps the hold;
+Kanti plays during a sentence once the vocoder has made 0.4 s of audio at 1.25x real time, or 0.1 s
+at 1.5x. Shorter readings are noise: the blocks of one vocoder chunk come milliseconds apart, so a
+T21N running at 1.0x reads 5x over 10 ms (up to 1.4x over 70 ms, 1.2x over 0.4 s). Below 1.25x it can
+still start early: `kt_samples()` gives the current sentence's exact length, a later one is bounded
+from its phoneme ids ((0.6 + 0.065 per id + 0.1 per punctuation mark) / speed seconds, never exceeded
+over 750 sentences) plus its encoding time, only while the current sentence has at least 30 ids, and
+the queue need only hold what the rest will fall behind by (rate measured over 0.4 s of audio, +20%,
+at least 1.25 s/s, plus 0.4 s; blocks of 64 ms take 59 ms median, 110 ms at p95, 190 ms at worst while
+the camera streams). Between sentences a slow chip (under 1.25x) gets the same margins on the rates
+measured so far and no planned pause. T21N live, 13 texts: silence added in 0 of 65 runs streaming,
+2 of 65 with an RTSP client (0.25 s), 5 of 39 under a CPU hog (1.1 s); median first sound
+2.35 / 2.6 / 7.4 s. A long text of several sentences starts in about half the time it takes on
+main (9.7 -> 4.9 s with an RTSP client). `-w` caps the hold;
 the deficit then becomes pauses between sentences (T21N: sound after 3.6-5.8 s instead of 10-20 s,
 with 6-11 s of pauses). Priority does not help without hurting video: on the T23 `nice -19` is ~20%
 faster but main-stream frames arrive up to 364 ms late (41 ms at nice 0); `nice -10` gains nothing
