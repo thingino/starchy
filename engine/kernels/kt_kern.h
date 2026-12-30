@@ -21,6 +21,18 @@ void kk_lin(const kk_layer *L, const int8_t *xq, const float *sx, int J, float *
 // Quantizes x[n] to q[st] (zero padded) with the scale max|x| / 127; returns max|x|.
 float kk_quant(const float *x, int n, int st, int8_t *q);
 
+// Float loops of kt.c. Each does a leading part and returns how much; kt.c does the rest.
+// t[i] = (sum over n of (float)w[i * k + n] * z[n * stride + i]) * ts[i], i < D, in order of n.
+int kk_taps(float *t, int D, const float *z, int stride, const int8_t *w, int k, const float *ts);
+// f_gelu in place; tab: the GELU table.
+int kk_gelu(float *h, int n, const float *tab);
+// The radix-4 butterflies of one FFT stage (len >= 16) for k = 0 up to the returned count, in every
+// group. sine: kt_math.inc's table.
+int kk_fft4(float *re, float *im, int nfft, int len, const float *sine);
+// One frame's bins: noise source shaped by aN, plus (v) the pulse source shaped by aH and phase ph.
+// S: the spectra, 4 rows of nb (pulse re, im, noise re, im).
+int kk_bins(float *yr, float *yi, const float *aN, const float *aH, const float *ph, const float *S, int nb, int v, const float *sine);
+
 // ---- portable versions, used by the files that do not take a kernel over
 
 static inline void kk_unpack_c(int bits, const uint8_t *b, int8_t *o, int n) {

@@ -33,6 +33,7 @@ AI v4f32 vitof(v4i32 i) { return VSUB((v4f32)VADDI(i, VW(0x4B400000)), (v4f32)VW
 void kk_init(void) {}
 
 // shufv(a, b, c)[i] = (c[i] & 1 ? a : b)[c[i] >> 1]
+static int g_mxu2_zero;             // read through volatile: unknown to the compiler
 static const v16i8 SH_E = {1, 3, 5, 7, 17, 19, 21, 23, 0, 2, 4, 6, 16, 18, 20, 22};
 static const v16i8 SH_O = {9, 11, 13, 15, 25, 27, 29, 31, 8, 10, 12, 14, 24, 26, 28, 30};
 
@@ -203,4 +204,164 @@ float kk_quant(const float *x, int n, int st, int8_t *q) {
     round_mxu2(x, inv, n16, q);
     kk_round_c(x, inv, n16, n, st, q);
     return m;
+}
+
+// ---------------------------------------------------------------- float loops
+
+// A product that is added to something: passed through an xor with a zero the compiler cannot
+// know, so that it stays a separate, rounded operation.
+#define OPAQUE_ZERO() ((v16i8)VW(*(volatile int *)&g_mxu2_zero))
+AI v4f32 vprod(v4f32 a, v4f32 b, v16i8 z) { return (v4f32)__builtin_mxu2_xorv((v16i8)VMUL(a, b), z); }
+AI v4i32 vround(v4f32 x) { return (v4i32)__builtin_mxu2_sub_w((v4i32)VADD(x, VF(12582912.0f)), VW(0x4B400000)); }    // f_round
+AI v4f32 vsel(v4f32 a, v4f32 b, v4i32 mask) {       // mask ? b : a
+    return (v4f32)__builtin_mxu2_xorv((v16i8)a, (v16i8)__builtin_mxu2_andv(__builtin_mxu2_xorv((v16i8)a, (v16i8)b), (v16i8)mask));
+}
+
+#define TAPS_MAX 9
+#define TAPS_D 512
+static LEAF void taps_mxu2(float *t, int n4, const float *z, int stride, const float *w, int D, int k, const float *ts) {
+    const v16i8 zz = OPAQUE_ZERO();
+    for (int i = 0; i < n4; i += 4) {
+        v4f32 v = VF(0.0f);
+        for (int n = 0; n < k; n++) v = VADD(v, vprod(*(const v4f_ua *)(w + n * D + i), LDF(z + (size_t)n * stride + i), zz));
+        STF(t + i, VMUL(v, LDF(ts + i)));
+    }
+}
+
+int kk_taps(float *t, int D, const float *z, int stride, const int8_t *w, int k, const float *ts) {
+    static float wf[TAPS_MAX * TAPS_D] __attribute__((aligned(16)));
+    static const int8_t *have;
+    if (k > TAPS_MAX || D > TAPS_D) return 0;
+    if (w != have) {                    // one pass's weights serve all its rows
+        for (int i = 0; i < D; i++)
+            for (int n = 0; n < k; n++) wf[n * D + i] = (float)w[i * k + n];
+        have = w;
+    }
+    taps_mxu2(t, D & ~3, z, stride, wf, D, k, ts);
+    return D & ~3;
+}
+
+static LEAF void gelu_mxu2(float *h, int n4, const float *tab) {
+    const v16i8 zz = OPAQUE_ZERO();
+    const v4f32 six = VF(6.0f), msix = VF(-6.0f), top = VF(768.0f), two23 = VF(8388608.0f);
+    int32_t idx[4] __attribute__((aligned(16)));
+    float a[4] __attribute__((aligned(16))), b[4] __attribute__((aligned(16)));
+    for (int i = 0; i < n4; i += 4) {
+        const v4f32 u = LDF(h + i);
+        v4f32 t = vprod(VADD(u, six), VF(64.0f), zz);
+        t = __builtin_mxu2_fmax_w(__builtin_mxu2_fmin_w(t, top), VF(0.0f));
+        // truncation: round to nearest, then one less where that went up
+        const v4f32 m = VSUB(VADD(t, two23), two23);
+        const v4f32 fi = vsel(m, VSUB(m, VF(1.0f)), __builtin_mxu2_fclt_w(t, m));
+        *(v4i32 *)idx = vround(fi);
+        const float *p0 = tab + idx[0], *p1 = tab + idx[1], *p2 = tab + idx[2], *p3 = tab + idx[3];
+        a[0] = p0[0]; a[1] = p1[0]; a[2] = p2[0]; a[3] = p3[0];
+        b[0] = p0[1]; b[1] = p1[1]; b[2] = p2[1]; b[3] = p3[1];
+        const v4f32 va = *(const v4f32 *)a;
+        v4f32 r = VADD(va, vprod(VSUB(t, fi), VSUB(*(const v4f32 *)b, va), zz));
+        r = vsel(r, VF(0.0f), __builtin_mxu2_fcle_w(u, msix));
+        r = vsel(r, u, __builtin_mxu2_fcle_w(six, u));
+        STF(h + i, r);
+    }
+}
+
+int kk_gelu(float *h, int n, const float *tab) {
+    gelu_mxu2(h, n & ~3, tab);
+    return n & ~3;
+}
+
+// Twiddles of the stages len = 16, 64, 256, 1024: per stage w1r, w1i, w2r, w2i, w3r, w3i, q each.
+static float g_tw[6 * (4 + 16 + 64 + 256)] __attribute__((aligned(16)));
+
+static LEAF void fft4_mxu2(float *re, float *im, int nfft, int len, const float *tw) {
+    const v16i8 zz = OPAQUE_ZERO();
+    const int q = len >> 2;
+    for (int k = 0; k < q; k += 4) {
+        const v4f32 w1r = *(const v4f32 *)(tw + k), w1i = *(const v4f32 *)(tw + q + k);
+        const v4f32 w2r = *(const v4f32 *)(tw + 2 * q + k), w2i = *(const v4f32 *)(tw + 3 * q + k);
+        const v4f32 w3r = *(const v4f32 *)(tw + 4 * q + k), w3i = *(const v4f32 *)(tw + 5 * q + k);
+        for (float *pr = re + k, *pi = im + k; pr < re + nfft; pr += len, pi += len) {
+            const v4f32 a0r = LDF(pr), a0i = LDF(pi), x1r = LDF(pr + q), x1i = LDF(pi + q);
+            const v4f32 x2r = LDF(pr + 2 * q), x2i = LDF(pi + 2 * q), x3r = LDF(pr + 3 * q), x3i = LDF(pi + 3 * q);
+            const v4f32 b1r = VSUB(vprod(x1r, w1r, zz), vprod(x1i, w1i, zz)), b1i = VADD(vprod(x1r, w1i, zz), vprod(x1i, w1r, zz));
+            const v4f32 b2r = VSUB(vprod(x2r, w2r, zz), vprod(x2i, w2i, zz)), b2i = VADD(vprod(x2r, w2i, zz), vprod(x2i, w2r, zz));
+            const v4f32 b3r = VSUB(vprod(x3r, w3r, zz), vprod(x3i, w3i, zz)), b3i = VADD(vprod(x3r, w3i, zz), vprod(x3i, w3r, zz));
+            const v4f32 t0r = VADD(a0r, b2r), t0i = VADD(a0i, b2i), t1r = VSUB(a0r, b2r), t1i = VSUB(a0i, b2i);
+            const v4f32 t2r = VADD(b1r, b3r), t2i = VADD(b1i, b3i), t3r = VSUB(b1r, b3r), t3i = VSUB(b1i, b3i);
+            STF(pr, VADD(t0r, t2r)); STF(pi, VADD(t0i, t2i)); STF(pr + 2 * q, VSUB(t0r, t2r)); STF(pi + 2 * q, VSUB(t0i, t2i));
+            STF(pr + q, VADD(t1r, t3i)); STF(pi + q, VSUB(t1i, t3r)); STF(pr + 3 * q, VSUB(t1r, t3i)); STF(pi + 3 * q, VADD(t1i, t3r));
+        }
+    }
+}
+
+int kk_fft4(float *re, float *im, int nfft, int len, const float *sine) {
+    static int made;
+    if (nfft != 1024) return 0;
+    if (!made) {
+        float *t = g_tw;
+        for (int l = 16; l <= 1024; l <<= 2)
+            for (int m = 1, q = l >> 2; m <= 3; m++, t += 2 * q)
+                for (int k = 0; k < q; k++) {
+                    const int a = m * k * (nfft / l);
+                    t[k] = sine[a + 256];
+                    t[q + k] = -sine[a];
+                }
+        made = 1;
+    }
+    const float *t = g_tw;
+    for (int l = 16; l < len; l <<= 2) t += 6 * (l >> 2);
+    fft4_mxu2(re, im, nfft, len, t);
+    return len >> 2;
+}
+
+// f_exp on 4 values
+AI v4f32 vexp(v4f32 x, v16i8 zz) {
+    const v4f32 kf = vprod(x, VF(1.44269504f), zz);
+    const v4i32 k = vround(kf);
+    const v4f32 r = vprod(VSUB(kf, vitof(k)), VF(0.693147182f), zz);
+    v4f32 p = VADD(VF(0.0416666679f), vprod(r, VF(0.00833333377f), zz));
+    p = VADD(VF(0.166666672f), vprod(r, p, zz));
+    p = VADD(VF(0.5f), vprod(r, p, zz));
+    p = VADD(VF(1.0f), vprod(r, p, zz));
+    p = VADD(VF(1.0f), vprod(r, p, zz));
+    return vprod(p, (v4f32)__builtin_mxu2_slli_w(__builtin_mxu2_add_w(k, VW(127)), 23), zz);
+}
+
+// s32 on 4 phases: the sine table, interpolated
+AI v4f32 vsine(v4i32 p, const float *sine, v16i8 zz) {
+    int32_t idx[4] __attribute__((aligned(16)));
+    float a[4] __attribute__((aligned(16))), b[4] __attribute__((aligned(16)));
+    *(v4i32 *)idx = __builtin_mxu2_srli_w(p, 22);
+    const float *p0 = sine + idx[0], *p1 = sine + idx[1], *p2 = sine + idx[2], *p3 = sine + idx[3];
+    a[0] = p0[0]; a[1] = p1[0]; a[2] = p2[0]; a[3] = p3[0];
+    b[0] = p0[1]; b[1] = p1[1]; b[2] = p2[1]; b[3] = p3[1];
+    const v4f32 va = *(const v4f32 *)a;
+    const v4i32 low = (v4i32)__builtin_mxu2_andv((v16i8)p, (v16i8)VW(0x3FFFFF));
+    const v4f32 frac = vprod(vitof(low), VF(2.38418579e-7f), zz);
+    return VADD(va, vprod(VSUB(*(const v4f32 *)b, va), frac, zz));
+}
+
+static LEAF void bins_mxu2(float *yr, float *yi, const float *aN, const float *aH, const float *ph, const float *S, int nb, int n4,
+                           int v, const float *sine) {
+    const v16i8 zz = OPAQUE_ZERO();
+    for (int b = 0; b < n4; b += 4) {
+        const v4f32 mn = vexp(LDF(aN + b), zz);
+        v4f32 re = vprod(mn, LDF(S + 2 * nb + b), zz), im = vprod(mn, LDF(S + 3 * nb + b), zz);
+        if (v) {
+            const v4f32 m = vexp(LDF(aH + b), zz);
+            const v4i32 p = __builtin_mxu2_slli_w(vround(vprod(LDF(ph + b), VF(10430.3784f), zz)), 16);
+            const v4f32 s = vprod(vsine(p, sine, zz), m, zz);
+            const v4f32 c = vprod(vsine(__builtin_mxu2_add_w(p, VW(0x40000000)), sine, zz), m, zz);
+            const v4f32 s0 = LDF(S + b), s1 = LDF(S + nb + b);
+            re = VADD(re, VSUB(vprod(c, s0, zz), vprod(s, s1, zz)));
+            im = VADD(im, VADD(vprod(c, s1, zz), vprod(s, s0, zz)));
+        }
+        STF(yr + b, re);
+        STF(yi + b, im);
+    }
+}
+
+int kk_bins(float *yr, float *yi, const float *aN, const float *aH, const float *ph, const float *S, int nb, int v, const float *sine) {
+    bins_mxu2(yr, yi, aN, aH, ph, S, nb, nb & ~3, v, sine);
+    return nb & ~3;
 }

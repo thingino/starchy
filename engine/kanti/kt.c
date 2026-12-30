@@ -107,11 +107,11 @@ static void run_pass(const kt_stack *S, const kt_pass *p, const float *x, float 
     const int k = p->k, c = k / 2; const uint8_t *q = kt_ram + p->t; const int8_t *g = (const int8_t *)q + D, *bi = g + D, *re = bi + D, *w = re + D; float ts[DMAX]; for (int i = 0; i < D; i++) ts[i] = scale(p->t, i) * p->dss;
     for (int j = 0; j < J; j++) {
         float *t = g_t + j * D; const float *r = x + (j - c * p->d) * D; const int dD = p->d * D;
-        PF(2, for (int i = 0; i < D; i++) { const int8_t *a = w + i * k; const float *z = r + i; float v = 0.0f; for (int n = 0; n < k; n++, z += dD) v += (float)a[n] * *z; t[i] = v * ts[i]; });
+        PF(2, for (int i = kk_taps(t, D, r, dD, w, k, ts); i < D; i++) { const int8_t *a = w + i * k; const float *z = r + i; float v = 0.0f; for (int n = 0; n < k; n++, z += dD) v += (float)a[n] * *z; t[i] = v * ts[i]; });
         PF(3, norm(t, D); for (int i = 0; i < D; i++) t[i] = t[i] * ((float)g[i] * p->gs) + (float)bi[i] * p->bs);
     }
     const kt_lin *up = S->up + p->u, *dn = S->dn + p->u; const int E = up->out; PF(4, lin(&g_wk, up, g_t, J, D, g_h, E));
-    PF(5, for (int i = 0; i < J * E; i++) g_h[i] = f_gelu(g_h[i]));
+    PF(5, for (int i = kk_gelu(g_h, J * E, g_gelu); i < J * E; i++) g_h[i] = f_gelu(g_h[i]));
     PF(4, lin(&g_wk, dn, g_h, J, E, g_t, D));
     for (int j = 0; j < J; j++) for (int i = 0; i < D; i++) y[j * D + i] = x[j * D + i] + g_t[j * D + i] * ((float)re[i] * p->rs);
 }
@@ -184,7 +184,7 @@ static void frames2(int j, const float *C, int two) {                           
 #endif
     for (int r = 0; r < nr; r++) {
         int v = 0; PF(8, v = fill(r_sh, j + r, 2.0f / (SRC * 256.0f), g_fr); fill(r_sn, j + r, 1.0f / (32768.0f * 256.0f), g_fi); fftn(g_fr, g_fi); split2(g_S[0], g_S[1], g_S[2], g_S[3])); float *yr = g_Y[2 * r], *yi = g_Y[2 * r + 1];
-        PF(9, for (int b = 0; b < NB; b++) {
+        PF(9, for (int b = kk_bins(yr, yi, g_aN[r], g_aH[r], g_ph[r], g_S[0], NB, v, g_sin); b < NB; b++) {
             const float mn = f_exp(g_aN[r][b]); float re = mn * g_S[2][b], im = mn * g_S[3][b];
             if (v) { float s, c; const float m = f_exp(g_aH[r][b]); f_sincos(g_ph[r][b], &s, &c); s *= m; c *= m; re += c * g_S[0][b] - s * g_S[1][b]; im += c * g_S[1][b] + s * g_S[0][b]; }
             yr[b] = re; yi[b] = im;
