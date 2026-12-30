@@ -27,6 +27,7 @@ the model code) and write to `out/`.
 |---|---|
 | `engine/` | The engine in portable C: `tv.c` model, `tv_dsp.c` vocoder, `tv_kernels.h` backend interface |
 | `engine/kernels/` | The instruction-set code: `generic.c` (portable int8 kernels) plus, per build target, one kernel file behind `kern.h` (`isa_none.c`, `mips_ps.c`, `mips_mxu2.c`, `mips_mxu3.c`) and one float-loop file behind `kern_float.h` (`float_none.c`, `mips_ps_float.c`, `mips_mxu2_float.c`) |
+| `engine/kanti/` | The small build's engine and voice (`KANTI=1`, below) |
 | `engine/tv_kernels_ref.c` | Portable reference backend; emulates the ESP32-S3 accumulator (20-bit saturating lanes) |
 | `engine/host/` | `tvhost`: runs the engine on a test vector and compares every tensor with the golden dump |
 | `dizione_c/` | The phonemizer in C (text normalization, dictionary, morphology, homographs, unknown-word GRU) |
@@ -120,6 +121,32 @@ code is `tv_dsp.c`'s `rintf`: the MXU2 build keeps libm's (its vector loops roun
 New CPU: copy `isa_none.c` and `float_none.c`, take over one kernel or loop at a time, add a build
 target in `starchy/build.sh`, and keep the output identical to the `_none` files on the same CPU
 (the six test vectors' md5).
+
+## Kanti Tiny build (`KANTI=1`)
+
+`engine/kanti/` is upstream [kanti-tts](https://github.com/kantiai/kanti-tts) `engine/` at e451882
+(imported verbatim in its own commit, then adapted), behind the same `starchy.c` (`STARCHY_KANTI`).
+int8 matmuls with 3/4-bit packed weights (unpacked from a range-coded stream into ~238 KB at
+start), float32 for the rest, 24 kHz. Kernels: `engine/kernels/kt_kern.h` with `kt_none.c`
+(portable), `kt_mxu2.c`, `kt_ps.c` + `kt_ps_float.c`, `kt_mxu3.c`.
+
+The spec is upstream's x86-64 output, sample for sample: `tests/kanti/gate.sh` (50 upstream
+sentences plus camera sentences; `TARGET=t31|mips|xburst2` builds the checker for a board).
+
+- **Fused multiply-adds:** GCC forms `madd.s` even with `-ffp-contract=off`, and whether it is
+  fused depends on FCSR.MAC2008. The build uses `-mno-madd4`. Vector code must not let GCC fuse
+  `fmul_w` + `fadd_w` into `fmadd_w` either (see the barrier in `kt_mxu2.c`).
+- **Weight memory**, 3.7 s sentence: T31 packed + SIMD unpack per tile 1.52 s / 1.3 MB peak, int8
+  copy 1.52 s / 1.8 MB (kept packed). T21 nibble pairs + float table 4.0 s / 1.6 MB, int8 copy
+  4.5 s / 1.9 MB, unpack per call 6.5 s / 1.35 MB, float copy 4.2 s / 3.5 MB (kept nibble pairs).
+  XBurst2 unpacks once into the `sr1macssb` layout. A failed allocation falls back to the portable
+  matmul.
+- **Sizes** (dynamic, stripped / squashfs xz): t31 300,788 / 260,165, mips 300,824 / 261,141,
+  xburst2 300,808 / 259,249 bytes. `-Os` for the engine saves 1-4 KB at most: not worth the speed.
+- **Text front end** reads wrong: MAC addresses ("aa:bb" as "ah, b"), IPv6 address groups (as
+  numbers), "IR" and "PIR" (as words, not letters), "IPv6" (as "ipv six"). Times with seconds get a
+  pause before the seconds.
+- Not carried over from upstream: the ESP32 code and its second-core mode.
 
 ## MXU2 (`engine/kernels/mips_mxu2.c`, `starchy/build.sh t31`)
 

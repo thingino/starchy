@@ -80,6 +80,43 @@ sentences where synthesis falls behind (never within one). Running starchy at a 
 (`nice -n -19`) makes it about 20% faster on a T23 but delays video frames by up to 0.36 s while it
 speaks; at `nice -n -10` it gains nothing.
 
+## The small build: Kanti Tiny voice
+
+`KANTI=1 starchy/build.sh <target> out/starchy` builds a second, much smaller starchy that speaks
+with the [Kanti Tiny voice](https://github.com/kantiai/kanti-tts) instead. It is one binary with
+the voice inside: no data files, no micro-voca engine, no dizione. It is a different, smaller voice
+with a simpler reading of text, so listen to it before choosing it.
+
+```sh
+starchy "Motion detected at the front door." | aplay -f S16_LE -r 16000 -c 1
+```
+
+Same text input and raw PCM output, 16 kHz by default or `-r 24000` (the voice's own rate), and `-w`.
+It has one voice and one speed: `-m`, `-p`, other `-v` and other `-s` are refused with a message.
+There is no wasm build of it.
+
+| | starchy | Kanti Tiny build |
+|---|---|---|
+| On flash (squashfs, xz), binary and data | about 2.5 MB | about 260 KB |
+| Peak RAM while speaking | 9-11 MB | 1.3-2.1 MB |
+
+CPU seconds (user + system) for a 3.7 s sentence, measured on thingino cameras; both builds run
+on the same board:
+
+| SoC | SIMD | Build | starchy | Kanti Tiny | Kanti Tiny, portable C | Peak RSS |
+|---|---|---|---|---|---|---|
+| T21 | paired single | `mips` | 3.6 | 3.9 | 9.0 | 1.6 MB |
+| T30 | MXU2 | `t31` | 1.25 | 2.3 | | 1.3 MB |
+| T31 | MXU2 | `t31` | 0.74 | 1.4 | 5.6 | 1.3 MB |
+| T40 | MXU3 | `xburst2` | 0.74 | 0.75 | 4.8 | 2.1 MB |
+| T41 | MXU3 | `xburst2` | 0.85 | 1.0 | 4.6 | 2.1 MB |
+
+On a T21 neither build synthesizes much faster than real time while the camera streams.
+T10, T20, T23, T32 and A1 are untested with this build. ARM and other CPUs run the portable C.
+
+Every build of the Kanti Tiny engine gives the same samples as upstream's engine built for x86-64,
+on every board tested. `tests/kanti/gate.sh` checks that.
+
 ## Supported hardware
 
 Ingenic camera SoCs, measured on thingino cameras (5.5 s test sentence):
@@ -136,4 +173,6 @@ flash-constrained devices and for real time on SoCs without SIMD: see [docs/TRAI
 
 ## License
 
-Apache-2.0, see [LICENSE](LICENSE) and [NOTICE](NOTICE) for the works starchy is built from.
+Apache-2.0, see [LICENSE](LICENSE) and [NOTICE](NOTICE) for the works starchy is built from. A
+binary of the small build also needs [engine/kanti/NOTICE](engine/kanti/NOTICE) and
+[engine/kanti/CMUDICT-LICENSE](engine/kanti/CMUDICT-LICENSE) shipped with it.

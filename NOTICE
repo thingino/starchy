@@ -28,3 +28,10 @@ starchy is built from the following works, used under their licenses and modifie
   license) and dizione's homograph data, each under the license shipped with it
   (LICENSE.cmudict, LICENSE.homograph-data). Keep those licenses with any phonemizer.bin you
   distribute.
+
+- The small build's engine and voice (engine/kanti/), Kanti Tiny from kanti-tts by Kanti AI
+  (https://github.com/kantiai/kanti-tts, commit e451882), Apache License 2.0; see
+  engine/kanti/NOTICE. Modified: ESP32 code removed, kernel hooks for MXU2, MXU3 and paired
+  single (engine/kernels/kt_*), aligned buffers. Its name and logo are not licensed; starchy only
+  names the voice. Its pronunciation dictionary is made from the CMU Pronouncing Dictionary:
+  keep engine/kanti/CMUDICT-LICENSE with every copy, source or binary.
