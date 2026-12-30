@@ -12,8 +12,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-typedef double pair_t __attribute__((may_alias));       // two floats, moved by one ldc1/sdc1
-
 static int g_ps;
 static float g_i8f[256];                                // by the int8 value as a byte
 static float g_pair[256][2] __attribute__((aligned(8)));    // by a byte of two nibbles, each weight + 8
@@ -71,7 +69,7 @@ static const uint8_t *nibbles_of(const kk_layer *L) {
     if (c == LAYERS) return NULL;
     int blocks, bytes;
     const int g = kk_group(L, &blocks, &bytes), st = L->st;
-    uint8_t *n = malloc((size_t)L->out * st / 2);
+    uint8_t *n = malloc((size_t)L->out * st / 2 + 8);     // the kernel reads past the last row
     int8_t *rows = malloc((size_t)g * st);
     if (n && rows) {
         const uint8_t *w = L->w;
@@ -90,124 +88,121 @@ static const uint8_t *nibbles_of(const kk_layer *L) {
     return n;
 }
 
-// ps_dot_4x2 (ps_dot.h) that adds to the sums in o instead of starting from zero.
-static void ps_add_4x2(const float *x0, const float *x1, const float *x2, const float *x3, const float *y0,
-                       const float *y1, int np, float *o) {
+#define ST_MAX 1024
+#define ROWS_MAX 12
+#ifndef KCHUNK
+#define KCHUNK 336
+#endif
+#ifndef BLOCK
+#define BLOCK 16
+#endif
+// Adds to o the products of the input rows x0..x3 (floats, 8-byte aligned) with the weight rows of
+// nibble pairs n0, n1 over end - x0 floats (a multiple of 8): row r and column c are the lanes
+// o[4r + 2c] and o[4r + 2c + 1]. The weights go from their byte to the register through g_pair, so
+// they are never stored as floats. madd.ps takes 2 cycles and its latency is 13: 8 sums side by
+// side, a load or an integer instruction after each. Reads one step past every row.
+static void ps_nib_4x2(const float *x0, const float *x1, const float *x2, const float *x3, const uint8_t *n0,
+                       const uint8_t *n1, const float *end, float *o) {
     __asm__ volatile(
         ".set push\n .set noreorder\n"
-        "ldc1 $f0,0(%[o])\n ldc1 $f2,8(%[o])\n ldc1 $f4,16(%[o])\n ldc1 $f6,24(%[o])\n"
+        "ldc1 $f0,0(%[o])\n ldc1 $f2,8(%[o])\n ldc1 $f4,16(%[o])\n ldc1 $f6,24(%[o])\n "
         "ldc1 $f8,32(%[o])\n ldc1 $f10,40(%[o])\n ldc1 $f12,48(%[o])\n ldc1 $f14,56(%[o])\n"
-        "ldc1 $f24,0(%[y0])\n ldc1 $f26,0(%[y1])\n ldc1 $f16,0(%[x0])\n ldc1 $f18,0(%[x1])\n"
-        "ldc1 $f20,0(%[x2])\n ldc1 $f22,0(%[x3])\n"
+        "lbu $8,0(%[n0])\n lbu $9,0(%[n1])\n sll $8,$8,3\n sll $9,$9,3\n"
+        "ldxc1 $f24,$8(%[t])\n ldxc1 $f26,$9(%[t])\n"
+        "ldc1 $f16,0(%[x0])\n ldc1 $f18,0(%[x1])\n ldc1 $f20,0(%[x2])\n ldc1 $f22,0(%[x3])\n"
         "1:\n"
         PS_MADD(0, 16, 24)
-        "ldc1 $f28,8(%[y0])\n"
+        "lbu $8,1(%[n0])\n"
         PS_MADD(4, 18, 24)
-        "ldc1 $f30,8(%[y1])\n"
+        "lbu $9,1(%[n1])\n"
         PS_MADD(8, 20, 24)
-        "addiu %[np],%[np],-4\n"
+        "sll $8,$8,3\n"
         PS_MADD(12, 22, 24)
+        "sll $9,$9,3\n"
         PS_MADD(2, 16, 26)
         "ldc1 $f16,8(%[x0])\n"
         PS_MADD(6, 18, 26)
         "ldc1 $f18,8(%[x1])\n"
         PS_MADD(10, 20, 26)
-        "ldc1 $f20,8(%[x2])\n"
+        "ldxc1 $f28,$8(%[t])\n"
         PS_MADD(14, 22, 26)
+        "ldxc1 $f30,$9(%[t])\n"
+        "ldc1 $f20,8(%[x2])\n"
         "ldc1 $f22,8(%[x3])\n"
         PS_MADD(0, 16, 28)
-        "ldc1 $f24,16(%[y0])\n"
+        "lbu $8,2(%[n0])\n"
         PS_MADD(4, 18, 28)
-        "ldc1 $f26,16(%[y1])\n"
+        "lbu $9,2(%[n1])\n"
         PS_MADD(8, 20, 28)
-        "addiu %[y0],%[y0],32\n"
+        "sll $8,$8,3\n"
         PS_MADD(12, 22, 28)
-        "addiu %[y1],%[y1],32\n"
+        "sll $9,$9,3\n"
         PS_MADD(2, 16, 30)
         "ldc1 $f16,16(%[x0])\n"
         PS_MADD(6, 18, 30)
         "ldc1 $f18,16(%[x1])\n"
         PS_MADD(10, 20, 30)
-        "ldc1 $f20,16(%[x2])\n"
+        "ldxc1 $f24,$8(%[t])\n"
         PS_MADD(14, 22, 30)
+        "ldxc1 $f26,$9(%[t])\n"
+        "ldc1 $f20,16(%[x2])\n"
         "ldc1 $f22,16(%[x3])\n"
         PS_MADD(0, 16, 24)
-        "ldc1 $f28,-8(%[y0])\n"
+        "lbu $8,3(%[n0])\n"
         PS_MADD(4, 18, 24)
-        "ldc1 $f30,-8(%[y1])\n"
+        "lbu $9,3(%[n1])\n"
         PS_MADD(8, 20, 24)
-        "addiu %[x0],%[x0],32\n"
+        "sll $8,$8,3\n"
         PS_MADD(12, 22, 24)
-        "addiu %[x1],%[x1],32\n"
+        "sll $9,$9,3\n"
         PS_MADD(2, 16, 26)
-        "ldc1 $f16,-8(%[x0])\n"
+        "ldc1 $f16,24(%[x0])\n"
         PS_MADD(6, 18, 26)
-        "ldc1 $f18,-8(%[x1])\n"
+        "ldc1 $f18,24(%[x1])\n"
         PS_MADD(10, 20, 26)
-        "ldc1 $f20,24(%[x2])\n"
+        "ldxc1 $f28,$8(%[t])\n"
         PS_MADD(14, 22, 26)
+        "ldxc1 $f30,$9(%[t])\n"
+        "ldc1 $f20,24(%[x2])\n"
         "ldc1 $f22,24(%[x3])\n"
         PS_MADD(0, 16, 28)
-        "ldc1 $f24,0(%[y0])\n"
+        "lbu $8,4(%[n0])\n"
         PS_MADD(4, 18, 28)
-        "ldc1 $f26,0(%[y1])\n"
+        "lbu $9,4(%[n1])\n"
         PS_MADD(8, 20, 28)
-        "addiu %[x2],%[x2],32\n"
+        "sll $8,$8,3\n"
         PS_MADD(12, 22, 28)
-        "addiu %[x3],%[x3],32\n"
+        "sll $9,$9,3\n"
         PS_MADD(2, 16, 30)
-        "ldc1 $f16,0(%[x0])\n"
+        "ldc1 $f16,32(%[x0])\n"
         PS_MADD(6, 18, 30)
-        "ldc1 $f18,0(%[x1])\n"
+        "ldc1 $f18,32(%[x1])\n"
         PS_MADD(10, 20, 30)
-        "ldc1 $f20,0(%[x2])\n"
+        "ldxc1 $f24,$8(%[t])\n"
         PS_MADD(14, 22, 30)
-        "bnez %[np],1b\n ldc1 $f22,0(%[x3])\n"
-        "sdc1 $f0,0(%[o])\n sdc1 $f2,8(%[o])\n sdc1 $f4,16(%[o])\n sdc1 $f6,24(%[o])\n"
+        "ldxc1 $f26,$9(%[t])\n"
+        "ldc1 $f20,32(%[x2])\n"
+        "ldc1 $f22,32(%[x3])\n"
+        "addiu %[n0],%[n0],4\n addiu %[n1],%[n1],4\n addiu %[x1],%[x1],32\n"
+        "addiu %[x2],%[x2],32\n addiu %[x0],%[x0],32\n"
+        "bne %[x0],%[end],1b\n addiu %[x3],%[x3],32\n"
+        "sdc1 $f0,0(%[o])\n sdc1 $f2,8(%[o])\n sdc1 $f4,16(%[o])\n sdc1 $f6,24(%[o])\n "
         "sdc1 $f8,32(%[o])\n sdc1 $f10,40(%[o])\n sdc1 $f12,48(%[o])\n sdc1 $f14,56(%[o])\n"
         ".set pop\n"
-        : [x0] "+r"(x0), [x1] "+r"(x1), [x2] "+r"(x2), [x3] "+r"(x3), [y0] "+r"(y0), [y1] "+r"(y1), [np] "+r"(np)
-        : [o] "r"(o)
-        : "memory", PS_CLOBBER);
-}
-
-#define ST_MAX 1024
-#define ROWS_MAX 12
-#ifndef KCHUNK
-#define KCHUNK 224
-#endif
-#ifndef BLOCK
-#define BLOCK 16
-#endif
-// Floats from..from+n of row o (from and n multiples of 8).
-static void row_to_float(const kk_layer *L, const uint8_t *nib, int o, int from, int n, float *f) {
-    pair_t *d = (pair_t *)f;
-    if (L->bits == 8) {
-        const uint8_t *w = L->w + (size_t)o * L->st + from;
-        for (int i = 0; i < n; i += 4) {
-            const float a = g_i8f[w[i]], b = g_i8f[w[i + 1]], c = g_i8f[w[i + 2]], e = g_i8f[w[i + 3]];
-            f[i] = a; f[i + 1] = b; f[i + 2] = c; f[i + 3] = e;
-        }
-    } else {
-        const uint8_t *b = nib + ((size_t)o * L->st + from) / 2;
-        const pair_t *tab = (const pair_t *)g_pair;
-        for (int i = 0; i < n / 2; i += 4) {
-            __builtin_prefetch(b + i + 64);
-            const pair_t p0 = tab[b[i]], p1 = tab[b[i + 1]], p2 = tab[b[i + 2]], p3 = tab[b[i + 3]];
-            d[i] = p0; d[i + 1] = p1; d[i + 2] = p2; d[i + 3] = p3;
-        }
-    }
+        : [x0] "+r"(x0), [x1] "+r"(x1), [x2] "+r"(x2), [x3] "+r"(x3), [n0] "+r"(n0), [n1] "+r"(n1)
+        : [o] "r"(o), [end] "r"(end), [t] "r"(g_pair)
+        : "memory", "$8", "$9", PS_CLOBBER);
 }
 
 void kk_lin(const kk_layer *L, const int8_t *xq, const float *sx, int J, float *y, int ys) {
     const int st = L->st;
     const uint8_t *nib = NULL;
-    if (!g_ps || st > ST_MAX || J > ROWS_MAX || (L->bits != 8 && !(nib = nibbles_of(L)))) {
+    if (!g_ps || st > ST_MAX || J > ROWS_MAX || L->bits == 8 || !(nib = nibbles_of(L))) {
         kk_lin_c(L, xq, sx, J, y, ys);
         return;
     }
     // the kernel reads 8 bytes past each row
-    static float xf[ROWS_MAX * ST_MAX + 2] __attribute__((aligned(8))), wf[2][ST_MAX + 2] __attribute__((aligned(8)));
+    static float xf[ROWS_MAX * ST_MAX + 2] __attribute__((aligned(8)));
     for (int i = 0; i < J * st; i += 4) {
         const float a = g_i8f[(uint8_t)xq[i]], b = g_i8f[(uint8_t)xq[i + 1]], c = g_i8f[(uint8_t)xq[i + 2]], d = g_i8f[(uint8_t)xq[i + 3]];
         xf[i] = a; xf[i + 1] = b; xf[i + 2] = c; xf[i + 3] = d;
@@ -219,18 +214,17 @@ void kk_lin(const kk_layer *L, const int8_t *xq, const float *sx, int J, float *
     const int step = st > KCHUNK ? (st / ((st + KCHUNK - 1) / KCHUNK) + 15) & ~15 : st;
     for (int p0 = 0; p0 < pairs; p0 += BLOCK) {
         const int p1 = p0 + BLOCK < pairs ? p0 + BLOCK : pairs;
-        memset(acc, 0, sizeof acc);
         for (int k = 0; k < st; k += step) {
             const int n = st - k < step ? st - k : step;
             for (int p = p0; p < p1; p++) {
                 const int o = 2 * p, two = o + 1 < L->out;
                 float (*a)[16] = acc[p - p0];
-                row_to_float(L, nib, o, k, n, wf[0]);
-                if (two) row_to_float(L, nib, o + 1, k, n, wf[1]);
+                if (!k) memset(a, 0, (size_t)((J + 3) / 4) * sizeof a[0]);
+                const uint8_t *n0 = nib + ((size_t)o * st + k) / 2, *n1 = two ? n0 + st / 2 : n0;
                 for (int j = 0; j < J; j += 4) {
                     const float *x[4];
                     for (int r = 0; r < 4; r++) x[r] = xf + (size_t)(j + r < J ? j + r : J - 1) * st + k;
-                    ps_add_4x2(x[0], x[1], x[2], x[3], wf[0], wf[two], n / 2, a[j / 4]);
+                    ps_nib_4x2(x[0], x[1], x[2], x[3], n0, n1, x[0] + n, a[j / 4]);
                 }
             }
         }
