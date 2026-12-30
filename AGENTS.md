@@ -124,7 +124,7 @@ target in `starchy/build.sh`, and keep the output identical to the `_none` files
 
 ## Kanti Tiny build (`KANTI=1`)
 
-`engine/kanti/` is upstream [kanti-tts](https://github.com/kantiai/kanti-tts) `engine/` at e451882
+`engine/kanti/` is upstream [kanti-tts](https://github.com/kantiai/kanti-tts) `engine/` at 703c74d
 (imported verbatim in its own commit, then adapted), behind the same `starchy.c` (`STARCHY_KANTI`).
 int8 matmuls with 3/4-bit packed weights (unpacked from a range-coded stream into ~238 KB at
 start), float32 for the rest, 24 kHz. Kernels: `engine/kernels/kt_kern.h` with `kt_none.c`

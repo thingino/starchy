@@ -116,6 +116,30 @@ static const char G2P_ORD_TENS[10][11] ESP_G2P_PROGMEM = {
 static int is_alpha(char c) {
     return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
 }
+/* U+00C0..U+00FF in UTF-8. Only fold letters with an ASCII base and an
+ * accent. Dots leave symbols and letters such as AE ligatures alone. */
+static const char G2P_LATIN1[64] ESP_G2P_PROGMEM =
+    "AAAAAA.CEEEEIIII" ".NOOOOO..UUUUY.."
+    "aaaaaa.ceeeeiiii" ".nooooo..uuuuy.y";
+
+static char word_letter(const char *p) {
+    if (is_alpha(*p)) return *p;
+    if ((uint8_t)p[0] != 0xc3 || ((uint8_t)p[1] & 0xc0) != 0x80) return 0;
+    char c = (char)ESP_G2P_READ_U8(&G2P_LATIN1[(uint8_t)p[1] & 63]);
+    return c == '.' ? 0 : c;
+}
+static int combining_mark(const char *p) {
+    /* U+0300..U+036F, as in i followed by a combining diaeresis. */
+    uint8_t c = (uint8_t)*p;
+    if (c != 0xcc && c != 0xcd) return 0;
+    uint8_t b = (uint8_t)p[1];
+    return b >= 0x80 && b <= (c == 0xcc ? 0xbf : 0xaf);
+}
+static const char *after_letter(const char *p) {
+    p += (uint8_t)*p < 128 ? 1 : 2;
+    while (combining_mark(p)) p += 2;
+    return p;
+}
 static int is_upper(char c) {
     return (c >= 'A' && c <= 'Z');
 }
@@ -430,15 +454,17 @@ static int parse_uint(const char *s, int len) {
 static int next_word_starts_vowel(const char *p) {
     while (*p && is_space_ch(*p)) p++;
     if (*p == '8') return 1;         /* the 80s, the 8th */
-    if (!is_alpha(*p)) return 0;
-    char c = to_lower(*p);
+    char first = word_letter(p);
+    char c = to_lower(first);
     if (c == 'a' || c == 'e' || c == 'i' || c == 'o') return 1;
     if (c == 'u') {
         /* "university", "use", "user", "unit", "USB", "URL", "UI", "UART" start with /j/ */
-        char n1 = to_lower(p[1]);
-        char n2 = n1 ? to_lower(p[2]) : 0;   /* "the u" may be the end of the text */
-        if (is_upper(p[0]) && is_upper(p[1])) return 0;
-        if (p[1] == '.') return 0;   /* the U.S. */
+        const char *next = after_letter(p);
+        char second = word_letter(next);
+        if (is_upper(first) && is_upper(second)) return 0;
+        char n1 = to_lower(second);
+        char n2 = n1 ? to_lower(word_letter(after_letter(next))) : 0;
+        if (*next == '.') return 0;   /* the U.S. */
         if ((n1 == 's' && n2 == 'e') || (n1 == 'n' && n2 == 'i')) return 0;
         return 1;
     }
@@ -519,7 +545,7 @@ static int handle_abbreviation(g2p_out_t *o, const char *raw, int raw_len,
  * Two colons alone are a time (23:59:10) unless there is a hex letter or "::". */
 static G2P_NOINLINE const char *emit_address(g2p_out_t *o, const char *p) {
     const char *e = p;
-    int colons = 0, hex = 0, run = 0;
+    int colons = 0, hex = 0, run = 0, digits = 0;
     for (;; e++) {
         if (*e == ':') {
             colons++;
@@ -527,14 +553,16 @@ static G2P_NOINLINE const char *emit_address(g2p_out_t *o, const char *p) {
             if (e[1] == ':') hex = 1;
         } else if (is_digit(*e) || (to_lower(*e) >= 'a' && to_lower(*e) <= 'f')) {
             if (++run > 4) return NULL;
-            if (!is_digit(*e)) hex = 1;
+            if (is_digit(*e)) digits = 1;
+            else hex = 1;
         } else {
             break;
         }
     }
     if (is_alpha(*e)) return NULL;
-    if (e > p && e[-1] == ':' && e[-2] != ':') { e--; colons--; }
+    if (e > p + 1 && e[-1] == ':' && e[-2] != ':') { e--; colons--; }
     if (colons < 3 && (colons < 2 || !hex)) return NULL;
+    if (!digits && colons < 5) return NULL;          /* a:b:c, Ada::Bad */
     for (const char *s = p; s < e; ) {
         if (*s == ':') {
             if (s > p && s[-1] != ':') out_punct(o, ESP_PH_COMMA);
@@ -786,24 +814,25 @@ int esp_g2p_text_to_ids(const char *text,
         }
 
         /* Alphabetic word (allowing internal apostrophe like don't, I'm, o'clock) */
-        if (is_alpha(*p)) {
+        if (word_letter(p)) {
             char raw[32];
             char low[32];
             int wlen = 0;
             const char *word_at = p;
             while (*p && wlen < 30) {
-                if (is_alpha(*p)) {
-                    raw[wlen] = *p;
-                    low[wlen] = to_lower(*p);
+                char letter = word_letter(p);
+                if (letter) {
+                    raw[wlen] = letter;
+                    low[wlen] = to_lower(letter);
                     wlen++;
-                    p++;
+                    p = after_letter(p);
                 } else if ((*p == '\'' || ((unsigned char)p[0] == 0xE2u &&
                                            (unsigned char)p[1] == 0x80u &&
                                            (unsigned char)p[2] == 0x99u)) &&
                            wlen > 0) {
                     /* ASCII apostrophe ' or UTF-8 right single quote ’ followed by letter */
                     const char *next = (*p == '\'') ? (p + 1) : (p + 3);
-                    if (is_alpha(*next)) {
+                    if (word_letter(next)) {
                         raw[wlen] = '\'';
                         low[wlen] = '\'';
                         wlen++;
@@ -850,7 +879,9 @@ int esp_g2p_text_to_ids(const char *text,
                 continue;
             }
 
-            cx_emit_word(&out, low, text, word_at);
+            /* The context scanner needs an ASCII letter at the word start. */
+            if (is_alpha(*word_at)) cx_emit_word(&out, low, text, word_at);
+            else emit_word(&out, low);
             continue;
         }
 
@@ -898,7 +929,7 @@ size_t esp_g2p_flash_bytes(void) {
            sizeof(CX_TAB) + sizeof(CX_WORDS) + sizeof(CX_ENDS) + sizeof(CX_W) +
            sizeof(CX_UNITS) + sizeof(CX_ABBR) + sizeof(CX_TITLES) + sizeof(CX_RATES) + sizeof(CX_DATES) + sizeof(CX_LABEL) + sizeof(CX_ROMAN) +
            sizeof(CX_PAIRS) +
-           sizeof(G2P_VOCAB_UTF8) +
+           sizeof(G2P_LATIN1) + sizeof(G2P_VOCAB_UTF8) +
            sizeof(G2P_LETTER_IPA) +
            sizeof(G2P_NUM_ONES) +
            sizeof(G2P_NUM_TENS) +

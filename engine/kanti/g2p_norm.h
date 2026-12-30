@@ -219,6 +219,8 @@ static G2P_NOINLINE int cx_norm(g2p_out_t *o, const char *text, const char **pp)
     for (q = p; q > text && q[-1] == ' '; ) q--;
     num = q > text && is_digit(q[-1]);                                   /* right behind a number */
     for (n = 0; is_alpha(p[n]); ) n++;
+    /* Leave a prefix like the M in München to the whole-word reader. */
+    if (n && (word_letter(p + n) || combining_mark(p + n))) return 0;
     if (num) {
         const char *s = q;
         while (s > text && is_digit(s[-1])) s--;
@@ -297,7 +299,7 @@ static G2P_NOINLINE int cx_norm(g2p_out_t *o, const char *text, const char **pp)
         cx_say(o, CX_ABBR, p, n, 0)) {
         *pp = q + (*q == '.' && cx_inside(q)); return 1;
     }
-    if (n == 1 && (*q != '\'' || !is_alpha(q[1]))) {                                          /* Plan B, U.S., e.g., J. K. Rowling, Grade A, v2 */
+    if (n == 1 && (*q != '\'' || !word_letter(q + 1))) {                                      /* Plan B, U.S., e.g., J. K. Rowling, Grade A, v2 */
         char b[8];
         int lab, say = is_upper(*p);
         lab = cx_find(CX_LABEL, cx_back(text, p), 0);

@@ -30,7 +30,7 @@ starchy is built from the following works, used under their licenses and modifie
   distribute.
 
 - The small build's engine and voice (engine/kanti/), Kanti Tiny from kanti-tts by Kanti AI
-  (https://github.com/kantiai/kanti-tts, commit e451882), Apache License 2.0; see
+  (https://github.com/kantiai/kanti-tts, commit 703c74d), Apache License 2.0; see
   engine/kanti/NOTICE. Modified: ESP32 code removed, kernel hooks for MXU2, MXU3 and paired
   single (engine/kernels/kt_*), aligned buffers,
   readings of camera text in g2p.c (IPv4, IPv6 and MAC addresses, times with seconds, a few acronyms). Its name and logo are not licensed; starchy only
