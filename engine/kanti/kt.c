@@ -47,17 +47,20 @@ static uint8_t kt_ram[KT_RAM + 32] __attribute__((aligned(16)));
 #define DMAX P16(MX(KT_DP + 4, MX(NF, KT_DD)))
 
 /* ---- the table stream: every value is a walk down a binary tree of adaptive probabilities */
-static struct { const uint8_t *p; uint32_t r, c; } Z;
-static COLD int zsym(int bits, uint16_t *t) {
+typedef struct { const uint8_t *p; uint32_t r, c; } kt_z_t;
+static inline __attribute__((always_inline)) int zsym(kt_z_t *z, int bits, uint16_t *t) {   /* inlined: the coder state stays in registers */
+    kt_z_t Z = *z;
     int n = 1;
     for (int i = 0; i < bits; i++) {
         uint16_t *q = t + 2 * n; const uint32_t x = (Z.r >> 16) * (((uint32_t)q[0] + q[1]) >> 1);
         if (Z.c < x) { Z.r = x; n *= 2; q[0] += (65535 - q[0]) >> 5; q[1] += (65535 - q[1]) >> 7; } else { Z.c -= x; Z.r -= x; n = 2 * n + 1; q[0] -= q[0] >> 5; q[1] -= q[1] >> 7; }
         while (Z.r < 1u << 24) { Z.r <<= 8; Z.c = Z.c << 8 | *Z.p++; }
     }
+    *z = Z;
     return n - (1 << bits);
 }
-static COLD void unpack_all(void) {
+static __attribute__((noinline)) void unpack_all(void) {
+    kt_z_t Z;
     uint16_t *t = (uint16_t *)(void *)g_fr;                                                           /* 512 probabilities; the FFT buffer is free at this point */
     Z.p = kt_z; Z.r = 0xFFFFFFFFu; Z.c = 0; for (int i = 0; i < 4; i++) Z.c = Z.c << 8 | *Z.p++;
     memset(kt_ram, 0, sizeof kt_ram);
@@ -66,7 +69,7 @@ static COLD void unpack_all(void) {
         const int st = P16(s->in);
         for (int r = 0; r < s->out; r++) for (int i = 0; i < st; i++) {
             if (s->bits > 4 && i >= s->in) break;
-            const int v = i < s->in ? zsym(s->bits, t) : 1 << (s->bits - 1);
+            const int v = i < s->in ? zsym(&Z, s->bits, t) : 1 << (s->bits - 1);
             if (s->bits == 3) { const int k = r * st + i, a = k & 15, g = k >> 4 & 7; uint8_t *b = o + (k >> 7) * 48; b[(g >> 2) * 16 + a] |= (uint8_t)((v & 3) << (2 * (g & 3))); b[32 + a] |= (uint8_t)((v >> 2) << g); }
             else if (s->bits == 4) { const int k = r * st + i; o[(k >> 5) * 16 + (k & 15)] |= (uint8_t)(v << (k >> 2 & 4)); }
             else o[r * s->in + i] = (uint8_t)(v - (1 << (s->bits - 1)));
@@ -159,6 +162,11 @@ static void source(int i0, int i1, int s0, int s1) {
         r_sh[s & 2047] = (int16_t)f_round(a * 0.5f); Q.rs = Q.rs * 1664525u + 1013904223u; r_sn[s & 2047] = (int16_t)((int32_t)Q.rs >> 16);
     }
 }
+static int sounds(const int16_t *r, int j) {                                      /* what fill() of this frame will return */
+    int any = 0; const int t = j * HOP - WIN / 2; if (t < 0 || t + WIN > Q.n) return 1;
+    for (int i = 0; i < WIN; i++) any |= r[(t + i) & 2047];
+    return any;
+}
 COLD static int fill(const int16_t *r, int j, float g, float *dst) {                       /* windowed source frame j, reflected at both ends; 0 if silent */
     int any = 0; memset(dst, 0, NFFT * sizeof(float)); int t = j * HOP - WIN / 2; const int in = t >= 0 && t + WIN <= Q.n; dst += (NFFT - WIN) / 2;
     for (int i = 0; i < WIN; i++, t++) { int u = t; if (!in) { if (u < 0) u = -u; if (u >= Q.n) u = 2 * (Q.n - 1) - u; if (u < 0) u = 0; } const int v = r[u & 2047]; any |= v; dst[i] = (float)v * g * g_win[i]; }
@@ -177,13 +185,14 @@ COLD static void emit(int j) {                                                  
 static void frames2(int j, const float *C, int two) {                                /* frames j and j + 1 (two = 0: only j) */
     const int8_t *mt = (const int8_t *)kt_ram + KT_MEANS; const uint8_t *ks = kt_ram + KT_BSCALE; float x[2 * KT_NC]; const int nr = two + 1;
     for (int r = 0; r < nr; r++) for (int k = 0; k < KT_NC; k++) x[r * KT_NC + k] = C[r * KT_NC + k] * g_scale[ks[k] ^ 128] * kt_bss;
-    PF(6, lin(&g_wk, &kt_BH, x, nr, KT_NC, g_aH[0], NBP); lin(&g_wk, &kt_BN, x + KT_RH, nr, KT_NC, g_aN[0], NBP)); if (!two) memset(g_aH[1], 0, sizeof g_aH[1]);
-    for (int r = 0; r < nr; r++) for (int b = 0; b < NB; b++) { float a = g_aH[r][b] + (float)mt[b] * kt_mHs; g_aH[r][b] = a > 6.0f ? 6.0f : a < -12.0f ? -12.0f : a; a = g_aN[r][b] + (float)mt[NB + b] * kt_mNs; g_aN[r][b] = a > 6.0f ? 6.0f : a; }
+    const int voiced = sounds(r_sh, j) || (two && sounds(r_sh, j + 1));   /* else neither aH nor the phase is read */
+    PF(6, if (voiced) lin(&g_wk, &kt_BH, x, nr, KT_NC, g_aH[0], NBP); lin(&g_wk, &kt_BN, x + KT_RH, nr, KT_NC, g_aN[0], NBP)); if (!two) memset(g_aH[1], 0, sizeof g_aH[1]);
+    for (int r = 0; r < nr; r++) for (int b = 0; b < NB; b++) { if (voiced) { float a = g_aH[r][b] + (float)mt[b] * kt_mHs; g_aH[r][b] = a > 6.0f ? 6.0f : a < -12.0f ? -12.0f : a; } float a = g_aN[r][b] + (float)mt[NB + b] * kt_mNs; g_aN[r][b] = a > 6.0f ? 6.0f : a; }
     /* phase: alpha x minimum phase + beta + a learned part below 4 kHz */
-    PF(7, join2(g_aH[0], NULL, g_aH[1], NULL); for (int i = 0; i < NFFT; i++) { const float w = i == 0 || i == NFFT / 2 ? 1.0f / NFFT : i < NFFT / 2 ? 2.0f / NFFT : 0.0f; g_fr[i] *= w; g_fi[i] *= w; } fftn(g_fr, g_fi); split2(NULL, g_ph[0], NULL, g_ph[1]));
+    PF(7, if (voiced) { join2(g_aH[0], NULL, g_aH[1], NULL); for (int i = 0; i < NFFT; i++) { const float w = i == 0 || i == NFFT / 2 ? 1.0f / NFFT : i < NFFT / 2 ? 2.0f / NFFT : 0.0f; g_fr[i] *= w; g_fi[i] *= w; } fftn(g_fr, g_fi); split2(NULL, g_ph[0], NULL, g_ph[1]); });
 #if KT_RP
-    float *rp = g_Y[0]; lin(&g_wk, &kt_BP, x + KT_RH + KT_RN, nr, KT_NC, rp, KT_NPH);
-    for (int r = 0; r < nr; r++) for (int b = 0; b < NB; b++) { g_ph[r][b] = g_ph[r][b] * ((float)mt[2 * NB + b] * kt_pas) + (float)mt[3 * NB + b] * kt_pbs + (b < KT_NPH ? rp[r * KT_NPH + b] : 0.0f); }
+    float *rp = g_Y[0]; if (voiced) lin(&g_wk, &kt_BP, x + KT_RH + KT_RN, nr, KT_NC, rp, KT_NPH);
+    for (int r = 0; voiced && r < nr; r++) for (int b = 0; b < NB; b++) { g_ph[r][b] = g_ph[r][b] * ((float)mt[2 * NB + b] * kt_pas) + (float)mt[3 * NB + b] * kt_pbs + (b < KT_NPH ? rp[r * KT_NPH + b] : 0.0f); }
 #endif
     for (int r = 0; r < nr; r++) {
         int v = 0; PF(8, v = fill(r_sh, j + r, 2.0f / (SRC * 256.0f), g_fr); fill(r_sn, j + r, 1.0f / (32768.0f * 256.0f), g_fi); fftn(g_fr, g_fi); split2(g_S[0], g_S[1], g_S[2], g_S[3])); float *yr = g_Y[2 * r], *yi = g_Y[2 * r + 1];
