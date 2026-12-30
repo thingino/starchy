@@ -72,4 +72,23 @@ static inline void kk_round_c(const float *x, float inv, int i, int n, int st, i
     for (; i < st; i++) q[i] = 0;
 }
 
+static inline void kk_lin_c(const kk_layer *L, const int8_t *xq, const float *sx, int J, float *y, int ys) {
+    static int8_t rows[8 * 1024];
+    int blocks = 0, bytes = 0;
+    const int g = L->bits == 8 ? 1 : kk_group(L, &blocks, &bytes);
+    const int st = L->st;
+    const uint8_t *w = L->w;
+    const int8_t *row = rows;
+    for (int o = 0; o < L->out; o++, row += st) {
+        if (L->bits == 8) row = (const int8_t *)L->w + o * st;
+        else if (!(o & (g - 1))) { kk_unpack_c(L->bits, w, rows, blocks); row = rows; w += bytes; }
+        const int8_t *x = xq;
+        for (int j = 0; j < J; j++, x += st) {
+            int32_t a = 0;
+            for (int i = 0; i < st; i++) a += (int32_t)row[i] * x[i];
+            y[j * ys + o] = (float)a * (sx[j] * L->sc[o]) + L->bi[o];
+        }
+    }
+}
+
 #endif
