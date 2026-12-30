@@ -490,8 +490,13 @@ static struct {
     dz_phonemizer *phonemizer;
     int voice;
     float speed;
+    float semitones, range;     // pitch shift; how far the pitch moves, 1 being the voice's own
     Stream stream;
 } sp;
+
+static bool pitch_ok(void) {
+    return sp.semitones >= -12 && sp.semitones <= 12 && sp.range >= 0 && sp.range <= 2;
+}
 
 static bool phonemize(const char *text, Tokens *t) {
     t->n = dz_phonemize(sp.phonemizer, text, t->ids, t->stress, MAX_TOKENS + 1);
@@ -504,6 +509,8 @@ static bool phonemize(const char *text, Tokens *t) {
 static bool say(char *text, int depth, const Tokens *t) {
     tv_options opt = {0};
     opt.speed = sp.speed;
+    opt.pitch_shift = sp.semitones * 0.0577622650f;     // ln(2) / 12
+    opt.pitch_range_add = sp.range - 1;
     opt.max_frames = 3000;
     opt.on_audio = on_audio;
     opt.audio_user = &sp.stream;
@@ -718,6 +725,10 @@ static bool speak(char *text, double t_start) {
 
 static void init_defaults(void) {
     sp.speed = 1.0f;
+#ifndef STARCHY_KANTI
+    sp.semitones = 0;
+    sp.range = 1;
+#endif
     sp.stream.ok = true;
     sp.stream.rate = 16000;
     sp.stream.trim.block = 160;
@@ -744,6 +755,24 @@ EMSCRIPTEN_KEEPALIVE int starchy_voices(void) { return 1; }
 #else
 EMSCRIPTEN_KEEPALIVE int starchy_voices(void) { return sp.model.n_voices; }
 #endif
+
+// Pitch of the starchy_speak calls that follow: semitones -12 to 12, range 0 (monotone) to 2, 1 being
+// the voice's own. 0 on success; 2 when out of range (nothing changes) and always in the small build,
+// whose voice has no pitch control.
+EMSCRIPTEN_KEEPALIVE int starchy_pitch(float semitones, float range) {
+#ifdef STARCHY_KANTI
+    (void)semitones, (void)range;
+    return 2;
+#else
+    const float was_semitones = sp.semitones, was_range = sp.range;
+    sp.semitones = semitones;
+    sp.range = range;
+    if (pitch_ok()) return 0;
+    sp.semitones = was_semitones;
+    sp.range = was_range;
+    return 2;
+#endif
+}
 
 // rate 16000 or 24000; 0 on success.
 EMSCRIPTEN_KEEPALIVE int starchy_speak(const char *utf8, int voice, float speed, int rate) {
@@ -798,6 +827,8 @@ static void usage(FILE *f) {
           "  -p FILE     phonemizer (default /usr/share/starchy/phonemizer.bin)\n"
           "  -v N        voice (default 0)\n"
           "  -s SPEED    speed, 0.5 to 2 (default 1.0)\n"
+          "  -P SEMIS    pitch shift in semitones, -12 to 12 (default 0)\n"
+          "  -R RANGE    pitch range, 0 (monotone) to 2 (default 1.0)\n"
           "  -r RATE     sample rate, 16000 or 24000 (default 16000)\n"
           "  -w SECONDS  start speaking after at most this long; pause between sentences\n"
           "              instead where synthesis falls behind\n"
@@ -824,6 +855,9 @@ int main(int argc, char **argv) {
         if ((!strcmp(argv[i], "-m") || !strcmp(argv[i], "-p")) && i + 1 < argc) {
             fprintf(stderr, "starchy: %s: this build has its voice built in and reads no files\n", argv[i]);
             return 2;
+        } else if ((!strcmp(argv[i], "-P") || !strcmp(argv[i], "-R")) && i + 1 < argc) {
+            fprintf(stderr, "starchy: %s: this build's voice has no pitch control\n", argv[i]);
+            return 2;
         } else if (!strcmp(argv[i], "-v") && i + 1 < argc) {
             if (strcmp(argv[++i], "0")) { fprintf(stderr, "starchy: this build has one voice: -v 0\n"); return 2; }
         }
@@ -831,6 +865,8 @@ int main(int argc, char **argv) {
         if (!strcmp(argv[i], "-m") && i + 1 < argc) model_path = argv[++i];
         else if (!strcmp(argv[i], "-p") && i + 1 < argc) phon_path = argv[++i];
         else if (!strcmp(argv[i], "-v") && i + 1 < argc) sp.voice = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "-P") && i + 1 < argc) sp.semitones = (float)atof(argv[++i]);
+        else if (!strcmp(argv[i], "-R") && i + 1 < argc) sp.range = (float)atof(argv[++i]);
 #endif
         else if (!strcmp(argv[i], "-s") && i + 1 < argc) sp.speed = (float)atof(argv[++i]);
         else if (!strcmp(argv[i], "-r") && i + 1 < argc) sp.stream.rate = atoi(argv[++i]);
@@ -842,6 +878,9 @@ int main(int argc, char **argv) {
     if (i == argc && isatty(0)) { usage(stderr); return 2; }
     if (sp.stream.rate != 16000 && sp.stream.rate != 24000) { fprintf(stderr, "starchy: -r must be 16000 or 24000\n"); return 2; }
     if (!(sp.speed >= 0.5f && sp.speed <= 2.0f)) { fprintf(stderr, "starchy: -s must be 0.5 to 2\n"); return 2; }
+#ifndef STARCHY_KANTI
+    if (!pitch_ok()) { fprintf(stderr, "starchy: -P must be -12 to 12 and -R 0 to 2\n"); return 2; }
+#endif
     // The text, with two bytes of room after it for tv_finish_text's mark.
     char *text = NULL;
     size_t text_n = 0, text_cap = 0;

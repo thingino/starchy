@@ -727,7 +727,7 @@ long tv_vocode(const tv_model *m, const float *ac, const float *pros, int T, con
     linear_f(&c, &m->harmonic, q, T, acc, harm);
     linear_f(&c, &m->noise, q, T, acc, nz);
     for (int f = 0; f < T; f++) {
-        float hz = 200.0f * expf(pros[f * 3]);
+        float hz = 200.0f * expf(pros[f * 3] + opt->pitch_shift);
         f0[f] = hz < 50.0f ? 50.0f : hz > 600.0f ? 600.0f : hz;
     }
     int S = T * TV_HOP;
@@ -796,6 +796,17 @@ int tv_synthesize(const tv_model *m, const int32_t *ids, const int32_t *stress, 
             pros[f * 3 + o] = v;
         }
         if (vowel[f] && pros[f * 3 + 1] < 2.0f) pros[f * 3 + 1] = 2.0f;
+    }
+    if (opt->pitch_range_add != 0) {                    // widen_pitch() of the model code: around the voiced mean
+        float sum = 0;
+        int voiced = 0;
+        for (int f = 0; f < T; f++)
+            if (pros[f * 3 + 1] > 0) sum += pros[f * 3], voiced++;
+        const float mean = sum / (float)(voiced ? voiced : 1);
+        for (int f = 0; f < T; f++) pros[f * 3] = mean + (pros[f * 3] - mean) * (1.0f + opt->pitch_range_add);
+    }
+    for (int f = 0; f < T; f++) {
+        const float *row = ph + (size_t)f * TV_C;
         float p0 = pros[f * 3], p2 = pros[f * 3 + 2];
         float cond[3] = {p0 < -2.0f ? -2.0f : p0 > 1.5f ? 1.5f : p0, pros[f * 3 + 1] > 0 ? 1.0f : 0.0f,
                          p2 < -4.5f ? -4.5f : p2 > 3.0f ? 3.0f : p2};

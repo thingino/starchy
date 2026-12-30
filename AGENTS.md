@@ -91,6 +91,10 @@ vocoder heads (int8), source-filter vocoder (float).
   once and reused by its sub-frames (the per-sub-frame gain only shifts its real part). The branches
   advance in blocks of 8192 samples (`tv_parallel2` runs them on two cores where there are two).
   Output goes to `tv_options.on_audio`.
+- **Pitch** (`tv_options.pitch_shift`, `pitch_range_add`) follows tiny-voca's `synthesize()`: the range
+  scales log F0 around the utterance's voiced mean before the acoustic stack sees it, the shift moves
+  only the vocoder's F0 (still clamped to 50-600 Hz). Both 0, as in a zeroed struct, leave the output
+  bit-identical.
 - **Epilogues** are fused into the matmul (`tv_linear_run`): store float, add into the residual, or
   quantize to int8 through a table (expand writes final GELU codes). LayerNorm1 and the depthwise
   conv write int8 directly. When a debug hook is set, expand runs unfused so the pre-activation codes
