@@ -10,7 +10,7 @@
 #   TC=/path/to/toolchain/bin starchy/build.sh xburst2 OUT  T40/T41/A1 with MXU3: needs an XBurst2 GCC with
 #                                                          MXU3 support (-mmxu3, <mxu3.h>)
 #
-# KANTI=1 (any target but wasm) builds the small starchy instead: the Kanti Tiny voice (engine/kanti)
+# KANTI=1 (any target) builds the small starchy instead: the Kanti Tiny voice (engine/kanti)
 # with its own kernel file per target (engine/kernels/kt_*.c), no micro-voca engine, no dizione
 # and no data files.
 #
@@ -49,7 +49,6 @@ case $target in
 t31) kt_isa=mxu2; kt_flags="-mmxu2 -fno-tree-vectorize -fno-tree-slp-vectorize -mno-madd4" ;;
 mips) kt_isa=ps; kt_flags="-mno-madd4" ;;
 xburst2) kt_isa=mxu3; kt_flags="-mmxu3 -fno-tree-vectorize -fno-tree-slp-vectorize -mno-madd4" ;;
-wasm) [ -z "$KANTI" ] || { echo "no Kanti build for wasm"; exit 2; } ;;
 esac
 [ -n "$STATIC" ] && link="-static"
 obj=$out.obj; mkdir -p "$obj"
@@ -71,6 +70,12 @@ if [ -n "$KANTI" ]; then
     # CHECK=file.c: link that in place of the command (tests/kanti/gate.sh).
     main=${CHECK:-starchy/starchy.c}
     $cc $OPT $common $kt_flags -Wall -Wextra -DSTARCHY_KANTI -c $main -o "$obj/main.o"
+    if [ $target = wasm ]; then
+        $cc $link -O2 -flto "$obj"/*.o -o "$out.js"
+        rm -r "$obj"
+        ls -l "$out.js" "$out.wasm"
+        exit 0
+    fi
     $cc $link $size $kt_flags -Wl,--gc-sections -Wl,--as-needed -Wl,-z,max-page-size=0x1000 "$obj"/*.o -o "$out" -lm -lpthread
     [ $target = host ] || $TC/mipsel-linux-strip "$out"
     rm -r "$obj"

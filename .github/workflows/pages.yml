@@ -37,6 +37,9 @@ jobs:
           . "$RUNNER_TEMP/emsdk/emsdk_env.sh" >/dev/null 2>&1
           mkdir -p site
           starchy/build.sh wasm site/starchy
+          KANTI=1 starchy/build.sh wasm site/starchy-small
+          cp engine/kanti/NOTICE site/KANTI-NOTICE.txt
+          cp engine/kanti/CMUDICT-LICENSE site/CMUDICT-LICENSE.txt
           cp web/index.html web/worker.js data/starchy.tvq data/phonemizer.bin docs/starchy.webp site/
           touch site/.nojekyll
           ls -l site

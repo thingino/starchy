@@ -667,24 +667,37 @@ static void init_defaults(void) {
     rs_init(&sp.stream.rs);
 }
 
-#if defined(__EMSCRIPTEN__) && defined(STARCHY_KANTI)
-#error "no Kanti build for the browser"
-#elif defined(__EMSCRIPTEN__)
+#ifdef __EMSCRIPTEN__
 // JavaScript API: starchy_load once with the two files' bytes (kept, read in place), then
 // starchy_speak per text; audio arrives in Module.onPcm(Int16Array) blocks as it is made.
+// The small build has no files: it ignores starchy_load's arguments, and speed must be 1.
 EMSCRIPTEN_KEEPALIVE int starchy_load(const void *model, int model_n, const void *phon, int phon_n) {
     init_defaults();
+#ifdef STARCHY_KANTI
+    (void)model, (void)model_n, (void)phon, (void)phon_n;
+    kt_init();
+    return 0;
+#else
     return load(model, (size_t)model_n, "model", phon, (size_t)phon_n, "phonemizer");
+#endif
 }
 
+#ifdef STARCHY_KANTI
+EMSCRIPTEN_KEEPALIVE int starchy_voices(void) { return 1; }
+#else
 EMSCRIPTEN_KEEPALIVE int starchy_voices(void) { return sp.model.n_voices; }
+#endif
 
 // rate 16000 or 24000; 0 on success.
 EMSCRIPTEN_KEEPALIVE int starchy_speak(const char *utf8, int voice, float speed, int rate) {
     if (rate != 16000 && rate != 24000) return 2;
+#ifdef STARCHY_KANTI
+    if (speed != 1.0f || voice != 0) return 2;
+#else
     if (!(speed >= 0.5f && speed <= 2.0f) || voice < 0 || voice >= sp.model.n_voices) return 2;
     sp.voice = voice;
     sp.speed = speed;
+#endif
     sp.stream.rate = rate;
     sp.stream.ok = true;
     const size_t n = strlen(utf8);
