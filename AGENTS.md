@@ -346,11 +346,16 @@ there (T23 0.3-1.9 s sooner, T31 0.15 s, same output, no padding), with 0.6 s of
 Kanti's vocoder below 1.5x real time (T21N) can still start early: `kt_samples()`
 gives the current sentence's exact length, a later one is bounded from its phoneme ids
 ((0.6 + 0.065 per id + 0.1 per punctuation mark) / speed seconds, never exceeded over 750 sentences)
-plus its encoding time. (On MXU2, 1.5-1.8x also counts only over 0.4 s: a T10 runs at 1.2x and
-bursts.) The queue need only hold what the rest will fall behind by (rate measured
-over 0.4 s of audio, +20%, at least 1.25 s/s, plus 0.4 s; blocks of 64 ms take 59 ms median,
-110 ms at p95, 190 ms at worst while the camera streams). T21N sound after 1.4-2.8 s for one
-sentence, was 3.8-8.8; 5.4-11 s under a CPU hog, was 8-17; no padding. `-w` caps the hold;
+plus its encoding time, and only while the current sentence has at least 30 ids (a shorter one gives
+no usable rate). (On MXU2, 1.5-1.8x also counts only over 0.4 s: a T10 runs at 1.2x and bursts.) The
+queue need only hold what the rest will fall behind by (rate measured over 0.4 s of audio, +20%, at
+least 1.25 s/s, plus 0.4 s; blocks of 64 ms take 59 ms median, 110 ms at p95, 190 ms at worst while
+the camera streams). T21N sound after 1.4-2.8 s for one sentence, was 3.8-8.8; long texts of several
+sentences 9 -> 4 s. Not free of padding on a T21N: of 65 live runs over 13 texts, streaming padded
+6-10 (1.5-1.8 s in all), with an RTSP client 25 (15 s), mostly 50 ms steps in texts of short
+sentences and as often without the later-sentence rule; v0.2.1 padded 30 (61 s) and 32 (81 s). Under
+a CPU hog (39 runs): 77 s, 82 s without the rule, v0.2.1 67 s with first sound twice as late.
+`-w` caps the hold;
 the deficit then becomes pauses between sentences (T21N: sound after 3.6-5.8 s instead of 10-20 s,
 with 6-11 s of pauses). Priority does not help without hurting video: on the T23 `nice -19` is ~20%
 faster but main-stream frames arrive up to 364 ms late (41 ms at nice 0); `nice -10` gains nothing

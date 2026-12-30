@@ -605,6 +605,7 @@ static bool covered(double avail, double elapsed) {
 #define LATER_PAUSE_S 0.1 // 750 sentences: never over, 0.2 s spare at worst, 1 s on average)
 #define LATER_WAIT 0.2  // and before its first block this much plus the current one's time to it, scaled
 #define FIXED_IDS 30    // by the ids, a sentence's fixed cost counting as this many
+#define LONG_IDS 30     // shorter sentences give no usable rate for the ones after them
 // A T10 runs at about 1.2 but its first blocks can burst past 1.5: below SURE, judge over TRUST.
 #ifdef TV_MXU2
 #define SURE 1.8
@@ -621,6 +622,7 @@ static bool outlasts(const Stream *s, double queued) {
     for (int j = plan.cur + 1; j < plan.k; j++) {
         if (plan.skip[j]) continue;
         const int n = plan.tokens[j].n;
+        if (plan.tokens[plan.cur].n < LONG_IDS) return false;
         if (n >= KANTI_IDS - 2) return false;                       // cut or split: length unknown
         int marks = 0;
         for (int i = 1; i < n; i++) marks += plan.tokens[j].ids[i] >= ESP_PH_COMMA && plan.tokens[j].ids[i] <= ESP_PH_QUEST;
