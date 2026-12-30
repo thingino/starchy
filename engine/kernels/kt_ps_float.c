@@ -1,0 +1,144 @@
+// Paired-single float loops of the Kanti Tiny engine (T21, T23), beside kt_ps.c. Built like
+// mips_ps_float.c: -mfp64 -mpaired-single with the odd registers fixed, without LTO, and
+// -mno-madd4 so that no product is fused: each lane does the scalar operations of kt.c in their
+// order, so the samples are the same. Pointers must be 8-byte aligned.
+#include "kt_kern.h"
+
+typedef float v2 __attribute__((vector_size(8)));
+typedef v2 v2a __attribute__((may_alias, aligned(8)));
+typedef union { v2 v; uint32_t u[2]; } lanes;
+#define V(x) ((v2){(x), (x)})
+#define LD(p) (*(const v2a *)(p))
+#define ST(p, x) (*(v2a *)(p) = (x))
+#define AI static inline __attribute__((always_inline))
+#define MAGIC 12582912.0f               // 1.5 * 2^23: t + MAGIC has round(t) in its low mantissa bits
+// c < d ? a : b and c <= d ? a : b, per lane (the builtin compares its first two arguments and
+// picks the fourth where true, the third where not)
+#define SEL_LT(c, d, a, b) __builtin_mips_movt_c_lt_ps(c, d, b, a)
+#define SEL_LE(c, d, a, b) __builtin_mips_movt_c_le_ps(c, d, b, a)
+
+AI v2 round_magic(v2 t) {               // round(t) + MAGIC; the barriers keep the pair of operations
+    __asm__("" : "+f"(t));
+    v2 y = t + V(MAGIC);
+    __asm__("" : "+f"(y));
+    return y;
+}
+
+#define TAPS_MAX 9
+#define TAPS_D 512
+int kk_taps(float *t, int D, const float *z, int stride, const int8_t *w, int k, const float *ts) {
+    static float wf[TAPS_MAX * TAPS_D] __attribute__((aligned(8)));
+    static const int8_t *have;
+    if (!kk_ps_ok() || k > TAPS_MAX || D > TAPS_D || (D & 1) || (stride & 1)) return 0;
+    if (w != have) {                    // one pass's weights serve all its rows
+        for (int i = 0; i < D; i++)
+            for (int n = 0; n < k; n++) wf[n * D + i] = (float)w[i * k + n];
+        have = w;
+    }
+    for (int i = 0; i < D; i += 2) {
+        v2 v = V(0.0f);
+        for (int n = 0; n < k; n++) v += LD(wf + n * D + i) * LD(z + (size_t)n * stride + i);
+        ST(t + i, v * LD(ts + i));
+    }
+    return D;
+}
+
+int kk_gelu(float *h, int n, const float *tab) {
+    if (!kk_ps_ok()) return 0;
+    for (int i = 0; i < (n & ~1); i += 2) {
+        const v2 u = LD(h + i);
+        v2 t = (u + V(6.0f)) * V(64.0f);
+        t = SEL_LT(t, V(0.0f), V(0.0f), t);
+        t = SEL_LT(V(768.0f), t, V(768.0f), t);
+        v2 m = round_magic(t) - V(MAGIC);                   // nearest, then one less where that went up
+        m = SEL_LT(t, m, m - V(1.0f), m);
+        const lanes l = {round_magic(m)};
+        const float *p0 = tab + (l.u[0] - 0x4B400000u), *p1 = tab + (l.u[1] - 0x4B400000u);
+        const v2 a = {p0[0], p1[0]}, b = {p0[1], p1[1]};
+        v2 r = a + (t - m) * (b - a);
+        r = SEL_LE(u, V(-6.0f), V(0.0f), r);
+        r = SEL_LE(V(6.0f), u, u, r);
+        ST(h + i, r);
+    }
+    return n & ~1;
+}
+
+// Twiddles of the stages len = 16, 64, 256, 1024: per stage w1r, w1i, w2r, w2i, w3r, w3i, q each.
+static float g_tw[6 * (4 + 16 + 64 + 256)] __attribute__((aligned(8)));
+
+int kk_fft4(float *re, float *im, int nfft, int len, const float *sine) {
+    static int made;
+    if (!kk_ps_ok() || nfft != 1024) return 0;
+    if (!made) {
+        float *t = g_tw;
+        for (int l = 16; l <= 1024; l <<= 2)
+            for (int m = 1, q = l >> 2; m <= 3; m++, t += 2 * q)
+                for (int k = 0; k < q; k++) {
+                    const int a = m * k * (nfft / l);
+                    t[k] = sine[a + 256];
+                    t[q + k] = -sine[a];
+                }
+        made = 1;
+    }
+    const float *tw = g_tw;
+    for (int l = 16; l < len; l <<= 2) tw += 6 * (l >> 2);
+    const int q = len >> 2;
+    for (int k = 0; k < q; k += 2) {
+        const v2 w1r = LD(tw + k), w1i = LD(tw + q + k), w2r = LD(tw + 2 * q + k), w2i = LD(tw + 3 * q + k);
+        const v2 w3r = LD(tw + 4 * q + k), w3i = LD(tw + 5 * q + k);
+        for (float *pr = re + k, *pi = im + k; pr < re + nfft; pr += len, pi += len) {
+            const v2 a0r = LD(pr), a0i = LD(pi), x1r = LD(pr + q), x1i = LD(pi + q);
+            const v2 x2r = LD(pr + 2 * q), x2i = LD(pi + 2 * q), x3r = LD(pr + 3 * q), x3i = LD(pi + 3 * q);
+            const v2 b1r = x1r * w1r - x1i * w1i, b1i = x1r * w1i + x1i * w1r;
+            const v2 b2r = x2r * w2r - x2i * w2i, b2i = x2r * w2i + x2i * w2r;
+            const v2 b3r = x3r * w3r - x3i * w3i, b3i = x3r * w3i + x3i * w3r;
+            const v2 t0r = a0r + b2r, t0i = a0i + b2i, t1r = a0r - b2r, t1i = a0i - b2i;
+            const v2 t2r = b1r + b3r, t2i = b1i + b3i, t3r = b1r - b3r, t3i = b1i - b3i;
+            ST(pr, t0r + t2r); ST(pi, t0i + t2i); ST(pr + 2 * q, t0r - t2r); ST(pi + 2 * q, t0i - t2i);
+            ST(pr + q, t1r + t3i); ST(pi + q, t1i - t3r); ST(pr + 3 * q, t1r - t3i); ST(pi + 3 * q, t1i + t3r);
+        }
+    }
+    return q;
+}
+
+// f_exp on 2 values
+static __attribute__((noinline)) v2 vexp(v2 x) {
+    const v2 kf = x * V(1.44269504f);
+    const lanes k = {round_magic(kf)};
+    const v2 r = (kf - (k.v - V(MAGIC))) * V(0.693147182f);
+    const v2 p = V(1.0f) + r * (V(1.0f) + r * (V(0.5f) + r * (V(0.166666672f) + r * (V(0.0416666679f) + r * V(0.00833333377f)))));
+    lanes s;                            // 2^k, built from its exponent
+    s.u[0] = (k.u[0] - 0x4B400000u + 127) << 23;
+    s.u[1] = (k.u[1] - 0x4B400000u + 127) << 23;
+    return p * s.v;
+}
+
+// s32 on 2 phases: the sine table, interpolated
+AI v2 vsine(uint32_t p0, uint32_t p1, const float *sine) {
+    const float *t0 = sine + (p0 >> 22), *t1 = sine + (p1 >> 22);
+    const v2 a = {t0[0], t1[0]}, b = {t0[1], t1[1]};
+    const v2 frac = (v2){(float)(int32_t)(p0 & 0x3FFFFF), (float)(int32_t)(p1 & 0x3FFFFF)} * V(2.38418579e-7f);
+    return a + (b - a) * frac;
+}
+
+int kk_bins(float *yr, float *yi, const float *aN, const float *aH, const float *ph, const float *S, int nb, int v,
+            const float *sine) {
+    const int n = 512;
+    if (!kk_ps_ok() || (nb & 1)) return 0;
+    for (int b = 0; b < n; b += 2) {
+        const v2 mn = vexp(LD(aN + b));
+        v2 re = mn * LD(S + 2 * nb + b), im = mn * LD(S + 3 * nb + b);
+        if (v) {
+            const v2 m = vexp(LD(aH + b));
+            const lanes l = {round_magic(LD(ph + b) * V(10430.3784f))};
+            const uint32_t p0 = (l.u[0] - 0x4B400000u) << 16, p1 = (l.u[1] - 0x4B400000u) << 16;
+            const v2 s = vsine(p0, p1, sine) * m, c = vsine(p0 + 0x40000000u, p1 + 0x40000000u, sine) * m;
+            const v2 s0 = LD(S + b), s1 = LD(S + nb + b);
+            re += c * s0 - s * s1;
+            im += c * s1 + s * s0;
+        }
+        ST(yr + b, re);
+        ST(yi + b, im);
+    }
+    return n;
+}

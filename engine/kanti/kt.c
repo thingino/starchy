@@ -17,6 +17,8 @@
 #include "kt_kern.h"
 #define NFFT 1024
 #define NB 513
+#define NBP 514                 /* a row of bins in memory: even, for the vector kernels */
+#define A16 __attribute__((aligned(16)))
 #define HOP 192
 #define WIN 768
 #include "kt_math.inc"
@@ -102,9 +104,9 @@ static void norm(float *x, int n) {
     float mu = 0.0f, v = 0.0f; const float r = f_recip((float)n); for (int i = 0; i < n; i++) mu += x[i]; mu *= r;
     for (int i = 0; i < n; i++) { const float d = x[i] - mu; x[i] = d; v += d * d; } v = f_rsqrt(v * r + 1e-6f); for (int i = 0; i < n; i++) x[i] *= v;
 }
-static float g_h[KW * EMAX], g_t[KW * DMAX];
+static float g_h[KW * EMAX] A16, g_t[KW * DMAX] A16;
 static void run_pass(const kt_stack *S, const kt_pass *p, const float *x, float *y, int J, int D) {      /* rows x[-pad .. J-1+pad] are readable */
-    const int k = p->k, c = k / 2; const uint8_t *q = kt_ram + p->t; const int8_t *g = (const int8_t *)q + D, *bi = g + D, *re = bi + D, *w = re + D; float ts[DMAX]; for (int i = 0; i < D; i++) ts[i] = scale(p->t, i) * p->dss;
+    const int k = p->k, c = k / 2; const uint8_t *q = kt_ram + p->t; const int8_t *g = (const int8_t *)q + D, *bi = g + D, *re = bi + D, *w = re + D; float ts[DMAX] A16; for (int i = 0; i < D; i++) ts[i] = scale(p->t, i) * p->dss;
     for (int j = 0; j < J; j++) {
         float *t = g_t + j * D; const float *r = x + (j - c * p->d) * D; const int dD = p->d * D;
         PF(2, for (int i = kk_taps(t, D, r, dD, w, k, ts); i < D; i++) { const int8_t *a = w + i * k; const float *z = r + i; float v = 0.0f; for (int n = 0; n < k; n++, z += dD) v += (float)a[n] * *z; t[i] = v * ts[i]; });
@@ -115,7 +117,7 @@ static void run_pass(const kt_stack *S, const kt_pass *p, const float *x, float 
     PF(4, lin(&g_wk, dn, g_h, J, E, g_t, D));
     for (int j = 0; j < J; j++) for (int i = 0; i < D; i++) y[j * D + i] = x[j * D + i] + g_t[j * D + i] * ((float)re[i] * p->rs);
 }
-static float g_hist[MX(KT_HISTP * KT_DP, KT_HISTA * KT_DA + KT_HISTD * KT_DD)], g_x[MX((2 * KT_PADP + KW) * KT_DP, MX((2 * KT_PADA + KW) * KT_DA, (2 * KT_PADD + KW) * KT_DD))];
+static float g_hist[MX(KT_HISTP * KT_DP, KT_HISTA * KT_DA + KT_HISTD * KT_DD)], g_x[MX((2 * KT_PADP + KW) * KT_DP, MX((2 * KT_PADA + KW) * KT_DA, (2 * KT_PADD + KW) * KT_DD))] A16;
 typedef struct { float *hist; int have[8], outn[8]; } kt_run;
 /* in: J rows in x (rows after the end of the sentence are zero); out: x holds the rows that became ready, scaled by the stack's last norm; returns their count */
 COLD static int push(const kt_stack *S, kt_run *R, float *x, int J, int D, int total) {
@@ -133,7 +135,7 @@ COLD static int push(const kt_stack *S, kt_run *R, float *x, int J, int D, int t
 }
 
 /* ---- the sound half */
-static int16_t r_sh[2048], r_sn[2048]; static float g_ola[WIN], g_aH[2][NB], g_aN[2][NB], g_ph[2][NB], g_Y[4][NB], g_S[4][NB];
+static int16_t r_sh[2048], r_sn[2048]; static float g_ola[WIN], g_aH[2][NBP] A16, g_aN[2][NBP] A16, g_ph[2][NBP] A16, g_Y[4][NBP] A16, g_S[4][NBP] A16;
 #define SRC 4096.0f             /* fixed point of the two source rings */
 typedef struct { uint32_t ph, rs; int src, T, n, done, K; float rK; kt_sink out; void *user; } kt_syn;
 static kt_syn Q; static float hz[256]; static uint8_t vu[256];                       /* pitch and voicing of the frames (ring) */
@@ -174,7 +176,7 @@ COLD static void emit(int j) {                                                  
 static void frames2(int j, const float *C, int two) {                                /* frames j and j + 1 (two = 0: only j) */
     const int8_t *mt = (const int8_t *)kt_ram + KT_MEANS; const uint8_t *ks = kt_ram + KT_BSCALE; float x[2 * KT_NC]; const int nr = two + 1;
     for (int r = 0; r < nr; r++) for (int k = 0; k < KT_NC; k++) x[r * KT_NC + k] = C[r * KT_NC + k] * f_exp((float)(ks[k] ^ 128) * -0.0288811325f) * kt_bss;
-    PF(6, lin(&g_wk, &kt_BH, x, nr, KT_NC, g_aH[0], NB); lin(&g_wk, &kt_BN, x + KT_RH, nr, KT_NC, g_aN[0], NB)); if (!two) memset(g_aH[1], 0, sizeof g_aH[1]);
+    PF(6, lin(&g_wk, &kt_BH, x, nr, KT_NC, g_aH[0], NBP); lin(&g_wk, &kt_BN, x + KT_RH, nr, KT_NC, g_aN[0], NBP)); if (!two) memset(g_aH[1], 0, sizeof g_aH[1]);
     for (int r = 0; r < nr; r++) for (int b = 0; b < NB; b++) { float a = g_aH[r][b] + (float)mt[b] * kt_mHs; g_aH[r][b] = a > 6.0f ? 6.0f : a < -12.0f ? -12.0f : a; a = g_aN[r][b] + (float)mt[NB + b] * kt_mNs; g_aN[r][b] = a > 6.0f ? 6.0f : a; }
     /* phase: alpha x minimum phase + beta + a learned part below 4 kHz */
     PF(7, join2(g_aH[0], NULL, g_aH[1], NULL); for (int i = 0; i < NFFT; i++) { const float w = i == 0 || i == NFFT / 2 ? 1.0f / NFFT : i < NFFT / 2 ? 2.0f / NFFT : 0.0f; g_fr[i] *= w; g_fi[i] *= w; } fftn(g_fr, g_fi); split2(NULL, g_ph[0], NULL, g_ph[1]));
@@ -184,7 +186,7 @@ static void frames2(int j, const float *C, int two) {                           
 #endif
     for (int r = 0; r < nr; r++) {
         int v = 0; PF(8, v = fill(r_sh, j + r, 2.0f / (SRC * 256.0f), g_fr); fill(r_sn, j + r, 1.0f / (32768.0f * 256.0f), g_fi); fftn(g_fr, g_fi); split2(g_S[0], g_S[1], g_S[2], g_S[3])); float *yr = g_Y[2 * r], *yi = g_Y[2 * r + 1];
-        PF(9, for (int b = kk_bins(yr, yi, g_aN[r], g_aH[r], g_ph[r], g_S[0], NB, v, g_sin); b < NB; b++) {
+        PF(9, for (int b = kk_bins(yr, yi, g_aN[r], g_aH[r], g_ph[r], g_S[0], NBP, v, g_sin); b < NB; b++) {
             const float mn = f_exp(g_aN[r][b]); float re = mn * g_S[2][b], im = mn * g_S[3][b];
             if (v) { float s, c; const float m = f_exp(g_aH[r][b]); f_sincos(g_ph[r][b], &s, &c); s *= m; c *= m; re += c * g_S[0][b] - s * g_S[1][b]; im += c * g_S[1][b] + s * g_S[0][b]; }
             yr[b] = re; yi[b] = im;

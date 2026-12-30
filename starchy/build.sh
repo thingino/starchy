@@ -58,6 +58,13 @@ if [ -n "$KANTI" ]; then
     for f in engine/kanti/kt.c engine/kernels/kt_$kt_isa.c; do
         $cc -O2 $common $kt_flags -c $f -o "$obj/$(basename $f .c).o"
     done
+    if [ $target = mips ]; then
+        # Paired single: built like mips_ps_float.c below, see there.
+        odd="-ffixed-\$f1 -ffixed-\$f3 -ffixed-\$f5 -ffixed-\$f7 -ffixed-\$f9 -ffixed-\$f11 -ffixed-\$f13 -ffixed-\$f15"
+        odd="$odd -ffixed-\$f17 -ffixed-\$f19 -ffixed-\$f21 -ffixed-\$f23 -ffixed-\$f25 -ffixed-\$f27 -ffixed-\$f29 -ffixed-\$f31"
+        $cc -O2 -std=gnu11 -ffp-contract=off -mno-madd4 -mfp64 -mpaired-single -mno-odd-spreg $odd -ffunction-sections -fdata-sections -Iengine/kernels -c engine/kernels/kt_ps_float.c -o "$obj/kt_ps_float.o"
+        $TC/mipsel-linux-objcopy -R .MIPS.abiflags -R .gnu.attributes "$obj/kt_ps_float.o"
+    fi
     for f in engine/kanti/g2p.c starchy/sentences.c; do
         $cc $OPT $common $kt_flags -c $f -o "$obj/$(basename $f .c).o"
     done

@@ -3,6 +3,7 @@
 // gives the same output bits as kt_none.c on the same CPU.
 #ifndef KT_KERN_H
 #define KT_KERN_H
+#include <stddef.h>
 #include <stdint.h>
 
 // One int8 matrix: out rows of st weights (st a multiple of 16) as the engine keeps them: 3 bits
@@ -14,6 +15,7 @@ typedef struct {
 } kk_layer;
 
 void kk_init(void);
+int kk_ps_ok(void);                   // kt_ps.c: paired single works (for kt_ps_float.c)
 // n blocks of 128 3-bit weights or 32 4-bit weights to int8; o is 16-byte aligned.
 void kk_unpack(int bits, const uint8_t *b, int8_t *o, int n);
 // y[j * ys + o] = (float)dot(W[o], xq[j]) * (sx[j] * sc[o]) + bi[o], J <= 16 rows of st int8.
