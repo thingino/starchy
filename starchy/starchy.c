@@ -592,13 +592,19 @@ static bool covered(double avail, double elapsed) {
 #endif
 
 #ifdef STARCHY_KANTI
-// Below that speed the last sentence can still start as soon as the queue holds what it will fall
-// behind by, its length being known. The load on a camera changes from one tenth of a second to the
-// next, so the measured rate gets a margin and is never taken for better than RATE_MIN.
+// Below that speed it can still start as soon as the queue holds what the rest of the text will fall
+// behind by. The current sentence's length is known, a later one is taken at the most its phoneme
+// ids can give. The load on a camera changes from one tenth of a second to the next, so the measured
+// rate gets a margin and is never taken for better than RATE_MIN.
 #define TRUST 0.4       // seconds of audio before the measured rate means anything
 #define RATE_MARGIN 1.2
 #define RATE_MIN 1.25   // seconds of work per second of audio
 #define SLACK 0.4       // late blocks, and trailing silence that will be trimmed
+#define LATER_S 0.6     // a later sentence has at most this much audio at speed 1, plus LATER_ID_S per
+#define LATER_ID_S 0.065 // phoneme id and LATER_PAUSE_S per punctuation mark among them (measured over
+#define LATER_PAUSE_S 0.1 // 750 sentences: never over, 0.2 s spare at worst, 1 s on average)
+#define LATER_WAIT 0.2  // and before its first block this much plus the current one's time to it, scaled
+#define FIXED_IDS 30    // by the ids, a sentence's fixed cost counting as this many
 // A T10 runs at about 1.2 but its first blocks can burst past 1.5: below SURE, judge over TRUST.
 #ifdef TV_MXU2
 #define SURE 1.8
@@ -608,12 +614,21 @@ static bool covered(double avail, double elapsed) {
 static bool outlasts(const Stream *s, double queued) {
     const double made = (double)(s->raw - s->raw_first) / 24000.0;
     if (s->clause || made < TRUST) return false;
-    for (int j = plan.cur + 1; j < plan.k; j++)
-        if (!plan.skip[j]) return false;
     float later;
-    const double left = (double)(kt_samples(&later) - s->raw) / 24000.0;
+    double left = (double)(kt_samples(&later) - s->raw) / 24000.0;
+    const double encode = s->t_first - s->t_text;
+    double wait = later * encode;
+    for (int j = plan.cur + 1; j < plan.k; j++) {
+        if (plan.skip[j]) continue;
+        const int n = plan.tokens[j].n;
+        if (n >= KANTI_IDS - 2) return false;                       // cut or split: length unknown
+        int marks = 0;
+        for (int i = 1; i < n; i++) marks += plan.tokens[j].ids[i] >= ESP_PH_COMMA && plan.tokens[j].ids[i] <= ESP_PH_QUEST;
+        left += (LATER_S + LATER_ID_S * n + LATER_PAUSE_S * marks) / sp.speed;
+        wait += LATER_WAIT + encode * (n + FIXED_IDS) / (plan.tokens[plan.cur].n + FIXED_IDS);
+    }
     const double rate = fmax(RATE_MARGIN * (now() - s->t_first) / made, RATE_MIN);
-    return queued >= SLACK + (rate - 1) * left + later * (s->t_first - s->t_text);
+    return queued >= SLACK + (rate - 1) * left + wait;
 }
 #endif
 
@@ -626,7 +641,11 @@ static void release_early(const Stream *s) {
     const double speed = (double)(s->raw - s->raw_first) / 24000.0 / dt;
 #ifdef STARCHY_KANTI
     const bool fast = speed >= SURE || (speed >= 1.5 && s->raw - s->raw_first >= TRUST * 24000);
-    if (queued < HEAD_START || (!fast && !outlasts(s, queued))) return;
+    if (queued < HEAD_START) return;
+    if (!fast) {
+        if (outlasts(s, queued)) out_margin = HEAD_START / 2, out_release();
+        return;
+    }
 #else
     if (speed < 1.5 || queued < HEAD_START) return;
 #endif

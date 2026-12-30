@@ -343,8 +343,11 @@ micro-voca, news female, 4 bits: a 5.5 s sentence synthesizes in 0.95 s (about 0
 all text first and holds playback until the queued audio covers the remaining sentences' compute.
 From a sentence's second vocoder block on it measures the vocoder's speed and may release playback
 there (T23 0.3-1.9 s sooner, T31 0.15 s, same output, no padding), with 0.6 s of audio queued, or 0.2 s in the Kanti build.
-Kanti's vocoder below 1.5x real time (T21N) still starts the last sentence early: `kt_samples()`
-gives its exact length (on MXU2, 1.5-1.8x also counts only over 0.4 s: a T10 runs at 1.2x and bursts), and the queue need only hold what it will fall behind by (rate measured
+Kanti's vocoder below 1.5x real time (T21N) can still start early: `kt_samples()`
+gives the current sentence's exact length, a later one is bounded from its phoneme ids
+((0.6 + 0.065 per id + 0.1 per punctuation mark) / speed seconds, never exceeded over 750 sentences)
+plus its encoding time. (On MXU2, 1.5-1.8x also counts only over 0.4 s: a T10 runs at 1.2x and
+bursts.) The queue need only hold what the rest will fall behind by (rate measured
 over 0.4 s of audio, +20%, at least 1.25 s/s, plus 0.4 s; blocks of 64 ms take 59 ms median,
 110 ms at p95, 190 ms at worst while the camera streams). T21N sound after 1.4-2.8 s for one
 sentence, was 3.8-8.8; 5.4-11 s under a CPU hog, was 8-17; no padding. `-w` caps the hold;
