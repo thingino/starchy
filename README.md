@@ -96,19 +96,21 @@ on the same board:
 
 | SoC | SIMD | Build | starchy | Kanti Tiny | Kanti Tiny, portable C | Peak RSS |
 |---|---|---|---|---|---|---|
-| T10 | MXU2 | `t31` | 1.6 (idle) | 2.6 (idle) | | 1.2 MB |
+| T10 | MXU2 | `t31` | 1.6 (idle) | 2.4 (idle) | | 1.3 MB |
 | T20 | MXU2 | `t31` | 1.6 (idle) | 3.1 (idle) | | 1.2 MB |
-| T21 | paired single | `mips` | 3.6 | 3.9 | 9.0 | 1.6 MB |
-| T23 | paired single | `mips` | 2.4 (idle) | 2.7 (idle) | | 1.5 MB |
+| T21 | paired single | `mips` | 3.6 | 2.8 | 9.0 | 1.6 MB |
+| T23 | paired single | `mips` | 2.4 (idle) | 2.1 | | 1.5 MB |
 | T30 | MXU2 | `t31` | 1.25 | 2.3 | | 1.3 MB |
-| T31 | MXU2 | `t31` | 0.74 | 1.4 | 5.6 | 1.3 MB |
+| T31 | MXU2 | `t31` | 0.74 | 1.3 | 5.6 | 1.3 MB |
 | T32 | MXU2 | `t31` | 1.0 (idle) | 2.1 (idle) | | 1.2 MB |
 | T40 | MXU3 | `xburst2` | 0.74 | 0.75 | 4.8 | 2.1 MB |
 | T41 | MXU3 | `xburst2` | 0.85 | 1.0 | 4.6 | 2.1 MB |
 | A1 | MXU3 | `xburst2` | 0.66 (idle) | 0.66 (idle) | | 2.2 MB |
 
-"Idle" rows ran with nothing else on the camera; the others while it streamed video. On a T21
-neither build synthesizes much faster than real time while streaming. ARM and other CPUs run
+"Idle" figures were taken with nothing else on the camera; the others while it streamed video. On a
+T21 neither build synthesizes much faster than real time while streaming. The Kanti Tiny build still
+starts a single sentence early there, after about 1.5 s for this one: it queues only what it will
+fall behind by. ARM and other CPUs run
 the portable C.
 
 Every build of the Kanti Tiny engine gives the same samples as upstream's engine built for x86-64,
