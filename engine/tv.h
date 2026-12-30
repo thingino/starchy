@@ -103,6 +103,8 @@ typedef struct {
     const float *noise;             // NULL: engine's own Gaussian noise; else n_frames*TV_HOP values
     uint32_t seed;
     const int32_t *force_durations; // NULL: predicted
+    float pitch_shift;              // added to log F0: ln(2) / 12 is a semitone
+    float pitch_range_add;          // added to the pitch range of 1: -1 is monotone, 1 doubles the melody
     int max_frames;                 // > 0: return TV_TOO_LONG instead of synthesizing more frames
     tv_audio_fn on_audio;           // set: audio is streamed here and tv_result.audio stays NULL
     void *audio_user;
