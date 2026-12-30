@@ -86,7 +86,8 @@ static void quant(kt_wk *K, const float *X, int J, int n, int xs) {
         K->sx[j] = m * (1.0f / 127.0f);
     }
 }
-static inline float scale(uint32_t at, int i) { return f_exp((float)(kt_ram[at + i] ^ 128) * -0.0288811325f); }      /* 2^(-k/24) */
+static float g_scale[256];                                                   /* 2^(-k/24), filled by kt_init */
+static inline float scale(uint32_t at, int i) { return g_scale[kt_ram[at + i] ^ 128]; }
 /* Y[j] = W X[j] + b for J rows */
 static void lin(kt_wk *K, const kt_lin *l, const float *X, int J, int xs, float *Y, int ys) {
     static float sc[EMAX > NB + 16 ? EMAX : NB + 16], bi[EMAX > NB + 16 ? EMAX : NB + 16];
@@ -106,16 +107,16 @@ static void norm(float *x, int n) {
 }
 static float g_h[KW * EMAX] A16, g_t[KW * DMAX] A16;
 static void run_pass(const kt_stack *S, const kt_pass *p, const float *x, float *y, int J, int D) {      /* rows x[-pad .. J-1+pad] are readable */
-    const int k = p->k, c = k / 2; const uint8_t *q = kt_ram + p->t; const int8_t *g = (const int8_t *)q + D, *bi = g + D, *re = bi + D, *w = re + D; float ts[DMAX] A16; for (int i = 0; i < D; i++) ts[i] = scale(p->t, i) * p->dss;
+    const int k = p->k, c = k / 2; const uint8_t *q = kt_ram + p->t; const int8_t *g = (const int8_t *)q + D, *bi = g + D, *re = bi + D, *w = re + D; float ts[DMAX] A16, gn[DMAX], off[DMAX], rg[DMAX]; for (int i = 0; i < D; i++) { ts[i] = scale(p->t, i) * p->dss; gn[i] = (float)g[i] * p->gs; off[i] = (float)bi[i] * p->bs; rg[i] = (float)re[i] * p->rs; }
     for (int j = 0; j < J; j++) {
         float *t = g_t + j * D; const float *r = x + (j - c * p->d) * D; const int dD = p->d * D;
         PF(2, for (int i = kk_taps(t, D, r, dD, w, k, ts); i < D; i++) { const int8_t *a = w + i * k; const float *z = r + i; float v = 0.0f; for (int n = 0; n < k; n++, z += dD) v += (float)a[n] * *z; t[i] = v * ts[i]; });
-        PF(3, norm(t, D); for (int i = 0; i < D; i++) t[i] = t[i] * ((float)g[i] * p->gs) + (float)bi[i] * p->bs);
+        PF(3, norm(t, D); for (int i = 0; i < D; i++) t[i] = t[i] * gn[i] + off[i]);
     }
     const kt_lin *up = S->up + p->u, *dn = S->dn + p->u; const int E = up->out; PF(4, lin(&g_wk, up, g_t, J, D, g_h, E));
     PF(5, for (int i = kk_gelu(g_h, J * E, g_gelu); i < J * E; i++) g_h[i] = f_gelu(g_h[i]));
     PF(4, lin(&g_wk, dn, g_h, J, E, g_t, D));
-    for (int j = 0; j < J; j++) for (int i = 0; i < D; i++) y[j * D + i] = x[j * D + i] + g_t[j * D + i] * ((float)re[i] * p->rs);
+    for (int j = 0; j < J; j++) for (int i = 0; i < D; i++) y[j * D + i] = x[j * D + i] + g_t[j * D + i] * rg[i];
 }
 static float g_hist[MX(KT_HISTP * KT_DP, KT_HISTA * KT_DA + KT_HISTD * KT_DD)], g_x[MX((2 * KT_PADP + KW) * KT_DP, MX((2 * KT_PADA + KW) * KT_DA, (2 * KT_PADD + KW) * KT_DD))] A16;
 typedef struct { float *hist; int have[8], outn[8]; } kt_run;
@@ -175,7 +176,7 @@ COLD static void emit(int j) {                                                  
 }
 static void frames2(int j, const float *C, int two) {                                /* frames j and j + 1 (two = 0: only j) */
     const int8_t *mt = (const int8_t *)kt_ram + KT_MEANS; const uint8_t *ks = kt_ram + KT_BSCALE; float x[2 * KT_NC]; const int nr = two + 1;
-    for (int r = 0; r < nr; r++) for (int k = 0; k < KT_NC; k++) x[r * KT_NC + k] = C[r * KT_NC + k] * f_exp((float)(ks[k] ^ 128) * -0.0288811325f) * kt_bss;
+    for (int r = 0; r < nr; r++) for (int k = 0; k < KT_NC; k++) x[r * KT_NC + k] = C[r * KT_NC + k] * g_scale[ks[k] ^ 128] * kt_bss;
     PF(6, lin(&g_wk, &kt_BH, x, nr, KT_NC, g_aH[0], NBP); lin(&g_wk, &kt_BN, x + KT_RH, nr, KT_NC, g_aN[0], NBP)); if (!two) memset(g_aH[1], 0, sizeof g_aH[1]);
     for (int r = 0; r < nr; r++) for (int b = 0; b < NB; b++) { float a = g_aH[r][b] + (float)mt[b] * kt_mHs; g_aH[r][b] = a > 6.0f ? 6.0f : a < -12.0f ? -12.0f : a; a = g_aN[r][b] + (float)mt[NB + b] * kt_mNs; g_aN[r][b] = a > 6.0f ? 6.0f : a; }
     /* phase: alpha x minimum phase + beta + a learned part below 4 kHz */
@@ -242,7 +243,7 @@ static COLD void encode(const uint8_t *ids, int L, uint8_t *dur) {
     }
 }
 
-void kt_init(void) { static int ready; if (!ready) { kk_init(); unpack_all(); tables(); ready = 1; } }
+void kt_init(void) { static int ready; if (!ready) { kk_init(); unpack_all(); tables(); for (int i = 0; i < 256; i++) g_scale[i] = f_exp((float)i * -0.0288811325f); ready = 1; } }
 COLD int kt_ids(const uint8_t *ids, int L, uint32_t seed, kt_sink out, void *user) {
     static uint8_t dur[KT_MAX_TOK]; static float xa[KW * (KT_DP + 4)], za[KW * MX(KT_DA, KT_DP + 4)], xd[KW * KT_DD], f[(KW + 1) * NF], g[KW * NF], C[KW * KT_NC], qa[(KT_F / 2 + 3) * KT_DA], lr[64]; static uint8_t vr[64]; static kt_job job[2];
     kt_init(); if (L < 2 || L > KT_MAX_TOK) return -1;

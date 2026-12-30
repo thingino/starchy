@@ -238,9 +238,3 @@ void kk_lin(const kk_layer *L, const int8_t *xq, const float *sx, int J, float *
             kk_ps_out(y + 2 * p, ys, J, acc[p - p0][0], sx, L->sc + 2 * p, L->bi + 2 * p, 2 * p + 1 < L->out);
     }
 }
-
-float kk_quant(const float *x, int n, int st, int8_t *q) {
-    const float m = kk_absmax_c(x, 0, n, 1e-20f);
-    kk_round_c(x, 127.0f * kk_recip_c(m), 0, n, st, q);
-    return m;
-}

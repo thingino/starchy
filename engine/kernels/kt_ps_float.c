@@ -6,7 +6,7 @@
 
 typedef float v2 __attribute__((vector_size(8)));
 typedef v2 v2a __attribute__((may_alias, aligned(8)));
-typedef union { v2 v; uint32_t u[2]; } lanes;
+typedef union { v2 v; uint32_t u[2]; float f[2]; } lanes;
 #define V(x) ((v2){(x), (x)})
 #define LD(p) (*(const v2a *)(p))
 #define ST(p, x) (*(v2a *)(p) = (x))
@@ -50,6 +50,38 @@ void kk_ps_out(float *y, int ys, int J, const float *acc, const float *sx, const
         for (int c = 0; c <= two; c++) y[j * ys + c] = (acc[4 * j + 2 * c] + acc[4 * j + 2 * c + 1]) * (sx[j] * sc[c]) + bi[c];
 }
 
+AI v2 vabs(v2 x) { return __builtin_mips_abs_ps(x); }
+AI v2 vmax(v2 m, v2 a) { return SEL_LT(m, a, a, m); }
+
+float kk_quant(const float *x, int n, int st, int8_t *q) {
+    const int v2s = kk_ps_ok() && !((uintptr_t)x & 7);
+    float m = 1e-20f;
+    int i = 0;
+    if (v2s) {
+        v2 a = V(m), b = V(m), c = V(m), d = V(m);
+        for (; i + 8 <= n; i += 8) {
+            a = vmax(a, vabs(LD(x + i))); b = vmax(b, vabs(LD(x + i + 2)));
+            c = vmax(c, vabs(LD(x + i + 4))); d = vmax(d, vabs(LD(x + i + 6)));
+        }
+        const lanes l = {.v = vmax(vmax(a, b), vmax(c, d))};
+        m = kk_absmax_c(l.f, 0, 2, m);
+    }
+    m = kk_absmax_c(x, i, n, m);
+    const float inv = 127.0f * kk_recip_c(m);
+    i = 0;
+    if (v2s) {
+        const v2 g = V(inv), magic = V(MAGIC);
+        for (; i + 8 <= n; i += 8) {            // the low byte of t + MAGIC is round(t)
+            const lanes a = {.v = LD(x + i) * g + magic}, b = {.v = LD(x + i + 2) * g + magic};
+            const lanes c = {.v = LD(x + i + 4) * g + magic}, d = {.v = LD(x + i + 6) * g + magic};
+            q[i] = (int8_t)a.u[0]; q[i + 1] = (int8_t)a.u[1]; q[i + 2] = (int8_t)b.u[0]; q[i + 3] = (int8_t)b.u[1];
+            q[i + 4] = (int8_t)c.u[0]; q[i + 5] = (int8_t)c.u[1]; q[i + 6] = (int8_t)d.u[0]; q[i + 7] = (int8_t)d.u[1];
+        }
+    }
+    kk_round_c(x, inv, i, n, st, q);
+    return m;
+}
+
 #define TAPS_MAX 9
 #define TAPS_D 512
 int kk_taps(float *t, int D, const float *z, int stride, const int8_t *w, int k, const float *ts) {
@@ -61,7 +93,16 @@ int kk_taps(float *t, int D, const float *z, int stride, const int8_t *w, int k,
             for (int n = 0; n < k; n++) wf[n * D + i] = (float)w[i * k + n];
         have = w;
     }
-    for (int i = 0; i < D; i += 2) {
+    int i = 0;
+    for (; i + 8 <= D; i += 8) {
+        v2 a = V(0.0f), b = V(0.0f), c = V(0.0f), e = V(0.0f);
+        for (int n = 0; n < k; n++) {
+            const float *q = wf + n * D + i, *r = z + (size_t)n * stride + i;
+            a += LD(q) * LD(r); b += LD(q + 2) * LD(r + 2); c += LD(q + 4) * LD(r + 4); e += LD(q + 6) * LD(r + 6);
+        }
+        ST(t + i, a * LD(ts + i)); ST(t + i + 2, b * LD(ts + i + 2)); ST(t + i + 4, c * LD(ts + i + 4)); ST(t + i + 6, e * LD(ts + i + 6));
+    }
+    for (; i < D; i += 2) {
         v2 v = V(0.0f);
         for (int n = 0; n < k; n++) v += LD(wf + n * D + i) * LD(z + (size_t)n * stride + i);
         ST(t + i, v * LD(ts + i));
@@ -69,24 +110,31 @@ int kk_taps(float *t, int D, const float *z, int stride, const int8_t *w, int k,
     return D;
 }
 
+// f_gelu on 2 values
+AI void gelu2(float *h, const float *tab) {
+    const v2 u = LD(h);
+    v2 t = (u + V(6.0f)) * V(64.0f);
+    t = SEL_LT(t, V(0.0f), V(0.0f), t);
+    t = SEL_LT(V(768.0f), t, V(768.0f), t);
+    v2 m = round_magic(t) - V(MAGIC);                       // nearest, then one less where that went up
+    m = SEL_LT(t, m, m - V(1.0f), m);
+    const lanes l = {round_magic(m)};
+    const float *p0 = tab + (l.u[0] - 0x4B400000u), *p1 = tab + (l.u[1] - 0x4B400000u);
+    const v2 a = {p0[0], p1[0]}, b = {p0[1], p1[1]};
+    v2 r = a + (t - m) * (b - a);
+    r = SEL_LE(u, V(-6.0f), V(0.0f), r);
+    r = SEL_LE(V(6.0f), u, u, r);
+    ST(h, r);
+}
+
 int kk_gelu(float *h, int n, const float *tab) {
     if (!kk_ps_ok()) return 0;
-    for (int i = 0; i < (n & ~1); i += 2) {
-        const v2 u = LD(h + i);
-        v2 t = (u + V(6.0f)) * V(64.0f);
-        t = SEL_LT(t, V(0.0f), V(0.0f), t);
-        t = SEL_LT(V(768.0f), t, V(768.0f), t);
-        v2 m = round_magic(t) - V(MAGIC);                   // nearest, then one less where that went up
-        m = SEL_LT(t, m, m - V(1.0f), m);
-        const lanes l = {round_magic(m)};
-        const float *p0 = tab + (l.u[0] - 0x4B400000u), *p1 = tab + (l.u[1] - 0x4B400000u);
-        const v2 a = {p0[0], p1[0]}, b = {p0[1], p1[1]};
-        v2 r = a + (t - m) * (b - a);
-        r = SEL_LE(u, V(-6.0f), V(0.0f), r);
-        r = SEL_LE(V(6.0f), u, u, r);
-        ST(h + i, r);
+    int i = 0;
+    for (; i + 8 <= n; i += 8) {                            // side by side: the FPU's latency is long
+        gelu2(h + i, tab); gelu2(h + i + 2, tab); gelu2(h + i + 4, tab); gelu2(h + i + 6, tab);
     }
-    return n & ~1;
+    for (; i + 2 <= n; i += 2) gelu2(h + i, tab);
+    return i;
 }
 
 // Twiddles of the stages len = 16, 64, 256, 1024: per stage w1r, w1i, w2r, w2i, w3r, w3i, q each.
