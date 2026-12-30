@@ -138,11 +138,19 @@ sentences plus camera sentences; `TARGET=t31|mips|xburst2` builds the checker fo
   `fmul_w` + `fadd_w` into `fmadd_w` either (see the barrier in `kt_mxu2.c`).
 - **Weight memory**, 3.7 s sentence: T31 packed + SIMD unpack per tile 1.52 s / 1.3 MB peak, int8
   copy 1.52 s / 1.8 MB (kept packed). T21 nibble pairs + float table 4.0 s / 1.6 MB, int8 copy
-  4.5 s / 1.9 MB, unpack per call 6.5 s / 1.35 MB, float copy 4.2 s / 3.5 MB (kept nibble pairs).
+  4.5 s / 1.9 MB, unpack per call 6.5 s / 1.35 MB, float copy 4.2 s / 3.5 MB (kept nibble pairs;
+  these four predate the kernel that reads the nibbles itself).
   XBurst2 unpacks once into the `sr1macssb` layout. A failed allocation falls back to the portable
   matmul.
-- **Sizes** (dynamic, stripped / squashfs xz): t31 300,792 / 260,893, mips 304,924 / 261,937,
-  xburst2 300,812 / 259,981 bytes. `-Os` for the engine saves 1-4 KB at most: not worth the speed.
+- **T21/T23 speed**, 3.7 s sentence: 2.8 s CPU on a T21N, 2.1 s on a T23N (camera streaming; early
+  playback works on the T23N, not on the T21N). What it took (`kt_ps.c`, `kt_ps_float.c`):
+  - `madd.ps` issues every 2 cycles with one integer slot beside it, and its result takes ~13: a
+    loop with one chain of float operations waits. Run 4 rows or 8 lanes side by side.
+  - The 16 KB L1: rows of 656 weights go in chunks of at most 336, for 16 output pairs at a time.
+  - The matmul kernel reads nibble bytes and loads the float pair from a table into the register.
+    A separate nibble-to-float pass cost 4.3 ns a weight however it was written.
+- **Sizes** (dynamic, stripped / squashfs xz): t31 304,904 / 261,399, mips 309,044 / 264,023,
+  xburst2 300,828 / 260,451 bytes. `-Os` for the engine saves 1-4 KB at most: not worth the speed.
 - **Camera text** (added to `g2p.c`): MAC and IPv6 addresses character by character, seconds in
   hh:mm:ss without a pause, IR, PIR, SSID, OTA, PoE and IPv4/IPv6 as letters, IPv4 addresses digit
   by digit with "dot" (also :port and /length). `tests/kanti/text.tsv`
