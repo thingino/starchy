@@ -16,6 +16,7 @@ typedef struct {
 
 void kk_init(void);
 int kk_ps_ok(void);                   // kt_ps.c: paired single works (for kt_ps_float.c)
+void kk_ps_out(float *y, int ys, int J, const float *acc, const float *sx, const float *sc, const float *bi, int two);  // kt_ps_float.c
 // n blocks of 128 3-bit weights or 32 4-bit weights to int8; o is 16-byte aligned.
 void kk_unpack(int bits, const uint8_t *b, int8_t *o, int n);
 // y[j * ys + o] = (float)dot(W[o], xq[j]) * (sx[j] * sc[o]) + bi[o], J <= 16 rows of st int8.

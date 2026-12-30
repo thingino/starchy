@@ -17,11 +17,37 @@ typedef union { v2 v; uint32_t u[2]; } lanes;
 #define SEL_LT(c, d, a, b) __builtin_mips_movt_c_lt_ps(c, d, b, a)
 #define SEL_LE(c, d, a, b) __builtin_mips_movt_c_le_ps(c, d, b, a)
 
+// the two lane sums of a and of b
+AI v2 hsum(v2 a, v2 b) {
+    typedef int v2i __attribute__((vector_size(8)));
+    return __builtin_shuffle(a, b, (v2i){0, 2}) + __builtin_shuffle(a, b, (v2i){1, 3});
+}
+
 AI v2 round_magic(v2 t) {               // round(t) + MAGIC; the barriers keep the pair of operations
     __asm__("" : "+f"(t));
     v2 y = t + V(MAGIC);
     __asm__("" : "+f"(y));
     return y;
+}
+
+// kk_lin's epilogue for outputs o and o + 1 of J rows: acc holds, per row, two lane sums of each.
+void kk_ps_out(float *y, int ys, int J, const float *acc, const float *sx, const float *sc, const float *bi, int two) {
+    if (two && !(((uintptr_t)y | (uintptr_t)(ys * 4)) & 7)) {
+        const v2 s = {sc[0], sc[1]}, b = {bi[0], bi[1]};
+        int j = 0;
+        for (; j + 4 <= J; j += 4) {        // 4 rows side by side: the FPU's latency is long
+            const float *a = acc + 4 * j;
+            const v2 r0 = hsum(LD(a), LD(a + 2)), r1 = hsum(LD(a + 4), LD(a + 6));
+            const v2 r2 = hsum(LD(a + 8), LD(a + 10)), r3 = hsum(LD(a + 12), LD(a + 14));
+            const v2 y0 = r0 * (V(sx[j]) * s) + b, y1 = r1 * (V(sx[j + 1]) * s) + b;
+            const v2 y2 = r2 * (V(sx[j + 2]) * s) + b, y3 = r3 * (V(sx[j + 3]) * s) + b;
+            ST(y + j * ys, y0); ST(y + (j + 1) * ys, y1); ST(y + (j + 2) * ys, y2); ST(y + (j + 3) * ys, y3);
+        }
+        for (; j < J; j++) ST(y + j * ys, hsum(LD(acc + 4 * j), LD(acc + 4 * j + 2)) * (V(sx[j]) * s) + b);
+        return;
+    }
+    for (int j = 0; j < J; j++)
+        for (int c = 0; c <= two; c++) y[j * ys + c] = (acc[4 * j + 2 * c] + acc[4 * j + 2 * c + 1]) * (sx[j] * sc[c]) + bi[c];
 }
 
 #define TAPS_MAX 9
