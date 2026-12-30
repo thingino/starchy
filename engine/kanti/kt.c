@@ -1,16 +1,20 @@
-/* Kanti Tiny voice engine 2 (see kt.h).
+/* SPDX-License-Identifier: Apache-2.0
+ * Copyright 2026 Kanti AI. Modified for starchy: the ESP32 code is removed, the matrix products and
+ * float loops go through engine/kernels/kt_kern.h, and the text and speech halves are separate calls.
+ *
+ * Kanti Tiny voice engine 2 (see kt.h).
  *
  *   text -> g2p.c -> phoneme ids -> encoder passes -> durations
  *   then in tiles of KT_F frames, so the memory does not grow with the sentence:
  *     62.5 fps passes -> pitch, voicing -> 125 fps passes -> filter-shape coefficients             (kt_ids: the network half)
  *     -> harmonic and noise gains on the spectra of a pulse train and of noise -> overlap-add -> PCM   (synth_job: the sound half)
- *   With KT_DUAL the sound half of tile n runs on the second core while the first core computes tile n + 1.
  *
  * All tables are one stream (adaptive binary range coder), unpacked once into kt_ram: 3-bit weights as bit planes, 4-bit as nibbles, the rest as bytes.
- * Matrix products are int8 x int8 with exact int32 sums (the vector units of the ESP32-S3 and ESP32-P4 do 16 at a time); the rest is float32 (kt_math.inc). */
+ * Matrix products are int8 x int8 with exact int32 sums; the rest is float32 (kt_math.inc). Build with -ffp-contract=off. */
 #include <string.h>
 #include "kt.h"
 #include "g2p.h"
+#include "kt_kern.h"
 #define NFFT 1024
 #define NB 513
 #define HOP 192
@@ -20,33 +24,15 @@
 typedef struct { uint32_t w; uint16_t s, b; float ss, bs; uint16_t in, out; uint8_t bits; } kt_lin;      /* places in kt_ram; ss: largest row scale; bs = 0: no bias */
 typedef struct { uint16_t t; float dss, gs, bs, rs; uint8_t k, d, u; } kt_pass;                           /* t: tap scales, gain, offset, output gain, taps */
 typedef struct { const kt_lin *up, *dn; const kt_pass *p; uint16_t g; float gs; uint8_t n, pad; } kt_stack;
-#include KT_WEIGHTS
-#ifndef KT_RAM_ATTR
-#define KT_RAM_ATTR             /* where the unpacked tables live, e.g. EXT_RAM_BSS_ATTR for the S3's external memory (read at about 3 MB per second of speech) */
-#endif
-#ifdef KT_TABLES                /* a file made by "make tables": the same bytes, read from flash. Saves 237,936 bytes of RAM and the unpacking at the start */
-static const uint8_t kt_ram[KT_RAM + 32] __attribute__((aligned(16))) = {
-#include KT_TABLES
-};
-#else
-static uint8_t kt_ram[KT_RAM + 32] KT_RAM_ATTR __attribute__((aligned(16)));
-#endif
+#include "kt_weights.h"
+static uint8_t kt_ram[KT_RAM + 32] __attribute__((aligned(16)));
 
-#if defined(KT_PROF) && defined(__riscv)
-#include "esp_cpu.h"
-uint32_t kt_prof[16];
-#define PF(k, ...) do { const uint32_t c_ = esp_cpu_get_cycle_count(); __VA_ARGS__; kt_prof[k] += esp_cpu_get_cycle_count() - c_; } while (0)
-#elif defined(KT_PROF)
-uint32_t kt_prof[16]; static uint32_t cc(void) { uint32_t c; __asm__ volatile("rsr.ccount %0" : "=r"(c)); return c; }
-#define PF(k, ...) do { uint32_t c_ = cc(); __VA_ARGS__; kt_prof[k] += (cc() - c_) % 499990u; } while (0)      /* the simulator's esp32s3 board now and then jumps its clock by 500,000 ticks */
-#else
-#define PF(k, ...) do { __VA_ARGS__; } while (0)
-#endif
 #if defined(__GNUC__) && !defined(__clang__)
 #define COLD __attribute__((noinline, optimize("Os")))
 #else
 #define COLD
 #endif
+#define PF(k, ...) do { __VA_ARGS__; } while (0)
 #define KT_NC (KT_RH + KT_RN + KT_RP)
 #ifndef KT_F
 #define KT_F 8                  /* tile: 125 fps frames per step (even) */
@@ -58,14 +44,6 @@ uint32_t kt_prof[16]; static uint32_t cc(void) { uint32_t c; __asm__ volatile("r
 #define EMAX P16(MX(KT_EP, MX(KT_EA, KT_ED)))
 #define DMAX P16(MX(KT_DP + 4, MX(NF, KT_DD)))
 
-#ifdef KT_TICK
-extern void kt_tick(void);
-#define TICK() kt_tick()
-#else
-#define TICK() (void)0
-#endif
-
-#ifndef KT_TABLES
 /* ---- the table stream: every value is a walk down a binary tree of adaptive probabilities */
 static struct { const uint8_t *p; uint32_t r, c; } Z;
 static COLD int zsym(int bits, uint16_t *t) {
@@ -84,7 +62,7 @@ static COLD void unpack_all(void) {
     for (const kt_seg *s = kt_segs; s->bits; s++) {
         uint8_t *o = kt_ram + s->at; if (s->fresh) for (int i = 0; i < 1024; i++) t[i] = 32768;
         const int st = P16(s->in);
-        for (int r = 0; r < s->out; r++, TICK()) for (int i = 0; i < st; i++) {
+        for (int r = 0; r < s->out; r++) for (int i = 0; i < st; i++) {
             if (s->bits > 4 && i >= s->in) break;
             const int v = i < s->in ? zsym(s->bits, t) : 1 << (s->bits - 1);
             if (s->bits == 3) { const int k = r * st + i, a = k & 15, g = k >> 4 & 7; uint8_t *b = o + (k >> 7) * 48; b[(g >> 2) * 16 + a] |= (uint8_t)((v & 3) << (2 * (g & 3))); b[32 + a] |= (uint8_t)((v >> 2) << g); }
@@ -93,60 +71,30 @@ static COLD void unpack_all(void) {
         }
     }
 }
-#endif
 
 /* ---- matrix products */
-typedef struct { int8_t xq[KW * EMAX], row[8 * EMAX + 128]; float sx[KW]; } kt_wk __attribute__((aligned(16)));      /* scratch of one core; the vector unit wants 16-byte places */
+typedef struct { int8_t xq[KW * EMAX]; float sx[KW]; } kt_wk __attribute__((aligned(64)));
 static kt_wk g_wk;
-#ifdef KT_DUAL
-static kt_wk g_wk2;
-#else
-#define g_wk2 g_wk
-#endif
-#if defined(KT_PIE)
-static const uint8_t KM[5][16] __attribute__((aligned(16))) = {{3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3}, {4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4}, {15,15,15,15,15,15,15,15,15,15,15,15,15,15,15,15}, {8,8,8,8,8,8,8,8,8,8,8,8,8,8,8,8}, {0}};
-static void planes(const uint8_t *b, int8_t *o, int n) {      /* n blocks of 128 3-bit weights (48 bytes) -> int8 */
-    const uint8_t *m = KM[0]; __asm__ volatile("ee.vld.128.ip q6, %0, 16\n ee.vld.128.ip q7, %0, 0\n" : "+r"(m));
-#define PL(S, C, T) "movi.n a8, " #S "\n wsr.sar a8\n ee.vsr.32 q3, q0\n movi.n a8, " #C "\n wsr.sar a8\n ee.andq q3, q3, q6\n " T " q4, q2\n ee.andq q4, q4, q7\n ee.orq q3, q3, q4\n ee.vsubs.s8 q3, q3, q7\n ee.vst.128.ip q3, %1, 16\n"
-    while (n--) __asm__ volatile("ee.vld.128.ip q0, %0, 16\n ee.vld.128.ip q1, %0, 16\n ee.vld.128.ip q2, %0, 16\n"
-        PL(0, 2, "ee.vsl.32") PL(2, 1, "ee.vsl.32") PL(4, 0, "ee.vsr.32") PL(6, 1, "ee.vsr.32") "mv.qr q0, q1\n" PL(0, 2, "ee.vsr.32") PL(2, 3, "ee.vsr.32") PL(4, 4, "ee.vsr.32") PL(6, 5, "ee.vsr.32") : "+r"(b), "+r"(o) :: "a8", "memory");
-}
-static void nibbles(const uint8_t *b, int8_t *o, int n) {     /* n blocks of 32 4-bit weights (16 bytes) -> int8 */
-    const uint8_t *m = KM[2]; __asm__ volatile("ee.vld.128.ip q6, %0, 16\n ee.vld.128.ip q7, %0, 0\n movi.n a8, 4\n wsr.sar a8\n" : "+r"(m) :: "a8");
-    while (n--) __asm__ volatile("ee.vld.128.ip q0, %0, 16\n ee.vsr.32 q1, q0\n ee.andq q0, q0, q6\n ee.andq q1, q1, q6\n ee.vsubs.s8 q0, q0, q7\n ee.vsubs.s8 q1, q1, q7\n ee.vst.128.ip q0, %1, 16\n ee.vst.128.ip q1, %1, 16\n" : "+r"(b), "+r"(o) :: "memory");
-}
-static inline int32_t dot8(const int8_t *w, const int8_t *x, int c) {
-    int32_t v; __asm__ volatile("ee.zero.accx\n ee.vld.128.ip q0, %1, 16\n loopnez %3, 1f\n ee.vld.128.ip q1, %2, 16\n ee.vmulas.s8.accx.ld.ip q0, %1, 16, q0, q1\n 1:\n rur.accx_0 %0\n" : "=r"(v), "+r"(w), "+r"(x) : "r"(c) : "memory"); return v;
-}
-#elif defined(KT_PIE_P4)
-#include "kt_p4.inc"
-#else
-static void planes(const uint8_t *b, int8_t *o, int n) { for (; n--; b += 48) for (int g = 0; g < 8; g++) for (int a = 0; a < 16; a++) *o++ = (int8_t)(((b[(g >> 2) * 16 + a] >> (2 * (g & 3)) & 3) | (b[32 + a] >> g & 1) << 2) - 4); }
-static void nibbles(const uint8_t *b, int8_t *o, int n) { for (; n--; b += 16) for (int g = 0; g < 8; g += 4) for (int a = 0; a < 16; a++) *o++ = (int8_t)((b[a] >> g & 15) - 8); }
-static inline int32_t dot8(const int8_t *w, const int8_t *x, int c) { int32_t a = 0; for (int i = 0; i < 16 * c; i++) a += (int32_t)w[i] * x[i]; return a; }
-#endif
+
 static void quant(kt_wk *K, const float *X, int J, int n, int xs) {
     const int st = P16(n);
     for (int j = 0; j < J; j++) {
-        const float *x = X + j * xs; int8_t *q = K->xq + j * st; float m = 1e-20f; int i = 0;
-        for (i = 0; i < n; i++) { const float a = f_abs(x[i]); if (a > m) m = a; }
-        const float inv = 127.0f * f_recip(m); for (i = 0; i < n; i++) { union { float f; int32_t i; } v; v.f = x[i] * inv + 12582912.0f; q[i] = (int8_t)v.i; }
-        for (; i < st; i++) q[i] = 0;
+        const float *x = X + j * xs; int8_t *q = K->xq + j * st;
+        const float m = kk_quant(x, n, st, q);
         K->sx[j] = m * (1.0f / 127.0f);
     }
 }
 static inline float scale(uint32_t at, int i) { return f_exp((float)(kt_ram[at + i] ^ 128) * -0.0288811325f); }      /* 2^(-k/24) */
-/* Y[j] = W X[j] + b for J rows; matrix rows are unpacked in groups that fill whole vector blocks */
+/* Y[j] = W X[j] + b for J rows */
 static void lin(kt_wk *K, const kt_lin *l, const float *X, int J, int xs, float *Y, int ys) {
-    const int st = P16(l->in), blk = l->bits == 3 ? 128 : 32; int g = 1; while (g * st & (blk - 1)) g *= 2;
-    PF(0, quant(K, X, J, l->in, xs));
-    const uint8_t *w = kt_ram + l->w; const int8_t *row = K->row;
-    for (int o = 0; o < l->out; o++, row += st) {
-        if (l->bits == 8) row = (const int8_t *)w + o * st;
-        else if (!(o & (g - 1))) { row = K->row; const int n = g * st / blk; PF(1, l->bits == 3 ? planes(w, K->row, n) : nibbles(w, K->row, n)); w += n * (l->bits == 3 ? 48 : 16); }
-        const float s = l->s == 0xFFFF ? l->ss : scale(l->s, o) * l->ss, b = l->bs != 0.0f ? (float)(int8_t)kt_ram[l->b + o] * l->bs : 0.0f; float *y = Y + o; const int8_t *x = K->xq;
-        for (int j = 0; j < J; j++, y += ys, x += st) *y = (float)dot8(row, x, st >> 4) * (K->sx[j] * s) + b;
+    static float sc[EMAX > NB + 16 ? EMAX : NB + 16], bi[EMAX > NB + 16 ? EMAX : NB + 16];
+    for (int o = 0; o < l->out; o++) {
+        sc[o] = l->s == 0xFFFF ? l->ss : scale(l->s, o) * l->ss;
+        bi[o] = l->bs != 0.0f ? (float)(int8_t)kt_ram[l->b + o] * l->bs : 0.0f;
     }
+    quant(K, X, J, l->in, xs);
+    const kk_layer L = {kt_ram + l->w, l->bits, l->out, P16(l->in), sc, bi};
+    kk_lin(&L, K->xq, K->sx, J, Y, ys);
 }
 
 /* ---- the passes. A pass keeps the last 2 * pad rows of its input, so it answers pad rows late. */
@@ -165,7 +113,6 @@ static void run_pass(const kt_stack *S, const kt_pass *p, const float *x, float 
     const kt_lin *up = S->up + p->u, *dn = S->dn + p->u; const int E = up->out; PF(4, lin(&g_wk, up, g_t, J, D, g_h, E));
     PF(5, for (int i = 0; i < J * E; i++) g_h[i] = f_gelu(g_h[i]));
     PF(4, lin(&g_wk, dn, g_h, J, E, g_t, D));
-    TICK();
     for (int j = 0; j < J; j++) for (int i = 0; i < D; i++) y[j * D + i] = x[j * D + i] + g_t[j * D + i] * ((float)re[i] * p->rs);
 }
 static float g_hist[MX(KT_HISTP * KT_DP, KT_HISTA * KT_DA + KT_HISTD * KT_DD)], g_x[MX((2 * KT_PADP + KW) * KT_DP, MX((2 * KT_PADA + KW) * KT_DA, (2 * KT_PADD + KW) * KT_DD))];
@@ -227,12 +174,12 @@ COLD static void emit(int j) {                                                  
 static void frames2(int j, const float *C, int two) {                                /* frames j and j + 1 (two = 0: only j) */
     const int8_t *mt = (const int8_t *)kt_ram + KT_MEANS; const uint8_t *ks = kt_ram + KT_BSCALE; float x[2 * KT_NC]; const int nr = two + 1;
     for (int r = 0; r < nr; r++) for (int k = 0; k < KT_NC; k++) x[r * KT_NC + k] = C[r * KT_NC + k] * f_exp((float)(ks[k] ^ 128) * -0.0288811325f) * kt_bss;
-    PF(6, lin(&g_wk2, &kt_BH, x, nr, KT_NC, g_aH[0], NB); lin(&g_wk2, &kt_BN, x + KT_RH, nr, KT_NC, g_aN[0], NB)); if (!two) memset(g_aH[1], 0, sizeof g_aH[1]);
+    PF(6, lin(&g_wk, &kt_BH, x, nr, KT_NC, g_aH[0], NB); lin(&g_wk, &kt_BN, x + KT_RH, nr, KT_NC, g_aN[0], NB)); if (!two) memset(g_aH[1], 0, sizeof g_aH[1]);
     for (int r = 0; r < nr; r++) for (int b = 0; b < NB; b++) { float a = g_aH[r][b] + (float)mt[b] * kt_mHs; g_aH[r][b] = a > 6.0f ? 6.0f : a < -12.0f ? -12.0f : a; a = g_aN[r][b] + (float)mt[NB + b] * kt_mNs; g_aN[r][b] = a > 6.0f ? 6.0f : a; }
     /* phase: alpha x minimum phase + beta + a learned part below 4 kHz */
     PF(7, join2(g_aH[0], NULL, g_aH[1], NULL); for (int i = 0; i < NFFT; i++) { const float w = i == 0 || i == NFFT / 2 ? 1.0f / NFFT : i < NFFT / 2 ? 2.0f / NFFT : 0.0f; g_fr[i] *= w; g_fi[i] *= w; } fftn(g_fr, g_fi); split2(NULL, g_ph[0], NULL, g_ph[1]));
 #if KT_RP
-    float *rp = g_Y[0]; lin(&g_wk2, &kt_BP, x + KT_RH + KT_RN, nr, KT_NC, rp, KT_NPH);
+    float *rp = g_Y[0]; lin(&g_wk, &kt_BP, x + KT_RH + KT_RN, nr, KT_NC, rp, KT_NPH);
     for (int r = 0; r < nr; r++) for (int b = 0; b < NB; b++) { g_ph[r][b] = g_ph[r][b] * ((float)mt[2 * NB + b] * kt_pas) + (float)mt[3 * NB + b] * kt_pbs + (b < KT_NPH ? rp[r * KT_NPH + b] : 0.0f); }
 #endif
     for (int r = 0; r < nr; r++) {
@@ -253,7 +200,6 @@ static void synth_job(void *arg) {
         const int two = k + 1 < q->n, end = q->last && k + 2 >= q->n; int need = (q->j + k + two) * HOP + WIN / 2; if (need > Q.n || end) need = Q.n;
         while (Q.src < need) { int i0 = Q.src < HOP / 2 ? 0 : (Q.src - HOP / 2) / HOP, i1 = i0 + 1 < Q.T ? i0 + 1 : Q.T - 1, e = (i0 + 1) * HOP + HOP / 2; if (Q.src < HOP / 2) { i1 = 0; e = HOP / 2; } if (e > need) e = need; PF(12, source(i0, i1, Q.src, e)); Q.src = e; }
         frames2(q->j + k, q->C + k * KT_NC, two);
-        TICK();
     }
     if (q->last) { emit(q->j + q->n); emit(q->j + q->n + 1); }
 }
@@ -270,8 +216,8 @@ static COLD void encode(const uint8_t *ids, int L, uint8_t *dur) {
     for (int go = !KT_CTX; go < 2; go++) for (int i = 0; go ? out < L : i < L;) {                 /* first the mean over the sentence, then the passes */
         const int m = go ? KT_F : 1; if (go) memset(x, 0, sizeof x);
         for (int k = 0; k < m; k++) {
-            const int t = go ? in + k : i; if (t >= L) break; float *r = x + k * D; const int v = ids[t]; int8_t *w = g_wk.row; const int st = P16(D), blk = 128; (void)st;
-            planes(q + kt_emb_w + v * D / blk * 48, w, 1 + (D - 1) / blk); const float s = scale(kt_emb_s, v) * kt_emb_ss; for (int c = 0; c < D; c++) r[c] = (float)w[c] * s;
+            const int t = go ? in + k : i; if (t >= L) break; float *r = x + k * D; const int v = ids[t]; static int8_t w[P16(KT_DP) + 128] __attribute__((aligned(64))); const int blk = 128;
+            kk_unpack(3, q + kt_emb_w + v * D / blk * 48, w, 1 + (D - 1) / blk); const float s = scale(kt_emb_s, v) * kt_emb_ss; for (int c = 0; c < D; c++) r[c] = (float)w[c] * s;
 #if KT_CTX
             if (t > mark || !t) { mark = t; while (mark < L - 1 && ids[mark] != ESP_PH_DOT && ids[mark] != ESP_PH_QUEST && ids[mark] != ESP_PH_EXCL) mark++; ask = ids[mark] == ESP_PH_QUEST; exc = ids[mark] == ESP_PH_EXCL; }   /* the end mark of this symbol's own sentence */
             const int8_t *cx = (const int8_t *)q + kt_cx; const float a = ask ? kt_cxs[0] : 0.0f, b = exc ? kt_cxs[1] : 0.0f, n0 = t < 32 ? (1.0f - (float)t * 0.03125f) * kt_cxs[2] : 0.0f, n1 = L - 1 - t < 32 ? (1.0f - (float)(L - 1 - t) * 0.03125f) * kt_cxs[3] : 0.0f;
@@ -285,31 +231,21 @@ static COLD void encode(const uint8_t *ids, int L, uint8_t *dur) {
         in += m; const int n = push(&kt_enc, &R, x, m, D, L);
         for (int j = 0; j < n && out < L; j++, out++) {
             const float *r = x + j * D; float ld, a = 1e-20f; lin(&g_wk, &kt_dur, r, 1, D, &ld, 1); const int v = f_round(f_exp(ld) - 1.0f);
-#ifdef KT_DUMP
-            kt_dump("ld", out, &ld, 1);
-#endif
             dur[out] = (uint8_t)(v < 0 ? 0 : v > 255 ? 255 : v);
             for (int c = 0; c < D; c++) { const float b = f_abs(r[c]); if (b > a) a = b; } g_es[out] = a * (1.0f / 127.0f); a = 127.0f * f_recip(a); for (int c = 0; c < D; c++) g_enc[out * D + c] = (int8_t)f_round(r[c] * a);
         }
     }
 }
 
-void kt_init(void) { static int ready; if (!ready) {
-#ifndef KT_TABLES
-    unpack_all();
-#endif
-    tables(); ready = 1; } }
+void kt_init(void) { static int ready; if (!ready) { kk_init(); unpack_all(); tables(); ready = 1; } }
 COLD int kt_ids(const uint8_t *ids, int L, uint32_t seed, kt_sink out, void *user) {
     static uint8_t dur[KT_MAX_TOK]; static float xa[KW * (KT_DP + 4)], za[KW * MX(KT_DA, KT_DP + 4)], xd[KW * KT_DD], f[(KW + 1) * NF], g[KW * NF], C[KW * KT_NC], qa[(KT_F / 2 + 3) * KT_DA], lr[64]; static uint8_t vr[64]; static kt_job job[2];
     kt_init(); if (L < 2 || L > KT_MAX_TOK) return -1;
-#ifdef KT_DUMP
-    { float t[KT_MAX_TOK]; for (int i = 0; i < L; i++) t[i] = ids[i]; kt_dump("ids", L, t, L); }
-#endif
     PF(13, encode(ids, L, dur)); int T2 = 0; for (int i = 0; i < L; i++) T2 += dur[i];
     if (T2 < 8) return -2;
     const int T = 2 * T2, J = T + 1, F2 = KT_F / 2; kt_run ra = {g_hist, {0}, {0}}, rd = {g_hist + KT_HISTA * KT_DA, {0}, {0}};
     memset(g_hist, 0, sizeof g_hist); memset(g_ola, 0, sizeof g_ola); memset(f, 0, sizeof f); memset(&Q, 0, sizeof Q); Q.rs = seed ? seed : 1u; Q.T = T; Q.n = T * HOP; Q.out = out; Q.user = user;
-    int tok = 0, r = 0, in2 = 0, a_in = 0, a_out = 0, qn = 0, d_in = 0, d_out = 0, jb = 0, busy = 0; job[0].n = job[1].n = 0; job[0].j = 0;
+    int tok = 0, r = 0, in2 = 0, a_in = 0, a_out = 0, qn = 0, d_in = 0, d_out = 0, jb = 0; job[0].n = job[1].n = 0; job[0].j = 0;
     while (d_out < J) {
         /* 62.5 fps: up to F2 rows in; every row is its symbol's encoding and the place inside the symbol */
         int real = 0; for (; real < F2 && in2 + real < T2; real++) {
@@ -346,27 +282,14 @@ COLD int kt_ids(const uint8_t *ids, int L, uint32_t seed, kt_sink out, void *use
         int nd = push(&kt_d, &rd, xd, rows, KT_DD, J); if (nd > J - d_out) nd = J - d_out;
         if (nd <= 0) continue;
         lin(&g_wk, &kt_out, xd, nd, KT_DD, C, KT_NC);
-#ifdef KT_DUMP
-        for (int k = 0; k < nd; k++) kt_dump("coef", d_out + k, C + k * KT_NC, KT_NC);
-#endif
         /* the sound half of this tile: an even number of frames (an odd one waits for the next tile) */
         kt_job *q = job + jb; memcpy(q->C + q->n * KT_NC, C, (size_t)(nd * KT_NC) * sizeof(float)); q->n += nd; d_out += nd; q->last = d_out == J; const int keep = q->last ? 0 : q->n & 1;
         kt_job *nx = job + (jb ^ 1);
-#ifdef KT_DUAL
-        if (busy) kt_join();
-#endif
         q->n -= keep; nx->j = q->j + q->n; nx->n = keep; if (keep) memcpy(nx->C, q->C + q->n * KT_NC, KT_NC * sizeof(float));
-#ifdef KT_DUAL
-        kt_fork(synth_job, q); busy = 1;
-#else
         synth_job(q);
-#endif
         jb ^= 1;
     }
-#ifdef KT_DUAL
-    if (busy) kt_join();
-#endif
-    (void)busy; return Q.done;
+    return Q.done;
 }
 
 /* "What time is it?" ends low, like a statement; "Is it late?" ends high. The first kind gets a full stop in place of its question mark (same rule as questions() in train/items.py) */
@@ -390,12 +313,18 @@ static COLD void questions(uint8_t *p, int n) {
     }
 }
 
-COLD int kt_say(const char *text, uint32_t seed, kt_sink out, void *user) {
-    static uint8_t ids[1024]; int n = esp_g2p_text_to_ids(text, ids, (int)sizeof ids, NULL), a = 1, tot = 0; if (n < 3) return -1;
+COLD int kt_text(const char *text, uint8_t *ids, int max) {
+    int n = esp_g2p_text_to_ids(text, ids, max, NULL);
+    if (n < 3) return -1;
     n--;                                            /* ids[0] and ids[n] are the edge symbols */
 #if KT_CTX
     questions(ids, n);
 #endif
+    return n;
+}
+
+COLD int kt_speak(const uint8_t *ids, int n, uint32_t seed, kt_sink out, void *user) {
+    int a = 1, tot = 0;
     while (a < n) {
         int e = n; uint8_t pc[KT_MAX_TOK];
         if (n - a > KT_MAX_TOK - 2) {               /* split: the last sentence end, else clause mark, else space, that fits */
@@ -407,4 +336,10 @@ COLD int kt_say(const char *text, uint32_t seed, kt_sink out, void *user) {
         tot += r; a = e; while (a < n && ids[a] == ESP_PH_SPACE) a++;
     }
     return tot;
+}
+
+COLD int kt_say(const char *text, uint32_t seed, kt_sink out, void *user) {
+    static uint8_t ids[1024];
+    const int n = kt_text(text, ids, (int)sizeof ids);
+    return n < 0 ? n : kt_speak(ids, n, seed, out, user);
 }

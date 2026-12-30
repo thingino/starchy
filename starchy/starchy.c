@@ -7,9 +7,17 @@
 //
 // Plain C (the phonemizer is dizione_c), so the camera binary carries no C++ runtime. It does
 // what tests/reference/starchy.cpp does, sample for sample.
+//
+// -DSTARCHY_KANTI (KANTI=1 starchy/build.sh): the small build with the Kanti Tiny voice
+// (engine/kanti) in place of micro-voca and dizione. No data files.
+#ifdef STARCHY_KANTI
+#include "g2p.h"
+#include "kt.h"
+#else
 #include "dz.h"
-#include "sentences.h"
 #include "tv.h"
+#endif
+#include "sentences.h"
 #include <fcntl.h>
 #include <math.h>
 #include <pthread.h>
@@ -30,12 +38,14 @@ static void *must(void *p) {
     return p;
 }
 
+#ifndef STARCHY_KANTI
 typedef struct {
     const void *data;
     size_t size;
 } Mapped;
+#endif
 
-#ifndef __EMSCRIPTEN__
+#if !defined(__EMSCRIPTEN__) && !defined(STARCHY_KANTI)
 static bool map_file(Mapped *m, const char *path) {
     int fd = open(path, O_RDONLY);
     if (fd < 0) return false;
@@ -358,6 +368,9 @@ typedef struct {
 } Stream;
 
 static void release_early(const Stream *s);
+#ifdef STARCHY_KANTI
+static void stream_end(void);
+#endif
 
 static void stream_send(Stream *s) {
     s->out.n = 0;
@@ -376,6 +389,80 @@ static void on_audio(void *user, const float *x, int n) {
     release_early(s);
 }
 
+#ifdef STARCHY_KANTI
+#define KANTI_IDS 1024          // phoneme ids of one sentence; a longer one is split at clauses
+#define KANTI_SEED 0x5EED1234u  // upstream's: one sentence gives upstream's samples
+typedef struct {
+    uint8_t ids[KANTI_IDS];
+    int n;
+} Tokens;
+
+static struct {
+    Stream stream;
+} sp;
+
+static bool phonemize(const char *text, Tokens *t) {
+    t->n = kt_text(text, t->ids, KANTI_IDS);
+    if (t->n >= 0) return true;
+    fprintf(stderr, "starchy: nothing to say in \"%s\"\n", text);
+    t->n = 0;
+    return false;
+}
+
+static void on_pcm(const int16_t *p, int n, void *user) {
+    Stream *s = user;
+    if (s->rate == 24000) {
+        if (s->t_first == 0) s->t_first = now(), s->raw_first = n;
+        s->raw += n;
+        s->pcm.n = 0;
+        pcm_add(&s->pcm, p, (size_t)n);
+        stream_send(s);
+        release_early(s);
+        return;
+    }
+    float x[KT_HOP];
+    for (int i = 0; i < n; i++) x[i] = p[i] * (1.0f / 32767.0f);
+    on_audio(user, x, n);
+}
+
+// One sentence; split at clauses once when its phonemes do not fit.
+static void stream_end(void) {
+    if (sp.stream.rate == 16000) {
+        sp.stream.pcm.n = 0;
+        rs_push(&sp.stream.rs, NULL, 0, &sp.stream.pcm, true);
+        stream_send(&sp.stream);
+    }
+    sp.stream.out.n = 0;
+    trim_end(&sp.stream.trim, &sp.stream.out);
+    if (!write_pcm(sp.stream.out.p, sp.stream.out.n)) sp.stream.ok = false;
+}
+
+static bool say(char *text, int depth, const Tokens *t) {
+    const bool full = t->n >= KANTI_IDS - 2;
+    if (full && depth == 0) {
+        char *parts[64];
+        int k = tv_split_clauses(text, parts, 64);
+        if (k > 1) {
+            Tokens *clause = must(malloc(sizeof(Tokens)));
+            bool ok = true;
+            for (int i = 0; i < k && ok; i++) {
+                if (phonemize(parts[i], clause) && !say(parts[i], 1, clause)) ok = false;
+            }
+            free(clause);
+            return ok;
+        }
+    }
+    if (full) fprintf(stderr, "starchy: sentence cut short, too long: %.40s...\n", text);
+    rs_reset(&sp.stream.rs);
+    trim_reset(&sp.stream.trim, sp.stream.rate);
+    if (kt_speak(t->ids, t->n, KANTI_SEED, on_pcm, &sp.stream) < 0) {
+        fprintf(stderr, "starchy: synthesis failed: %s\n", text);
+        return true;
+    }
+    stream_end();
+    return sp.stream.ok;
+}
+#else
 #define MAX_TOKENS 512          // more than the model takes in one pass: split the sentence
 typedef struct {
     int32_t ids[MAX_TOKENS + 1], stress[MAX_TOKENS + 1];
@@ -442,6 +529,8 @@ static bool has_blob(const tv_file *f, const char *name) {
     return e && e->nbytes != 0;
 }
 
+#endif
+
 // Playback is held until the audio already queued outlasts every remaining sentence's wait to
 // within STALL seconds, judged by the rates measured so far (per phoneme: time to first audio,
 // total time, seconds of audio); or until 8 s are queued. STALL trades a slightly longer pause for
@@ -467,6 +556,10 @@ static bool covered(double avail, double elapsed) {
     for (int j = plan.cur + 1; j < plan.k; j++) {
         if (plan.skip[j]) continue;
         const double n = (double)plan.tokens[j].n;
+#ifdef STARCHY_KANTI
+        // Its audio comes all along the sentence: below real time the whole deficit is needed.
+        if (avail + STALL < elapsed + (total - audio) * n) return false;
+#endif
         if (avail + STALL < elapsed + first * n + 0.2) return false;
         elapsed += total * n;
         avail += audio * n;
@@ -494,6 +587,7 @@ static void release_early(const Stream *s) {
     if (covered(queued + rest, rest / speed)) out_release();
 }
 
+#ifndef STARCHY_KANTI
 // The model and phonemizer, read in place from memory. 0 on success; 1 bad file, 2 bad voice.
 static int load(const void *model, size_t model_n, const char *model_name, const void *phon, size_t phon_n,
                 const char *phon_name) {
@@ -509,6 +603,8 @@ static int load(const void *model, size_t model_n, const char *model_name, const
     if (!sp.phonemizer) { fprintf(stderr, "starchy: phonemizer: %s\n", dz_error(NULL)); return 1; }
     return 0;
 }
+
+#endif
 
 // Speaks text, which must have two bytes of room after its terminator (tv_finish_text's mark).
 static bool speak(char *text, double t_start) {
@@ -562,14 +658,18 @@ static bool speak(char *text, double t_start) {
 }
 
 static void init_defaults(void) {
+#ifndef STARCHY_KANTI
     sp.speed = 1.0f;
+#endif
     sp.stream.ok = true;
     sp.stream.rate = 16000;
     sp.stream.trim.block = 160;
     rs_init(&sp.stream.rs);
 }
 
-#ifdef __EMSCRIPTEN__
+#if defined(__EMSCRIPTEN__) && defined(STARCHY_KANTI)
+#error "no Kanti build for the browser"
+#elif defined(__EMSCRIPTEN__)
 // JavaScript API: starchy_load once with the two files' bytes (kept, read in place), then
 // starchy_speak per text; audio arrives in Module.onPcm(Int16Array) blocks as it is made.
 EMSCRIPTEN_KEEPALIVE int starchy_load(const void *model, int model_n, const void *phon, int phon_n) {
@@ -597,6 +697,26 @@ EMSCRIPTEN_KEEPALIVE int starchy_speak(const char *utf8, int voice, float speed,
     return ok ? 0 : 1;
 }
 #else
+#ifdef STARCHY_KANTI
+static void usage(FILE *f) {
+    fputs("usage: starchy [options] [text...]\n"
+          "\n"
+          "Speaks the text (the arguments, or stdin when there are none) as raw PCM16 LE mono\n"
+          "on stdout. Small build: the Kanti Tiny voice, English, no data files.\n"
+          "\n"
+          "  -r RATE     sample rate, 16000 or 24000 (default 16000)\n"
+          "  -w SECONDS  start speaking after at most this long; pause between sentences\n"
+          "              instead where synthesis falls behind\n"
+          "  -v 0        the only voice\n"
+          "  -s 1        the only speed\n"
+          "  -h          this help\n"
+          "\n"
+          "STARCHY_TIMING=1 prints per-sentence timings to stderr.\n"
+          "\n"
+          "  starchy \"Motion detected at the front door.\" | aplay -f S16_LE -r 16000 -c 1\n",
+          f);
+}
+#else
 static void usage(FILE *f) {
     fputs("usage: starchy [options] [text...]\n"
           "\n"
@@ -618,18 +738,32 @@ static void usage(FILE *f) {
           "  starchy \"Hello.\" | ffplay -nodisp -autoexit -f s16le -ar 16000 -ch_layout mono -\n",
           f);
 }
+#endif
 
 
 int main(int argc, char **argv) {
     const double t_start = now();
+#ifndef STARCHY_KANTI
     const char *model_path = "/usr/share/starchy/starchy.tvq", *phon_path = "/usr/share/starchy/phonemizer.bin";
+#endif
     init_defaults();
     int i = 1;
     for (; i < argc; i++) {
+#ifdef STARCHY_KANTI
+        if ((!strcmp(argv[i], "-m") || !strcmp(argv[i], "-p")) && i + 1 < argc) {
+            fprintf(stderr, "starchy: %s: this build has its voice built in and reads no files\n", argv[i]);
+            return 2;
+        } else if (!strcmp(argv[i], "-v") && i + 1 < argc) {
+            if (strcmp(argv[++i], "0")) { fprintf(stderr, "starchy: this build has one voice: -v 0\n"); return 2; }
+        } else if (!strcmp(argv[i], "-s") && i + 1 < argc) {
+            if (atof(argv[++i]) != 1.0) { fprintf(stderr, "starchy: this build cannot change the speed: -s 1\n"); return 2; }
+        }
+#else
         if (!strcmp(argv[i], "-m") && i + 1 < argc) model_path = argv[++i];
         else if (!strcmp(argv[i], "-p") && i + 1 < argc) phon_path = argv[++i];
         else if (!strcmp(argv[i], "-v") && i + 1 < argc) sp.voice = atoi(argv[++i]);
         else if (!strcmp(argv[i], "-s") && i + 1 < argc) sp.speed = (float)atof(argv[++i]);
+#endif
         else if (!strcmp(argv[i], "-r") && i + 1 < argc) sp.stream.rate = atoi(argv[++i]);
         else if (!strcmp(argv[i], "-w") && i + 1 < argc) plan.max_wait = atof(argv[++i]);
         else if (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")) { usage(stdout); return 0; }
@@ -638,7 +772,9 @@ int main(int argc, char **argv) {
     // Nothing to say and nothing piped in: help instead of waiting on the terminal.
     if (i == argc && isatty(0)) { usage(stderr); return 2; }
     if (sp.stream.rate != 16000 && sp.stream.rate != 24000) { fprintf(stderr, "starchy: -r must be 16000 or 24000\n"); return 2; }
+#ifndef STARCHY_KANTI
     if (!(sp.speed >= 0.5f && sp.speed <= 2.0f)) { fprintf(stderr, "starchy: -s must be 0.5 to 2\n"); return 2; }
+#endif
     // The text, with two bytes of room after it for tv_finish_text's mark.
     char *text = NULL;
     size_t text_n = 0, text_cap = 0;
@@ -662,11 +798,15 @@ int main(int argc, char **argv) {
     if (!text) text = must(malloc(2));
     text[text_n] = text[text_n + 1] = '\0';
 
+#ifdef STARCHY_KANTI
+    kt_init();
+#else
     Mapped mf, pf;
     if (!map_file(&mf, model_path)) { fprintf(stderr, "starchy: cannot open %s\n", model_path); return 1; }
     if (!map_file(&pf, phon_path)) { fprintf(stderr, "starchy: cannot open %s\n", phon_path); return 1; }
     const int rc = load(mf.data, mf.size, model_path, pf.data, pf.size, phon_path);   // reads the mapped files in place
     if (rc) return rc;
+#endif
     if (!out_start(sp.stream.rate)) { fprintf(stderr, "starchy: cannot start the writer\n"); return 1; }
     const bool ok = speak(text, t_start);
     const bool finished = out_finish();

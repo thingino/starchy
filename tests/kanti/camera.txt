@@ -1,0 +1,10 @@
+Motion detected at the front door at 3:45 PM.
+The camera's IP address is 192.168.1.42.
+It is -4°C outside, and the humidity is 85%.
+Warning: the SD card is 93% full. Recording will stop in about 2 hours.
+Wi-Fi network "HomeNet_5G" connected. The host name is ing-wyze-cam3.local.
+Firmware update failed; please reboot the camera.
+Is the garage door still open? I can't tell!
+Person detected in the driveway on Friday, December 18, 2026 at 14:05.
+The temperature reached 72°F, or 22.5 °C.
+Your package has arrived. Someone is at the back gate.

@@ -10,6 +10,10 @@
 #   TC=/path/to/toolchain/bin starchy/build.sh xburst2 OUT  T40/T41/A1 with MXU3: needs an XBurst2 GCC with
 #                                                          MXU3 support (-mmxu3, <mxu3.h>)
 #
+# KANTI=1 (any target but wasm) builds the small starchy instead: the Kanti Tiny voice (engine/kanti)
+# with its own kernel file per target (engine/kernels/kt_*.c), no micro-voca engine, no dizione
+# and no data files.
+#
 # Camera builds link dynamically against the system uClibc (libc.so.0 only: uClibc has libm and
 # pthreads in libc); STATIC=1 links statically.
 #
@@ -38,8 +42,34 @@ wasm) cc=emcc; engine_flags="-DTV_NO_DEBUG"; isa=isa_none; fl=float_none
       link="-sMODULARIZE -sEXPORT_ES6 -sENVIRONMENT=worker,node -sALLOW_MEMORY_GROWTH -sEXPORTED_RUNTIME_METHODS=HEAPU8,stringToNewUTF8 -sEXPORTED_FUNCTIONS=_malloc,_free" ;;
 *) echo "unknown target $target"; exit 2 ;;
 esac
+# Kanti: its kernel file per target, and GCC's MIPS madd.s turned off (it is formed even with
+# -ffp-contract=off and is fused on some kernels, not on others).
+kt_isa=none; kt_flags=""
+case $target in
+t31) kt_isa=mxu2; kt_flags="-mmxu2 -fno-tree-vectorize -fno-tree-slp-vectorize -mno-madd4" ;;
+mips) kt_isa=ps; kt_flags="-mno-madd4" ;;
+xburst2) kt_isa=mxu3; kt_flags="-mmxu3 -fno-tree-vectorize -fno-tree-slp-vectorize -mno-madd4" ;;
+wasm) [ -z "$KANTI" ] || { echo "no Kanti build for wasm"; exit 2; } ;;
+esac
 [ -n "$STATIC" ] && link="-static"
 obj=$out.obj; mkdir -p "$obj"
+if [ -n "$KANTI" ]; then
+    common="-std=gnu11 -ffp-contract=off $size -ffunction-sections -fdata-sections -Iengine -Iengine/kanti -Iengine/kernels -Istarchy"
+    for f in engine/kanti/kt.c engine/kernels/kt_$kt_isa.c; do
+        $cc -O2 $common $kt_flags -c $f -o "$obj/$(basename $f .c).o"
+    done
+    for f in engine/kanti/g2p.c starchy/sentences.c; do
+        $cc $OPT $common $kt_flags -c $f -o "$obj/$(basename $f .c).o"
+    done
+    # CHECK=file.c: link that in place of the command (tests/kanti/gate.sh).
+    main=${CHECK:-starchy/starchy.c}
+    $cc $OPT $common $kt_flags -Wall -Wextra -DSTARCHY_KANTI -c $main -o "$obj/main.o"
+    $cc $link $size $kt_flags -Wl,--gc-sections -Wl,--as-needed -Wl,-z,max-page-size=0x1000 "$obj"/*.o -o "$out" -lm -lpthread
+    [ $target = host ] || $TC/mipsel-linux-strip "$out"
+    rm -r "$obj"
+    ls -l "$out"
+    exit 0
+fi
 # The engine: the portable code plus the target's instruction-set files: $isa for the int8 kernels
 # (engine/kernels/kern.h), $fl for the float loops (kern_float.h). mips_ps_float.c is built below.
 engine="engine/tv.c engine/tv_dsp.c engine/kernels/generic.c engine/kernels/$isa.c starchy/sentences.c"
