@@ -6,7 +6,7 @@
 #include "isa_neon.h"
 #include "neon_dot.h"
 
-#ifdef __aarch64__
+#ifdef __ARM_FEATURE_FMA
 #define MADD(a, m, s) vfmaq_f32(a, m, s)
 #else
 #define MADD(a, m, s) vaddq_f32(a, vmulq_f32(m, s))
