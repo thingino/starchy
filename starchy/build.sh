@@ -56,10 +56,20 @@ arm=""; neon=""
 if [ $target = host ]; then
     case $($cc -dumpmachine) in
     aarch64*) arm=1 ;;
-    arm*) if echo '#include <arm_neon.h>' | $cc -mfpu=neon -x c -c -o /dev/null - 2>/dev/null; then arm=1; neon="-mfpu=neon"; fi ;;
+    arm*)
+        # A compiler that already targets NEON gets no flag; one that fuses multiply-adds keeps
+        # doing so in the NEON files, and takes the portable float loops (float_arm.c).
+        macros=$($cc -dM -E -x c /dev/null)
+        fma=""; case $macros in *__ARM_FEATURE_FMA*) fma=1 ;; esac
+        case $macros in
+        *__ARM_NEON*) arm=1 ;;
+        *) flag=-mfpu=neon${fma:+-vfpv4}
+           if echo '#include <arm_neon.h>' | $cc $flag -x c -c -o /dev/null - 2>/dev/null; then arm=1; neon=$flag; fi ;;
+        esac
+        if [ -n "$arm" ] && [ -z "$fma" ]; then fl=float_arm; fi ;;
     esac
 fi
-[ -n "$arm" ] && kt_isa=arm
+[ -n "$arm" ] && kt_isa=arm isa=isa_arm
 [ -n "$STATIC" ] && link="-static"
 obj=$out.obj; mkdir -p "$obj"
 if [ -n "$KANTI" ]; then
@@ -100,6 +110,12 @@ engine="engine/tv.c engine/tv_dsp.c engine/kernels/generic.c engine/kernels/$isa
 for f in $engine; do
     $cc -O2 -std=gnu11 $engine_flags $size -ffunction-sections -fdata-sections -Iengine -Istarchy -c $f -o "$obj/$(basename $f .c).o"
 done
+if [ -n "$arm" ]; then
+    files=isa_neon; [ $fl = float_arm ] && files="$files float_neon"
+    for f in $files; do
+        $cc -O2 -std=gnu11 -ffp-contract=off $neon $engine_flags -ffunction-sections -fdata-sections -Iengine -Iengine/kernels -c engine/kernels/$f.c -o "$obj/$f.o"
+    done
+fi
 if [ $target = mips ]; then
     # Paired-single float loops: GCC only emits paired single for a 64-bit FPU, so this file is
     # built as fp64 with the odd registers left alone, which is the register use of FR=0 paired
