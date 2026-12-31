@@ -480,6 +480,7 @@ static bool say(char *text, int depth, const Tokens *t) {
 }
 #else
 #define MAX_TOKENS 512          // more than the model takes in one pass: split the sentence
+#define MAX_FRAMES 3000         // likewise, in frames of audio (32 s)
 typedef struct {
     int32_t ids[MAX_TOKENS + 1], stress[MAX_TOKENS + 1];
     int n;                      // tokens of the sentence; above MAX_TOKENS only the count is known
@@ -511,7 +512,7 @@ static bool say(char *text, int depth, const Tokens *t) {
     opt.speed = sp.speed;
     opt.pitch_shift = sp.semitones * 0.0577622650f;     // ln(2) / 12
     opt.pitch_range_add = sp.range - 1;
-    opt.max_frames = 3000;
+    opt.max_frames = MAX_FRAMES;
     opt.on_audio = on_audio;
     opt.audio_user = &sp.stream;
     rs_reset(&sp.stream.rs);
@@ -769,6 +770,7 @@ static void init_defaults(void) {
 #ifdef __EMSCRIPTEN__
 // JavaScript API: starchy_load once with the two files' bytes (kept, read in place), then
 // starchy_speak per text; audio arrives in Module.onPcm(Int16Array) blocks as it is made.
+// starchy_measure tells how long a text would take.
 // The small build has no files: it ignores starchy_load's arguments.
 EMSCRIPTEN_KEEPALIVE int starchy_load(const void *model, int model_n, const void *phon, int phon_n) {
     init_defaults();
@@ -826,6 +828,61 @@ EMSCRIPTEN_KEEPALIVE int starchy_speak(const char *utf8, int voice, float speed,
     const bool ok = speak(text, now());
     free(text);
     return ok ? 0 : 1;
+}
+
+#ifndef STARCHY_KANTI
+// Frames of audio say() makes of one sentence, which it splits the same way. Only the text encoder
+// and the durations run: past max_frames tv_synthesize gives the count and stops there.
+static long sentence_frames(char *text, int depth, const Tokens *t, int voice, float speed) {
+    int rc = TV_TOO_LONG;
+    tv_result r = {0};
+    if (t->n <= MAX_TOKENS) {
+        tv_options opt = {0};
+        opt.speed = speed;
+        opt.max_frames = 1;
+        rc = tv_synthesize(&sp.model, t->ids, t->stress, t->n, voice, &opt, &r);
+        free(r.audio);
+        free(r.durations);
+        if (r.n_frames <= MAX_FRAMES) return r.n_frames;
+    }
+    if (rc != TV_TOO_LONG || depth > 0) return 0;
+    char *parts[64];
+    const int k = tv_split_clauses(text, parts, 64);
+    if (k < 2) return 0;
+    Tokens *clause = must(malloc(sizeof(Tokens)));
+    long frames = 0;
+    for (int i = 0; i < k; i++)
+        if (phonemize(parts[i], clause)) frames += sentence_frames(parts[i], 1, clause, voice, speed);
+    free(clause);
+    return frames;
+}
+#endif
+
+// The most starchy_speak's audio for the text can last, in ms, without making it. The silence it trims
+// is counted, so what is heard is some 0.3 s shorter per sentence, or per clause where a long sentence
+// is split. 0 when there is nothing to speak; -1 for a bad voice or speed, and always in the small
+// build, which cannot measure.
+EMSCRIPTEN_KEEPALIVE int starchy_measure(const char *utf8, int voice, float speed) {
+#ifdef STARCHY_KANTI
+    (void)utf8, (void)voice, (void)speed;
+    return -1;
+#else
+    if (!(speed >= 0.5f && speed <= 2.0f) || voice < 0 || voice >= sp.model.n_voices) return -1;
+    const size_t n = strlen(utf8);
+    char *text = must(malloc(n + 2));
+    memcpy(text, utf8, n);
+    text[n] = text[n + 1] = '\0';
+    tv_finish_text(text);
+    char *parts[256];
+    const int k = tv_split_sentences(text, parts, 256);
+    Tokens *t = must(malloc(sizeof(Tokens)));
+    long frames = 0;
+    for (int s = 0; s < k; s++)
+        if (phonemize(parts[s], t)) frames += sentence_frames(parts[s], 0, t, voice, speed);
+    free(t);
+    free(text);
+    return (int)((double)frames * TV_HOP * 1000 / TV_SAMPLE_RATE);
+#endif
 }
 #else
 #ifdef STARCHY_KANTI
