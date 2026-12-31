@@ -9,7 +9,7 @@ the dizione phonemizer, a tiny-voca/micro-voca engine with int8 weights and acti
 `starchy` command that streams PCM to the device's speaker. All C (C11 with GNU extensions, libc
 and libm only). The engine is portable; per-CPU SIMD lives in `engine/kernels/`. First targets:
 the Ingenic camera SoCs thingino runs on (XBurst1 with MXU2 or paired single, XBurst2 with MXU3);
-anything else runs the portable build.
+ARM uses NEON; anything else runs the portable build.
 
 The engine started as [ngxson/tiny-voca-esp32s3](https://github.com/ngxson/tiny-voca-esp32s3)
 (ESP32-S3; its PIE kernels, firmware and board code are not carried here). The phonemizer is a C
@@ -107,7 +107,7 @@ vocoder heads (int8), source-filter vocoder (float).
 
 `generic.c` has the portable matmul and attention (plain C, the float-summed exact kernels below)
 and the entry points of `tv_kernels.h`. Each build target links one instruction-set file beside
-it (`starchy/build.sh`): `isa_none.c` (host, ARM for now), `mips_ps.c` (T21/T23), `mips_mxu2.c`
+it (`starchy/build.sh`): `isa_none.c` (host), `isa_arm.c` (ARM), `mips_ps.c` (T21/T23), `mips_mxu2.c`
 (T10/T20/T30/T31/T32), `mips_mxu3.c` (T40/T41/A1). That file implements the `kern_isa_*`
 functions of `kern.h`: it can take a matmul layer at prepare time, supply the whole attention or
 one head of the portable one, and the float dot kernels the portable attention uses. Whatever it
@@ -115,11 +115,18 @@ does not take runs the portable code. Plain functions, not a table of pointers, 
 and folds them; `KERN_ISA_ALL` (the `t31` target) leaves the portable matmul and attention out
 of a build whose instruction-set file runs all of it.
 
+ARM (`starchy/build.sh host` with an ARM `CC`, no extra target): `isa_arm.c` and `float_arm.c`
+check for NEON at start and call `isa_neon.c` and `float_neon.c`, the only files built with NEON;
+without NEON the portable code runs. The float loops are NEON on ARMv7 only: on AArch64 the
+portable build fuses multiply-adds, and which product of `a*b - c*d` it fuses is the compiler's
+choice, so a copy would not be exact with every compiler (the matmul epilogue has one product and
+is fused by hand). SDOT was tried on a Cortex-A55 and was 1-3% slower than MLAL: not used.
+
 The float loops of `tv.c` and `tv_dsp.c` (quantize, LayerNorm, depthwise conv, rotary; the
 vocoder's FFT stages, real-FFT bins, exp/sincos per bin and per sample, complex multiply, window and
 overlap-add) work the same way through `kern_float.h`: each hook does a leading part of the work
 and returns how much, the portable loop does the rest. One float file per target
-(`float_none.c`, `mips_ps_float.c`, `mips_mxu2_float.c`). The one ISA test left in the portable
+(`float_none.c`, `float_arm.c`, `mips_ps_float.c`, `mips_mxu2_float.c`). The one ISA test left in the portable
 code is `tv_dsp.c`'s `rintf`: the MXU2 build keeps libm's (its vector loops round by conversion).
 
 New CPU: copy `isa_none.c` and `float_none.c`, take over one kernel or loop at a time, add a build
@@ -132,7 +139,10 @@ target in `starchy/build.sh`, and keep the output identical to the `_none` files
 (imported verbatim in its own commit, then adapted), behind the same `starchy.c` (`STARCHY_KANTI`).
 int8 matmuls with 3/4-bit packed weights (unpacked from a range-coded stream into ~238 KB at
 start), float32 for the rest, 24 kHz. Kernels: `engine/kernels/kt_kern.h` with `kt_none.c`
-(portable), `kt_mxu2.c`, `kt_ps.c` + `kt_ps_float.c`, `kt_mxu3.c`.
+(portable), `kt_mxu2.c`, `kt_ps.c` + `kt_ps_float.c`, `kt_mxu3.c`, and on ARM `kt_arm.c` +
+`kt_neon.c` (NEON, picked at run time; the build uses `-ffp-contract=off`, so nothing is fused).
+`tests/arm/run.sh` compares every NEON float kernel with the portable loop down to denormal
+inputs (ARMv7 NEON flushes them; VFP does not).
 
 The spec is upstream's x86-64 output, sample for sample: `tests/kanti/gate.sh` (50 upstream
 sentences plus camera sentences; `TARGET=t31|mips|xburst2` builds the checker for a board).
