@@ -355,7 +355,7 @@ the camera streams). Between sentences a slow chip (under 1.25x) gets the same m
 measured so far and no planned pause. T21N live, 13 texts: silence added in 0 of 65 runs streaming,
 2 of 65 with an RTSP client (0.25 s), 5 of 39 under a CPU hog (1.1 s); median first sound
 2.35 / 2.6 / 7.4 s. A long text of several sentences starts in about half the time it takes on
-main (9.7 -> 4.9 s with an RTSP client). `-w` caps the hold;
+v0.2.2 (T21N 9.4 -> 4.3 s with an RTSP client, T23N 6.1 -> 2.9, T31X 3.6 -> 1.6). `-w` caps the hold;
 the deficit then becomes pauses between sentences (T21N: sound after 3.6-5.8 s instead of 10-20 s,
 with 6-11 s of pauses). Priority does not help without hurting video: on the T23 `nice -19` is ~20%
 faster but main-stream frames arrive up to 364 ms late (41 ms at nice 0); `nice -10` gains nothing
