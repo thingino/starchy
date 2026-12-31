@@ -120,7 +120,7 @@ check for NEON at start and call `isa_neon.c` and `float_neon.c`, the only files
 without NEON the portable code runs. The float loops are NEON on ARMv7 only: on AArch64 the
 portable build fuses multiply-adds, and which product of `a*b - c*d` it fuses is the compiler's
 choice, so a copy would not be exact with every compiler (the matmul epilogue has one product and
-is fused by hand). SDOT was tried on a Cortex-A55 and was 1-3% slower than MLAL: not used.
+is fused by hand). SDOT was tried on a Cortex-A55 and was 1.5-4% slower than MLAL: not used.
 
 The float loops of `tv.c` and `tv_dsp.c` (quantize, LayerNorm, depthwise conv, rotary; the
 vocoder's FFT stages, real-FFT bins, exp/sincos per bin and per sample, complex multiply, window and

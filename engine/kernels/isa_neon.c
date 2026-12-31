@@ -67,7 +67,7 @@ void kern_neon_linear_run(const tv_linear *L, const int8_t *x, int T, void *out,
                 const int8_t *x0 = x + (size_t)t * K, *x1 = rows > 1 ? x0 + K : x0;
                 const int8_t *x2 = rows > 2 ? x0 + 2 * K : x0, *x3 = rows > 3 ? x0 + 3 * K : x0;
                 int32x4_t a[4], r[4];
-                                for (int c = 0; c < 4; c++) a[c] = neon_dot_1x4(w + (size_t)c * K, x0, x1, x2, x3, K, chunk);
+                for (int c = 0; c < 4; c++) a[c] = neon_dot_1x4(w + (size_t)c * K, x0, x1, x2, x3, K, chunk);
                 neon_transpose4(a, r);
                 for (int i = 0; i < rows; i++)
                     epi_row(e, out, (size_t)(t + i) * N + n, MADD(bias, vcvtq_f32_s32(r[i]), scale), cols);

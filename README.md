@@ -114,8 +114,17 @@ on the same board:
 "Idle" figures were taken with nothing else on the camera; the others while it streamed video. On a
 T21 neither build synthesizes much faster than real time while streaming. The Kanti Tiny build still
 starts a single sentence early there, after about 1.5 s for this one: it queues only what it will
-fall behind by. ARM and other CPUs run
-the portable C.
+fall behind by.
+
+ARM, the same two figures (static builds; portable C in brackets):
+
+| CPU | Build | starchy | Kanti Tiny |
+|---|---|---|---|
+| Cortex-A9 (dashcam, recording) | `armv7` | 1.2 (3.0) | 1.1 (4.7) |
+| Cortex-A53 (idle) | `aarch64` | 0.70 (1.2) | 0.50 (1.1) |
+| Cortex-A55 (idle) | `aarch64` | 0.59 (1.0) | 0.43 (0.90) |
+
+Other CPUs run the portable C.
 
 Every build of the Kanti Tiny engine gives the same samples as upstream's engine built for x86-64,
 on every board tested. `tests/kanti/gate.sh` checks that.
@@ -139,15 +148,18 @@ Ingenic camera SoCs, measured on thingino cameras (5.5 s test sentence):
 
 The `t31` build must not run on a T21, T23 or XBurst2: its first MXU2 instruction kills the process.
 
-Other CPUs (ARM SoCs such as SigmaStar and Novatek, anything with a C compiler) run the portable
-build; adding SIMD for one is a new instruction-set file and build target (see "Kernel backends" in
-[AGENTS.md](AGENTS.md)).
+ARM SoCs (Novatek, SigmaStar, Raspberry Pi and the like) use NEON, tested on a Cortex-A9, A53 and
+A55. The `host` build includes it for an ARM compiler; a 32-bit ARM CPU without NEON runs the
+portable C from the same binary.
+
+Other CPUs (anything with a C compiler) run the portable build; adding SIMD for one is a new
+instruction-set file and build target (see "Kernel backends" in [AGENTS.md](AGENTS.md)).
 
 ## Building
 
 ```sh
-starchy/build.sh host out/starchy                                       # this machine, portable C
-CC=arm-linux-gnueabihf-gcc starchy/build.sh host out/starchy            # any other CPU, portable C
+starchy/build.sh host out/starchy                                       # this machine
+CC=arm-linux-gnueabihf-gcc starchy/build.sh host out/starchy            # another CPU: NEON on ARM, else portable C
 TC=/path/to/mipsel-thingino-linux-uclibc_sdk-buildroot/bin starchy/build.sh t31 out/starchy    # MXU2
 TC=/path/to/mipsel-thingino-linux-uclibc_sdk-buildroot/bin starchy/build.sh mips out/starchy   # T21, T23
 TC=/path/to/xburst2-toolchain/bin starchy/build.sh xburst2 out/starchy                           # T40, T41, A1
