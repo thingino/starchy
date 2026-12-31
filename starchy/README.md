@@ -3,7 +3,7 @@
 Speaks text on an Ingenic camera: phonemizer, tiny-voca engine and a streaming writer in one
 static binary, PCM16 mono on stdout.
 
-    starchy [-m model] [-p phonemizer] [-v voice] [-s speed] [-r 16000|24000] [text...]
+    starchy [-m model] [-p phonemizer] [-v voice] [-s speed] [-P semitones] [-R range] [-r 16000|24000] [text...]
 
 `starchy.c` is the command, in C with `dizione_c` as its phonemizer. `tests/reference/starchy.cpp` is the
 earlier C++ version (with `tests/reference/dizione_cpp`), kept only as the reference the C one is

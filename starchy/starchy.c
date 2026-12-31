@@ -491,8 +491,13 @@ static struct {
     dz_phonemizer *phonemizer;
     int voice;
     float speed;
+    float semitones, range;     // pitch shift; how far the pitch moves, 1 being the voice's own
     Stream stream;
 } sp;
+
+static bool pitch_ok(void) {
+    return sp.semitones >= -12 && sp.semitones <= 12 && sp.range >= 0 && sp.range <= 2;
+}
 
 static bool phonemize(const char *text, Tokens *t) {
     t->n = dz_phonemize(sp.phonemizer, text, t->ids, t->stress, MAX_TOKENS + 1);
@@ -505,6 +510,8 @@ static bool phonemize(const char *text, Tokens *t) {
 static bool say(char *text, int depth, const Tokens *t) {
     tv_options opt = {0};
     opt.speed = sp.speed;
+    opt.pitch_shift = sp.semitones * 0.0577622650f;     // ln(2) / 12
+    opt.pitch_range_add = sp.range - 1;
     opt.max_frames = MAX_FRAMES;
     opt.on_audio = on_audio;
     opt.audio_user = &sp.stream;
@@ -553,6 +560,15 @@ static bool has_blob(const tv_file *f, const char *name) {
 // total time, seconds of audio); or until 8 s are queued. STALL trades a slightly longer pause for
 // an earlier start; the writer's silence padding covers it and any misjudgment.
 #define STALL 0.5
+#ifdef STARCHY_KANTI
+#define TRUST 0.4       // seconds of audio before the measured rate means anything
+#define RATE_MARGIN 1.2
+#define RATE_MIN 1.25   // a chip making audio less than this many times faster than real time is slow
+// A vocoder chunk's blocks come out milliseconds apart: a T21N running at 1.0x reads 5x over 10 ms
+// of audio, up to 1.4x over 70 ms and 1.2x over TRUST. At SURE_RATE, SURE_AFTER of audio is enough.
+#define SURE_AFTER 0.1
+#define SURE_RATE 1.5
+#endif
 static struct {
     const Tokens *tokens;
     const bool *skip;
@@ -569,7 +585,11 @@ static bool covered(double avail, double elapsed) {
     for (int j = plan.cur + 1; j < plan.k; j++) any |= !plan.skip[j];
     if (!any) return true;
     if (plan.n_sum == 0) return false;
-    const double first = plan.first_sum / plan.n_sum, total = plan.total_sum / plan.n_sum, audio = plan.audio_sum / plan.n_sum;
+    double first = plan.first_sum / plan.n_sum, total = plan.total_sum / plan.n_sum, audio = plan.audio_sum / plan.n_sum;
+#ifdef STARCHY_KANTI
+    // A slow chip has no room to be wrong: margins on its rate, and no pause taken knowingly.
+    if (total * RATE_MIN > audio) total = fmax(total * RATE_MARGIN, audio * RATE_MIN), avail -= STALL;
+#endif
     for (int j = plan.cur + 1; j < plan.k; j++) {
         if (plan.skip[j]) continue;
         const double n = (double)plan.tokens[j].n;
@@ -593,28 +613,36 @@ static bool covered(double avail, double elapsed) {
 #endif
 
 #ifdef STARCHY_KANTI
-// Below that speed the last sentence can still start as soon as the queue holds what it will fall
-// behind by, its length being known. The load on a camera changes from one tenth of a second to the
-// next, so the measured rate gets a margin and is never taken for better than RATE_MIN.
-#define TRUST 0.4       // seconds of audio before the measured rate means anything
-#define RATE_MARGIN 1.2
-#define RATE_MIN 1.25   // seconds of work per second of audio
+// Below that rate it can still start as soon as the queue holds what the rest of the text will fall
+// behind by. The current sentence's length is known, a later one is taken at the most its phoneme
+// ids can give. The load on a camera changes from one tenth of a second to the next, so the measured
+// rate gets a margin and is never taken for better than RATE_MIN.
 #define SLACK 0.4       // late blocks, and trailing silence that will be trimmed
-// A T10 runs at about 1.2 but its first blocks can burst past 1.5: below SURE, judge over TRUST.
-#ifdef TV_MXU2
-#define SURE 1.8
-#else
-#define SURE 1.5
-#endif
+#define LATER_S 0.6     // a later sentence has at most this much audio at speed 1, plus LATER_ID_S per
+#define LATER_ID_S 0.065 // phoneme id and LATER_PAUSE_S per punctuation mark among them (measured over
+#define LATER_PAUSE_S 0.1 // 750 sentences: never over, 0.2 s spare at worst, 1 s on average)
+#define LATER_WAIT 0.2  // and before its first block this much plus the current one's time to it, scaled
+#define FIXED_IDS 30    // by the ids, a sentence's fixed cost counting as this many
+#define LONG_IDS 30     // shorter sentences give no usable rate for the ones after them
 static bool outlasts(const Stream *s, double queued) {
     const double made = (double)(s->raw - s->raw_first) / 24000.0;
     if (s->clause || made < TRUST) return false;
-    for (int j = plan.cur + 1; j < plan.k; j++)
-        if (!plan.skip[j]) return false;
     float later;
-    const double left = (double)(kt_samples(&later) - s->raw) / 24000.0;
+    double left = (double)(kt_samples(&later) - s->raw) / 24000.0;
+    const double encode = s->t_first - s->t_text;
+    double wait = later * encode;
+    for (int j = plan.cur + 1; j < plan.k; j++) {
+        if (plan.skip[j]) continue;
+        const int n = plan.tokens[j].n;
+        if (plan.tokens[plan.cur].n < LONG_IDS) return false;
+        if (n >= KANTI_IDS - 2) return false;                       // cut or split: length unknown
+        int marks = 0;
+        for (int i = 1; i < n; i++) marks += plan.tokens[j].ids[i] >= ESP_PH_COMMA && plan.tokens[j].ids[i] <= ESP_PH_QUEST;
+        left += (LATER_S + LATER_ID_S * n + LATER_PAUSE_S * marks) / sp.speed;
+        wait += LATER_WAIT + encode * (n + FIXED_IDS) / (plan.tokens[plan.cur].n + FIXED_IDS);
+    }
     const double rate = fmax(RATE_MARGIN * (now() - s->t_first) / made, RATE_MIN);
-    return queued >= SLACK + (rate - 1) * left + later * (s->t_first - s->t_text);
+    return queued >= SLACK + (rate - 1) * left + wait;
 }
 #endif
 
@@ -626,8 +654,13 @@ static void release_early(const Stream *s) {
     const double dt = now() - s->t_first, queued = out_queued_seconds();
     const double speed = (double)(s->raw - s->raw_first) / 24000.0 / dt;
 #ifdef STARCHY_KANTI
-    const bool fast = speed >= SURE || (speed >= 1.5 && s->raw - s->raw_first >= TRUST * 24000);
-    if (queued < HEAD_START || (!fast && !outlasts(s, queued))) return;
+    const double made = (double)(s->raw - s->raw_first) / 24000.0;
+    const bool fast = (speed >= SURE_RATE && made >= SURE_AFTER) || (speed >= RATE_MIN && made >= TRUST);
+    if (queued < HEAD_START) return;
+    if (!fast) {
+        if (outlasts(s, queued)) out_margin = HEAD_START / 2, out_release();
+        return;
+    }
 #else
     if (speed < 1.5 || queued < HEAD_START) return;
 #endif
@@ -638,7 +671,12 @@ static void release_early(const Stream *s) {
         if (rest < 0) rest = 0;
     } else {
         for (int j = plan.cur + 1; j < plan.k; j++)
-            if (!plan.skip[j]) return;                              // no rates yet to judge the rest
+            if (!plan.skip[j]) {                                    // no rates yet to judge the rest
+#ifdef STARCHY_KANTI
+                if (outlasts(s, queued)) out_margin = HEAD_START / 2, out_release();
+#endif
+                return;
+            }
     }
     if (!covered(queued + rest, rest / speed)) return;
 #ifdef STARCHY_KANTI
@@ -719,6 +757,10 @@ static bool speak(char *text, double t_start) {
 
 static void init_defaults(void) {
     sp.speed = 1.0f;
+#ifndef STARCHY_KANTI
+    sp.semitones = 0;
+    sp.range = 1;
+#endif
     sp.stream.ok = true;
     sp.stream.rate = 16000;
     sp.stream.trim.block = 160;
@@ -746,6 +788,24 @@ EMSCRIPTEN_KEEPALIVE int starchy_voices(void) { return 1; }
 #else
 EMSCRIPTEN_KEEPALIVE int starchy_voices(void) { return sp.model.n_voices; }
 #endif
+
+// Pitch of the starchy_speak calls that follow: semitones -12 to 12, range 0 (monotone) to 2, 1 being
+// the voice's own. 0 on success; 2 when out of range (nothing changes) and always in the small build,
+// whose voice has no pitch control.
+EMSCRIPTEN_KEEPALIVE int starchy_pitch(float semitones, float range) {
+#ifdef STARCHY_KANTI
+    (void)semitones, (void)range;
+    return 2;
+#else
+    const float was_semitones = sp.semitones, was_range = sp.range;
+    sp.semitones = semitones;
+    sp.range = range;
+    if (pitch_ok()) return 0;
+    sp.semitones = was_semitones;
+    sp.range = was_range;
+    return 2;
+#endif
+}
 
 // rate 16000 or 24000; 0 on success.
 EMSCRIPTEN_KEEPALIVE int starchy_speak(const char *utf8, int voice, float speed, int rate) {
@@ -855,6 +915,8 @@ static void usage(FILE *f) {
           "  -p FILE     phonemizer (default /usr/share/starchy/phonemizer.bin)\n"
           "  -v N        voice (default 0)\n"
           "  -s SPEED    speed, 0.5 to 2 (default 1.0)\n"
+          "  -P SEMIS    pitch shift in semitones, -12 to 12 (default 0)\n"
+          "  -R RANGE    pitch range, 0 (monotone) to 2 (default 1.0)\n"
           "  -r RATE     sample rate, 16000 or 24000 (default 16000)\n"
           "  -w SECONDS  start speaking after at most this long; pause between sentences\n"
           "              instead where synthesis falls behind\n"
@@ -881,6 +943,9 @@ int main(int argc, char **argv) {
         if ((!strcmp(argv[i], "-m") || !strcmp(argv[i], "-p")) && i + 1 < argc) {
             fprintf(stderr, "starchy: %s: this build has its voice built in and reads no files\n", argv[i]);
             return 2;
+        } else if ((!strcmp(argv[i], "-P") || !strcmp(argv[i], "-R")) && i + 1 < argc) {
+            fprintf(stderr, "starchy: %s: this build's voice has no pitch control\n", argv[i]);
+            return 2;
         } else if (!strcmp(argv[i], "-v") && i + 1 < argc) {
             if (strcmp(argv[++i], "0")) { fprintf(stderr, "starchy: this build has one voice: -v 0\n"); return 2; }
         }
@@ -888,6 +953,8 @@ int main(int argc, char **argv) {
         if (!strcmp(argv[i], "-m") && i + 1 < argc) model_path = argv[++i];
         else if (!strcmp(argv[i], "-p") && i + 1 < argc) phon_path = argv[++i];
         else if (!strcmp(argv[i], "-v") && i + 1 < argc) sp.voice = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "-P") && i + 1 < argc) sp.semitones = (float)atof(argv[++i]);
+        else if (!strcmp(argv[i], "-R") && i + 1 < argc) sp.range = (float)atof(argv[++i]);
 #endif
         else if (!strcmp(argv[i], "-s") && i + 1 < argc) sp.speed = (float)atof(argv[++i]);
         else if (!strcmp(argv[i], "-r") && i + 1 < argc) sp.stream.rate = atoi(argv[++i]);
@@ -899,6 +966,9 @@ int main(int argc, char **argv) {
     if (i == argc && isatty(0)) { usage(stderr); return 2; }
     if (sp.stream.rate != 16000 && sp.stream.rate != 24000) { fprintf(stderr, "starchy: -r must be 16000 or 24000\n"); return 2; }
     if (!(sp.speed >= 0.5f && sp.speed <= 2.0f)) { fprintf(stderr, "starchy: -s must be 0.5 to 2\n"); return 2; }
+#ifndef STARCHY_KANTI
+    if (!pitch_ok()) { fprintf(stderr, "starchy: -P must be -12 to 12 and -R 0 to 2\n"); return 2; }
+#endif
     // The text, with two bytes of room after it for tv_finish_text's mark.
     char *text = NULL;
     size_t text_n = 0, text_cap = 0;

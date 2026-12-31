@@ -34,13 +34,16 @@ All C, no C++ runtime. A static build (`STATIC=1`) is 655 KB (222 KB on flash).
 ## Usage
 
 ```
-starchy [-m model] [-p phonemizer] [-v voice] [-s speed] [-r 16000|24000] [-w seconds] [text...]
+starchy [-m model] [-p phonemizer] [-v voice] [-s speed] [-P semitones] [-R range] [-r 16000|24000] [-w seconds] [text...]
 ```
 
 Text comes from the arguments, or from stdin when there are none. Output is raw PCM16 LE mono on
 stdout. Defaults: `/usr/share/starchy/starchy.tvq`, `/usr/share/starchy/phonemizer.bin`, voice 0,
 speed 1.0, 16 kHz. `STARCHY_TIMING=1` prints per-sentence timings to stderr. `starchy -h` prints
 the options.
+
+`-P` shifts the pitch by up to 12 semitones either way and `-R` scales how far it moves around its
+mean, from 0 (monotone) to 2 (twice as lively).
 
 ### On a PC
 
@@ -63,9 +66,10 @@ To a WAV file: `... | ffmpeg -f s16le -ar 16000 -ch_layout mono -i - hello.wav`.
 starchy phonemizes the whole text first, then holds playback just long enough that synthesis
 never falls behind the speaker (when it would, it pads with silence rather than lose audio). It
 can start in the middle of a sentence: once a sentence has audio only its vocoder is left, which
-outruns the speaker even on a T21 (the Kanti build about keeps pace there, and starts a last
-sentence once enough is queued to cover what it will fall behind). On slow SoCs (T21, T23) a long
-text can wait several seconds before it speaks; `-w SECONDS` starts it after at most that long instead and pauses between
+outruns the speaker even on a T21 (the Kanti build about keeps pace there, and starts once enough
+is queued to cover what it will fall behind). On slow SoCs (T21, T23) a long
+text can wait several seconds before it speaks; `-w SECONDS` starts it after at most that long
+instead (on a T21, no earlier than it can finish the current sentence) and pauses between
 sentences where synthesis falls behind (never within one). Running starchy at a higher priority
 (`nice -n -19`) makes it about 20% faster on a T23 but delays video frames by up to 0.36 s while it
 speaks; at `nice -n -10` it gains nothing.
@@ -82,8 +86,8 @@ starchy "Motion detected at the front door." | aplay -f S16_LE -r 16000 -c 1
 ```
 
 Same text input and raw PCM output, 16 kHz by default or `-r 24000` (the voice's own rate), and `-w`.
-`-s` works as in the standard build. It has one voice: `-m`, `-p` and other `-v` are refused with a
-message.
+`-s` works as in the standard build. It has one voice and no pitch control: `-m`, `-p`, `-P`, `-R` and
+other `-v` are refused with a message.
 The [browser demo](https://thingino.github.io/starchy/) has both voices (`KANTI=1 starchy/build.sh wasm`).
 
 | | starchy | Kanti Tiny build |

@@ -91,6 +91,10 @@ vocoder heads (int8), source-filter vocoder (float).
   once and reused by its sub-frames (the per-sub-frame gain only shifts its real part). The branches
   advance in blocks of 8192 samples (`tv_parallel2` runs them on two cores where there are two).
   Output goes to `tv_options.on_audio`.
+- **Pitch** (`tv_options.pitch_shift`, `pitch_range_add`) follows tiny-voca's `synthesize()`: the range
+  scales log F0 around the utterance's voiced mean before the acoustic stack sees it, the shift moves
+  only the vocoder's F0 (still clamped to 50-600 Hz). Both 0, as in a zeroed struct, leave the output
+  bit-identical.
 - **Epilogues** are fused into the matmul (`tv_linear_run`): store float, add into the residual, or
   quantize to int8 through a table (expand writes final GELU codes). LayerNorm1 and the depthwise
   conv write int8 directly. When a debug hook is set, expand runs unfused so the pre-activation codes
@@ -343,11 +347,19 @@ micro-voca, news female, 4 bits: a 5.5 s sentence synthesizes in 0.95 s (about 0
 all text first and holds playback until the queued audio covers the remaining sentences' compute.
 From a sentence's second vocoder block on it measures the vocoder's speed and may release playback
 there (T23 0.3-1.9 s sooner, T31 0.15 s, same output, no padding), with 0.6 s of audio queued, or 0.2 s in the Kanti build.
-Kanti's vocoder below 1.5x real time (T21N) still starts the last sentence early: `kt_samples()`
-gives its exact length (on MXU2, 1.5-1.8x also counts only over 0.4 s: a T10 runs at 1.2x and bursts), and the queue need only hold what it will fall behind by (rate measured
-over 0.4 s of audio, +20%, at least 1.25 s/s, plus 0.4 s; blocks of 64 ms take 59 ms median,
-110 ms at p95, 190 ms at worst while the camera streams). T21N sound after 1.4-2.8 s for one
-sentence, was 3.8-8.8; 5.4-11 s under a CPU hog, was 8-17; no padding. `-w` caps the hold;
+Kanti plays during a sentence once the vocoder has made 0.4 s of audio at 1.25x real time, or 0.1 s
+at 1.5x. Shorter readings are noise: the blocks of one vocoder chunk come milliseconds apart, so a
+T21N running at 1.0x reads 5x over 10 ms (up to 1.4x over 70 ms, 1.2x over 0.4 s). Below 1.25x it can
+still start early: `kt_samples()` gives the current sentence's exact length, a later one is bounded
+from its phoneme ids ((0.6 + 0.065 per id + 0.1 per punctuation mark) / speed seconds, never exceeded
+over 750 sentences) plus its encoding time, only while the current sentence has at least 30 ids, and
+the queue need only hold what the rest will fall behind by (rate measured over 0.4 s of audio, +20%,
+at least 1.25 s/s, plus 0.4 s; blocks of 64 ms take 59 ms median, 110 ms at p95, 190 ms at worst while
+the camera streams). Between sentences a slow chip (under 1.25x) gets the same margins on the rates
+measured so far and no planned pause. T21N live, 13 texts: silence added in 0 of 65 runs streaming,
+2 of 65 with an RTSP client (0.25 s), 5 of 39 under a CPU hog (1.1 s); median first sound
+2.35 / 2.6 / 7.4 s. A long text of several sentences starts in about half the time it takes on
+v0.2.2 (T21N 9.4 -> 4.3 s with an RTSP client, T23N 6.1 -> 2.9, T31X 3.6 -> 1.6). `-w` caps the hold;
 the deficit then becomes pauses between sentences (T21N: sound after 3.6-5.8 s instead of 10-20 s,
 with 6-11 s of pauses). Priority does not help without hurting video: on the T23 `nice -19` is ~20%
 faster but main-stream frames arrive up to 364 ms late (41 ms at nice 0); `nice -10` gains nothing
