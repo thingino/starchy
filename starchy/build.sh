@@ -50,6 +50,16 @@ t31) kt_isa=mxu2; kt_flags="-mmxu2 -fno-tree-vectorize -fno-tree-slp-vectorize -
 mips) kt_isa=ps; kt_flags="-mno-madd4" ;;
 xburst2) kt_isa=mxu3; kt_flags="-mmxu3 -fno-tree-vectorize -fno-tree-slp-vectorize -mno-madd4" ;;
 esac
+# ARM: NEON files beside the portable code, picked at run time (armv7 without NEON runs the
+# portable code). Only those files are built with NEON.
+arm=""; neon=""
+if [ $target = host ]; then
+    case $($cc -dumpmachine) in
+    aarch64*) arm=1 ;;
+    arm*) if echo '#include <arm_neon.h>' | $cc -mfpu=neon -x c -c -o /dev/null - 2>/dev/null; then arm=1; neon="-mfpu=neon"; fi ;;
+    esac
+fi
+[ -n "$arm" ] && kt_isa=arm
 [ -n "$STATIC" ] && link="-static"
 obj=$out.obj; mkdir -p "$obj"
 if [ -n "$KANTI" ]; then
@@ -57,6 +67,7 @@ if [ -n "$KANTI" ]; then
     for f in engine/kanti/kt.c engine/kernels/kt_$kt_isa.c; do
         $cc -O2 $common $kt_flags -c $f -o "$obj/$(basename $f .c).o"
     done
+    [ -n "$arm" ] && $cc -O2 $common $neon -fno-lto -c engine/kernels/kt_neon.c -o "$obj/kt_neon.o"
     if [ $target = mips ]; then
         # Paired single: built like mips_ps_float.c below, see there.
         odd="-ffixed-\$f1 -ffixed-\$f3 -ffixed-\$f5 -ffixed-\$f7 -ffixed-\$f9 -ffixed-\$f11 -ffixed-\$f13 -ffixed-\$f15"
