@@ -58,7 +58,7 @@ jobs:
             aarch64-linux-gnu-strip $p-aarch64
             CC=arm-linux-gnueabihf-gcc starchy/build.sh host $p-armv7
             arm-linux-gnueabihf-strip $p-armv7
-            TC="$PWD/tc/xburst1/bin" starchy/build.sh t31 $p-mips-t31
+            TC="$PWD/tc/xburst1/bin" starchy/build.sh t31 $p-mips-xburst1-mxu2
             TC="$PWD/tc/xburst1/bin" starchy/build.sh mips $p-mips-xburst1
             TC="$PWD/tc/xburst2/bin" starchy/build.sh xburst2 $p-mips-xburst2
           done
@@ -109,7 +109,7 @@ jobs:
           | `x86_64` | x86-64 Linux (musl) |
           | `aarch64` | 64-bit ARM Linux |
           | `armv7` | 32-bit ARM Linux, hard float (Cortex-A7 and later) |
-          | `mips-t31` | Ingenic T31, T10, T20, T30, T32, T33 (MXU2) |
+          | `mips-xburst1-mxu2` | Ingenic T31, T10, T20, T30, T32, T33 (MXU2) |
           | `mips-xburst1` | Ingenic T21, T23 (paired single) |
           | `mips-xburst2` | Ingenic T40, T41, A1 (MXU3) |
           EOF
