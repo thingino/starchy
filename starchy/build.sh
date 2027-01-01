@@ -71,6 +71,11 @@ if [ $target = host ]; then
 fi
 [ -n "$arm" ] && kt_isa=arm isa=isa_arm
 [ -n "$STATIC" ] && link="-static"
+# Smaller files, but the kernel cannot load them where its pages are larger (ARM, POWER).
+case $($cc -dumpmachine 2>/dev/null) in
+mips*|x86_64*|i?86*) pages="-Wl,-z,max-page-size=0x1000" ;;
+*) pages="" ;;
+esac
 obj=$out.obj; mkdir -p "$obj"
 if [ -n "$KANTI" ]; then
     common="-std=gnu11 -ffp-contract=off $size -ffunction-sections -fdata-sections -Iengine -Iengine/kanti -Iengine/kernels -Istarchy"
@@ -97,7 +102,7 @@ if [ -n "$KANTI" ]; then
         ls -l "$out.js" "$out.wasm"
         exit 0
     fi
-    $cc $link $size $kt_flags -Wl,--gc-sections -Wl,--as-needed -Wl,-z,max-page-size=0x1000 "$obj"/*.o -o "$out" -lm -lpthread
+    $cc $link $size $kt_flags -Wl,--gc-sections -Wl,--as-needed $pages "$obj"/*.o -o "$out" -lm -lpthread
     [ $target = host ] || $TC/mipsel-linux-strip "$out"
     rm -r "$obj"
     ls -l "$out"
@@ -136,7 +141,7 @@ if [ $target = wasm ]; then
     ls -l "$out.js" "$out.wasm"
     exit 0
 fi
-$cc $link $size -Wl,--gc-sections -Wl,--as-needed -Wl,-z,max-page-size=0x1000 "$obj"/*.o -o "$out" -lm -lpthread
+$cc $link $size -Wl,--gc-sections -Wl,--as-needed $pages "$obj"/*.o -o "$out" -lm -lpthread
 [ $target = host ] || $TC/mipsel-linux-strip "$out"
 rm -r "$obj"
 ls -l "$out"
