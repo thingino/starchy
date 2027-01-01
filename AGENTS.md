@@ -135,7 +135,7 @@ target in `starchy/build.sh`, and keep the output identical to the `_none` files
 
 ## Kanti Tiny build (`KANTI=1`)
 
-`engine/kanti/` is upstream [kanti-tts](https://github.com/kantiai/kanti-tts) `engine/` at 1.0.2
+`engine/kanti/` is upstream [kanti-tts](https://github.com/kantiai/kanti-tts) `engine/` at 1.0.4
 (first imported at 703c74d), behind the same `starchy.c` (`STARCHY_KANTI`).
 int8 matmuls with 3/4-bit packed weights (unpacked from a range-coded stream into ~238 KB at
 start), float32 for the rest, 24 kHz. Kernels: `engine/kernels/kt_kern.h` with `kt_none.c`
@@ -166,8 +166,8 @@ sentences plus camera sentences; `TARGET=t31|mips|xburst2` builds the checker fo
     2-3% on the T21 and T31. Carrying each row's absmax to the next quantize would save under 0.4%.
   - The matmul kernel reads nibble bytes and loads the float pair from a table into the register.
     A separate nibble-to-float pass cost 4.3 ns a weight however it was written.
-- **Sizes** (dynamic, stripped / squashfs xz): t31 313,140 / 267,283, mips 317,280 / 270,063,
-  xburst2 313,156 / 266,639 bytes. `-Os` for the engine saves 1-4 KB at most: not worth the speed.
+- **Sizes** (dynamic, stripped / squashfs xz): t31 317,268 / 268,687, mips 321,384 / 271,535,
+  xburst2 313,156 / 268,051 bytes. `-Os` for the engine saves 1-4 KB at most: not worth the speed.
 - **Camera text:** `tests/kanti/text.tsv` pairs addresses, times and the like with their spelled-out
   forms and the gate compares the phonemes. `g2p.c` and its headers are upstream's files but for one
   line: 10:00:05 keeps the "oh" before the 5.

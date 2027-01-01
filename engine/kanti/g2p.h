@@ -5,9 +5,10 @@
  * tables that can stay in flash. Words: CMUdict and hand-written readings.
  *
  * Compile switch: define KT_CHIP on tight microcontrollers to keep the full word dictionary, 73 homographs, temperatures,
- * units, times, ratios, network addresses, money, phone numbers and Latin-1/Extended-A accents within the 1.0.1 ESP32-S3
- * flash budget, while leaving out web/file path, numeric date, math operator/fraction, extra dotted abbreviation and
- * extended Latin digraph rules. Default builds (web, Python, phones, desktop) include all rules.
+ * units, times, ratios, halves, thirds and quarters, "No. 5", network addresses, money, phone numbers and
+ * Latin-1/Extended-A accents within the 1.0.1 ESP32-S3 flash budget, while leaving out web/file path, numeric date, math
+ * operator (all but + and =), other fraction, extra dotted abbreviation and extended Latin digraph rules. Default builds
+ * (web, Python, phones, desktop) include all rules.
  */
 
 #ifndef ESP_G2P_H

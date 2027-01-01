@@ -2,7 +2,7 @@
 #define KT_H
 #include <stdint.h>
 /* Kanti Tiny voice engine 2 (24 kHz, text to PCM). Modified for starchy (see kt.c). */
-#define KT_VERSION "1.0.2"
+#define KT_VERSION "1.0.4"
 #ifndef KT_MAX_TOK
 #define KT_MAX_TOK 256          /* phonemes per piece; longer text is split at punctuation or a space */
 #endif
