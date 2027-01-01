@@ -135,8 +135,8 @@ target in `starchy/build.sh`, and keep the output identical to the `_none` files
 
 ## Kanti Tiny build (`KANTI=1`)
 
-`engine/kanti/` is upstream [kanti-tts](https://github.com/kantiai/kanti-tts) `engine/` at 703c74d
-(imported verbatim in its own commit, then adapted), behind the same `starchy.c` (`STARCHY_KANTI`).
+`engine/kanti/` is upstream [kanti-tts](https://github.com/kantiai/kanti-tts) `engine/` at 1.0.2
+(first imported at 703c74d), behind the same `starchy.c` (`STARCHY_KANTI`).
 int8 matmuls with 3/4-bit packed weights (unpacked from a range-coded stream into ~238 KB at
 start), float32 for the rest, 24 kHz. Kernels: `engine/kernels/kt_kern.h` with `kt_none.c`
 (portable), `kt_mxu2.c`, `kt_ps.c` + `kt_ps_float.c`, `kt_mxu3.c`, and on ARM `kt_arm.c` +
@@ -166,14 +166,18 @@ sentences plus camera sentences; `TARGET=t31|mips|xburst2` builds the checker fo
     2-3% on the T21 and T31. Carrying each row's absmax to the next quantize would save under 0.4%.
   - The matmul kernel reads nibble bytes and loads the float pair from a table into the register.
     A separate nibble-to-float pass cost 4.3 ns a weight however it was written.
-- **Sizes** (dynamic, stripped / squashfs xz): t31 304,912 / 261,763, mips 309,048 / 264,539,
-  xburst2 300,832 / 260,991 bytes. `-Os` for the engine saves 1-4 KB at most: not worth the speed.
-- **Camera text** (added to `g2p.c`): MAC and IPv6 addresses character by character, seconds in
-  hh:mm:ss without a pause, IR, PIR, SSID, OTA, PoE and IPv4/IPv6 as letters, IPv4 addresses digit
-  by digit with "dot" (also :port and /length). `tests/kanti/text.tsv`
-  pairs each with its spelled-out form and the gate compares the phonemes. "Mbps" is spelled, not
-  expanded; "10:00:00" reads "ten oh oh oh oh".
-- Not carried over from upstream: the ESP32 code and its second-core mode.
+- **Sizes** (dynamic, stripped / squashfs xz): t31 313,140 / 267,283, mips 317,280 / 270,063,
+  xburst2 313,156 / 266,639 bytes. `-Os` for the engine saves 1-4 KB at most: not worth the speed.
+- **Camera text:** `tests/kanti/text.tsv` pairs addresses, times and the like with their spelled-out
+  forms and the gate compares the phonemes. `g2p.c` and its headers are upstream's files but for one
+  line: 10:00:05 keeps the "oh" before the 5.
+- **Reading time:** 6 ms a sentence on a T23N, 16 at worst (0.6 and 1.3 before 1.0.2, whose rules are
+  packed text searched from its start).
+- **Updating from upstream:** copy the `g2p*` files and redo that line; carry over by hand what
+  changes the sound in `kt.c`; take `expected.txt` from upstream and make `camera.expected` and
+  `speed.expected` with `check.c` built on upstream's engine, not ours.
+- Not carried over from upstream: the microcontroller and WebAssembly kernels, the second-core mode
+  and the error for text over 1,023 phonemes (starchy splits it).
 
 ## MXU2 (`engine/kernels/mips_mxu2.c`, `starchy/build.sh t31`)
 

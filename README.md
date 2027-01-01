@@ -92,7 +92,7 @@ The [browser demo](https://thingino.github.io/starchy/) has both voices (`KANTI=
 
 | | starchy | Kanti Tiny build |
 |---|---|---|
-| On flash (squashfs, xz), binary and data | about 2.5 MB | about 260 KB |
+| On flash (squashfs, xz), binary and data | about 2.5 MB | about 265 KB |
 | Peak RAM while speaking | 9-11 MB | 1.3-2.1 MB |
 
 CPU seconds (user + system) for a 3.7 s sentence, measured on thingino cameras; both builds run

@@ -8,20 +8,20 @@
 
 typedef struct { const uint8_t *p; uint8_t bit; } wx_bits;
 typedef struct { uint8_t at, cls; } wx_fix;               /* letter, sound: a correction to the trees */
-enum { WX_WEAK = 63, WX_CPLX = 53, WX_MAXFIX = 12, WX_JUMP = 60 };
+enum { WX_WEAK = 63, WX_CPLX = 53, WX_MAXFIX = 12 };
 
 #if defined(__GNUC__) && !defined(__clang__)
-  #define G2P_FAST __attribute__((noinline, optimize("O2")))   /* the innermost steps: speed before size */
+  #define G2P_FAST G2P_TEXT __attribute__((noinline, optimize("O2")))   /* the innermost steps: speed before size */
 #else
   #define G2P_FAST G2P_NOINLINE
 #endif
 
 /* The next 17 or more bits, from the top bit down. */
-static G2P_NOINLINE uint32_t wx_peek(const wx_bits *b) {
+static uint32_t wx_peek(const wx_bits *b) {
     return (((uint32_t)ESP_G2P_READ_U8(b->p) << 24) | ((uint32_t)ESP_G2P_READ_U8(b->p + 1) << 16) | ((uint32_t)ESP_G2P_READ_U8(b->p + 2) << 8)) << b->bit;
 }
 
-static G2P_NOINLINE void wx_move(wx_bits *b, int n) { n += b->bit; b->p += n >> 3; b->bit = n & 7; }
+static void wx_move(wx_bits *b, int n) { n += b->bit; b->p += n >> 3; b->bit = n & 7; }
 
 /* Next symbol of a bit stream in code book k (table: number of code lengths, codes per length, symbols). */
 static G2P_FAST int wx_sym(wx_bits *b, int k) {
@@ -39,17 +39,8 @@ static G2P_FAST int wx_sym(wx_bits *b, int k) {
     return ESP_G2P_READ_U8(s + code);
 }
 
-/* Next node of a tree. WX_JUMP: 14 bits come first, the length of the node's "yes" branch. */
-static G2P_NOINLINE int wx_node(wx_bits *b, int v, int *jump) {
-    int s = wx_sym(b, WX_O0 + v);
-    *jump = 0;
-    if (s == WX_JUMP) { *jump = (int)(wx_peek(b) >> 18); wx_move(b, 14); s = wx_sym(b, WX_O0 + v); }
-    return s;
-}
-
 /* Spelling rules for w[0..len-1] (lower-case letters only), with nf corrections sorted from the last letter. */
 static G2P_NOINLINE int wx_rules(const char *w, int len, const wx_fix *fix, int nf, uint8_t *out, int cap) {
-    static const int8_t POS[9] ESP_G2P_PROGMEM = { -4, -3, -2, -1, 1, 2, 3, 4, 5 }, NEAR[5] ESP_G2P_PROGMEM = { -2, -1, 1, 2, 3 };
     static const uint8_t PAIR[10][2] ESP_G2P_PROGMEM = {
         { ESP_PH_AA, ESP_PH_LONG }, { ESP_PH_AO, ESP_PH_LONG }, { ESP_PH_A, ESP_PH_UH }, { ESP_PH_A, ESP_PH_IH }, { ESP_PH_E, ESP_PH_IH },
         { ESP_PH_O, ESP_PH_UH }, { ESP_PH_AO, ESP_PH_IH }, { ESP_PH_U, ESP_PH_LONG }, { ESP_PH_ER3, ESP_PH_LONG }, { ESP_PH_I, ESP_PH_LONG } };
@@ -73,27 +64,25 @@ static G2P_NOINLINE int wx_rules(const char *w, int len, const wx_fix *fix, int 
             wx_bits b;
             b.p = WX_TREES + ESP_G2P_READ_U16(&WX_TREE_AT[l - 1]); b.bit = 0;
             for (;;) {
-                int jump, r, s = wx_node(&b, v, &jump);
+                int r, s = wx_sym(&b, WX_O0 + v);
                 if (!s) { c = wx_sym(&b, WX_L0 + v); break; }
                 if (s <= 12) {
-                    r = s <= 9 ? x[(int8_t)ESP_G2P_READ_U8(&POS[s - 1])] : len > s - 10 ? L[5 + len - (s - 9)] : 0;
+                    r = s <= 9 ? x[s <= 4 ? s - 5 : s - 4] : len > s - 10 ? L[5 + len - (s - 9)] : 0;
                     r = r == wx_sym(&b, WX_V);
-                } else if ((s -= 13) < 30) r = (int)WX_IS(x[(int8_t)ESP_G2P_READ_U8(&NEAR[s % 5])], s / 5);
+                } else if ((s -= 13) < 30) { int t = s % 5; r = (int)WX_IS(x[t < 2 ? t - 2 : t - 1], s / 5); }
                 else if ((s -= 30) < 3) r = nb > s;
                 else if (s < 7) r = na > s - 3;
                 else if (s < 9) r = s == 7 ? stress : silent;
                 else r = dist > s - 9;
-                if (!r) for (k = 1; ; ) {                 /* step over the "yes" branch */
-                    if (jump) { wx_move(&b, jump); k--; }
-                    if (!k) break;
-                    s = wx_node(&b, v, &jump);
+                if (!r) for (k = 1; k; ) {                /* step over the "yes" branch */
+                    s = wx_sym(&b, WX_O0 + v);
                     if (!s) { wx_sym(&b, WX_L0 + v); k--; } else { if (s <= 12) wx_sym(&b, WX_V); k++; }
                 }
             }
         }
         cls[i] = (uint8_t)c;
         if ((vow >> i & 1) && !(i && (vow >> (i - 1) & 1))) na++;
-        q = WX_UNITS + ESP_G2P_READ_U16(&WX_UNIT_AT[l - 1]);
+        q = WX_UNITS + ESP_G2P_READ_U8(&WX_UNIT_AT[l - 1]);
         while (c && q < WX_UNITS + sizeof(WX_UNITS) - 1) if (ESP_G2P_READ_U8(q++) & 0x80) c--;
         silent = ESP_G2P_READ_U8(q) == 0x80;
         do {                                              /* what later letters may ask: stress placed, vowels since */
@@ -104,7 +93,7 @@ static G2P_NOINLINE int wx_rules(const char *w, int len, const wx_fix *fix, int 
         if (dist > 3) dist = 3;
     }
     for (i = 0; i < len; i++) {                           /* all sounds in order; exactly one main stress */
-        const uint8_t *q = WX_UNITS + ESP_G2P_READ_U16(&WX_UNIT_AT[L[5 + i] - 1]);
+        const uint8_t *q = WX_UNITS + ESP_G2P_READ_U8(&WX_UNIT_AT[L[5 + i] - 1]);
         int c = cls[i];
         while (c && q < WX_UNITS + sizeof(WX_UNITS) - 1) if (ESP_G2P_READ_U8(q++) & 0x80) c--;
         do {
@@ -177,8 +166,15 @@ static G2P_NOINLINE int wx_dict(const char *w, uint8_t *out, int cap) {
     g = (int)(((h >> 16) * WX_GROUPS) >> 16);
     h ^= ESP_G2P_READ_U8(&WX_SALT[g]) * 0x9E3779B1u;
     h ^= h >> 15; h *= 0x85EBCA6Bu; h >>= 32 - WX_CHECK;
-    b.p = WX_DICT + ESP_G2P_READ_U16(&WX_DICT_AT[g]); b.bit = 0;
-    n = ESP_G2P_READ_U8(&WX_COUNT[g]);
+    unsigned off = 0;
+    for (i = 0; ; i++) {
+        int q = (i >> 1) * 3;
+        unsigned v = (i & 1) ? ((unsigned)(ESP_G2P_READ_U8(&WX_GLEN[q + 1]) >> 4) | ((unsigned)ESP_G2P_READ_U8(&WX_GLEN[q + 2]) << 4))
+                             : ((unsigned)ESP_G2P_READ_U8(&WX_GLEN[q]) | (((unsigned)ESP_G2P_READ_U8(&WX_GLEN[q + 1]) & 15u) << 8));
+        if (i == g) { n = (int)(v >> 7) + 19; break; }
+        off += (v & 127u) + 48u;
+    }
+    b.p = WX_DICT + off; b.bit = 0;
     for (i = 0, f = 0; i < n; i++) {
         uint32_t v;
         while ((v = wx_peek(&b)) >> 31) { f += 1u << WX_RICE; wx_move(&b, 1); }
@@ -192,10 +188,13 @@ static G2P_NOINLINE int wx_dict(const char *w, uint8_t *out, int cap) {
         c = wx_sym(&b, WX_G);
         if (c) {                                          /* corrections to the spelling rules */
             wx_fix x[WX_MAXFIX];
-            for (n = 0, i = len; c; c = wx_sym(&b, WX_H)) {
+            for (n = 0, i = len; ; ) {
+                int more = c & 1; c >>= 1;
                 int v = wx_sym(&b, WX_F0 + (c & 1));
                 i -= (c + 1) >> 1;
                 if (n < WX_MAXFIX && i >= 0) { x[n].at = (uint8_t)i; x[n++].cls = (uint8_t)v; }
+                if (!more) break;
+                c = wx_sym(&b, WX_H);
             }
             if (!at) {
                 for (i = 0; i < len; i++) if (w[i] < 'a' || w[i] > 'z') return 0;       /* a false match: not a plain word */
@@ -243,16 +242,17 @@ static G2P_NOINLINE int wx_word(const char *w, uint8_t *out, int cap, int deep) 
         return n;
     }
     /* endings after a dictionary word: s ed ing er est ly ness ment ful less */
+    static const char END[] ESP_G2P_PROGMEM = "s\0ed\0ing\0er\0est\0ly\0ness\0ment\0ful\0less";
+    static const uint8_t SND[10][4] ESP_G2P_PROGMEM = { {0}, {0}, { ESP_PH_IH, ESP_PH_NG }, { ESP_PH_ER }, { ESP_PH_IH_BAR, ESP_PH_S, ESP_PH_T },
+        { ESP_PH_L, ESP_PH_I }, { ESP_PH_N, ESP_PH_SCHWA, ESP_PH_S }, { ESP_PH_M, ESP_PH_SCHWA, ESP_PH_N, ESP_PH_T }, { ESP_PH_F, ESP_PH_UH, ESP_PH_L },
+        { ESP_PH_L, ESP_PH_SCHWA, ESP_PH_S } };
+    const char *ep = END;
     for (k = 0; k < 10; k++) {
-        static const char END[10][5] ESP_G2P_PROGMEM = { "s", "ed", "ing", "er", "est", "ly", "ness", "ment", "ful", "less" };
-        static const uint8_t SND[10][5] ESP_G2P_PROGMEM = { {0}, {0}, { ESP_PH_IH, ESP_PH_NG }, { ESP_PH_ER }, { ESP_PH_IH_BAR, ESP_PH_S, ESP_PH_T },
-            { ESP_PH_L, ESP_PH_I }, { ESP_PH_N, ESP_PH_SCHWA, ESP_PH_S }, { ESP_PH_M, ESP_PH_SCHWA, ESP_PH_N, ESP_PH_T }, { ESP_PH_F, ESP_PH_UH, ESP_PH_L },
-            { ESP_PH_L, ESP_PH_SCHWA, ESP_PH_S } };
         char e[5];
-        int t;
-        read_progmem_str(END[k], e, sizeof(e));
-        i = len - (int)strlen(e);
-        if (i < 3 - (k == 0) || !ends_with(w, len, e) || (!k && w[i - 1] == 's')) continue;
+        int t, el = read_progmem_str(ep, e, sizeof(e));
+        ep += el + 1;
+        i = len - el;
+        if (i < 3 - (k == 0) || memcmp(w + i, e, (size_t)el) || (!k && w[i - 1] == 's')) continue;
         for (t = 0; t < 4 && !n; t++) {                   /* love-d, wait-ed, stop-p-ed, carr-i-ed */
             memcpy(s, w, (size_t)i); s[i] = 0;
             if (t == 0) { if (k < 1 || k > 5 || (k == 5 && s[i - 1] == 'l')) continue; if (k == 5) s[i++] = 'l'; s[i] = 'e'; s[i + 1] = 0; if (k == 5) i--; }
@@ -267,21 +267,22 @@ static G2P_NOINLINE int wx_word(const char *w, uint8_t *out, int cap, int deep) 
             if (k == 1) return append_past_ed(out, n, cap);
             if (k == 5 && out[n - 1] == ESP_PH_L) n--;
             if (k > 1 && k < 5 && (out[n - 1] == ESP_PH_ER || (n > 1 && out[n - 2] == ESP_PH_ER3))) out[n++] = ESP_PH_R;            /* offer-ing */
-            for (t = 0; t < 5 && (i = ESP_G2P_READ_U8(&SND[k][t])) != 0; t++) out[n++] = (uint8_t)i;
+            for (t = 0; t < 4 && (i = ESP_G2P_READ_U8(&SND[k][t])) != 0; t++) out[n++] = (uint8_t)i;
             return n;
         }
     }
     /* un- re- de- dis- mis- pre- non- in front of a dictionary word: un-plug, re-fill */
+    static const char PRE[] ESP_G2P_PROGMEM = "un\0dis\0mis\0non\0re\0pre\0de";
+    static const uint8_t PSND[7][3] ESP_G2P_PROGMEM = { { ESP_PH_AH, ESP_PH_N }, { ESP_PH_D, ESP_PH_IH, ESP_PH_S }, { ESP_PH_M, ESP_PH_IH, ESP_PH_S },
+        { ESP_PH_N, ESP_PH_AA, ESP_PH_N }, { ESP_PH_R, ESP_PH_I, ESP_PH_LONG }, { ESP_PH_P, ESP_PH_R, ESP_PH_I }, { ESP_PH_D, ESP_PH_I } };
+    ep = PRE;
     for (k = 0; k < 7 && deep < 2; k++) {
-        static const char PRE[7][4] ESP_G2P_PROGMEM = { "un", "dis", "mis", "non", "re", "pre", "de" };
-        static const uint8_t PSND[7][4] ESP_G2P_PROGMEM = { { ESP_PH_AH, ESP_PH_N }, { ESP_PH_D, ESP_PH_IH, ESP_PH_S }, { ESP_PH_M, ESP_PH_IH, ESP_PH_S },
-            { ESP_PH_N, ESP_PH_AA, ESP_PH_N }, { ESP_PH_R, ESP_PH_I, ESP_PH_LONG }, { ESP_PH_P, ESP_PH_R, ESP_PH_I }, { ESP_PH_D, ESP_PH_I } };
-        read_progmem_str(PRE[k], s, 5);
-        i = (int)strlen(s);
-        if (len < i + 4 || memcmp(w, s, (size_t)i)) continue;
-        while (n < 4 && (i = ESP_G2P_READ_U8(&PSND[k][n])) != 0) out[n++] = (uint8_t)i;
+        int pl = read_progmem_str(ep, s, 5);
+        ep += pl + 1;
+        if (len < pl + 4 || memcmp(w, s, (size_t)pl)) continue;
+        while (n < 3 && (i = ESP_G2P_READ_U8(&PSND[k][n])) != 0) out[n++] = (uint8_t)i;
         /* un-, dis-, mis-, non- come off any word, the others only when the dictionary knows the rest */
-        i = wx_word(w + strlen(s), out + n, cap - n, deep || k >= 4 || !memcmp(w, "uni", 3) || !memcmp(w, "under", 5));
+        i = wx_word(w + pl, out + n, cap - n, deep || k >= 4 || !memcmp(w, "uni", 3) || !memcmp(w, "under", 5));
         if (i) return n + i;
         n = 0;
     }

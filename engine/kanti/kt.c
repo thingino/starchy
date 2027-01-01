@@ -141,7 +141,9 @@ COLD static int push(const kt_stack *S, kt_run *R, float *x, int J, int D, int t
 /* ---- the sound half */
 static int16_t r_sh[2048], r_sn[2048]; static float g_H[4][NBP] A16, g_N[4][NBP] A16, g_P[4 * KT_NPH] A16, g_ola[WIN], g_aH[2][NBP] A16, g_aN[2][NBP] A16, g_ph[2][NBP] A16, g_Y[4][NBP] A16, g_S[4][NBP] A16;
 #define SRC 4096.0f             /* fixed point of the two source rings */
-typedef struct { uint32_t ph, rs; int src, T, n, done, K; float rK; kt_sink out; void *user; } kt_syn;
+typedef struct { uint32_t ph, rs; int src, T, n, done, K, rest; float rK; kt_sink out; void *user; } kt_syn;
+#define KT_REST 7               /* the last 56 ms after a mark such as . or , are silence: the voice is quiet by then, and would let a faint puff of noise rise at the very edge */
+static int mark(int v) { return v >= ESP_PH_EXCL && v <= ESP_PH_QUEST; }
 static kt_syn Q; static float hz[256]; static uint8_t vu[256];                       /* pitch and voicing of the frames (ring) */
 typedef struct { int j, n, last; float C[(KW + 1) * KT_NC]; } kt_job;
 static long g_prior; static int g_later, g_piece;                                    /* kt_speak's earlier pieces (samples), and the symbols after and of this one */
@@ -179,7 +181,7 @@ COLD static void emit(int j) {                                                  
     for (int i = 0; i < HOP; i++) {
         const int s = s0 + i; if (s < 0 || s >= Q.n) continue;
         float r = 1.0f / 1.5f; if (j < 4 || j > Q.T) { float ws = 0.0f; for (int q = j > 3 ? j - 3 : 0; q <= Q.T && q * HOP - WIN / 2 <= s; q++) { const int t = s - q * HOP + WIN / 2; if (t < WIN) ws += g_win[t] * g_win[t]; } r = ws > 1e-11f ? f_recip(ws) : 0.0f; }
-        const int c = f_round(g_ola[i] * r * (KT_GAIN * 32768.0f)); pcm[k++] = (int16_t)(c > 32767 ? 32767 : c < -32768 ? -32768 : c);
+        const int c = s >= Q.n - Q.rest ? 0 : f_round(g_ola[i] * r * (KT_GAIN * 32768.0f)); pcm[k++] = (int16_t)(c > 32767 ? 32767 : c < -32768 ? -32768 : c);
     }
     if (k) { Q.out(pcm, k, Q.user); Q.done += k; }
     memmove(g_ola, g_ola + HOP, (WIN - HOP) * sizeof(float)); memset(g_ola + WIN - HOP, 0, HOP * sizeof(float));
@@ -272,7 +274,7 @@ COLD int kt_ids(const uint8_t *ids, int L, uint32_t seed, kt_sink out, void *use
     PF(13, encode(ids, L, dur)); int T2 = 0; for (int i = 0; i < L; i++) T2 += dur[i];
     if (T2 < 8) return -2;
     const int T = 2 * T2, J = T + 1, F2 = KT_F / 2; kt_run ra = {g_hist, {0}, {0}}, rd = {g_hist + KT_HISTA * KT_DA, {0}, {0}};
-    memset(g_hist, 0, sizeof g_hist); memset(g_ola, 0, sizeof g_ola); memset(f, 0, sizeof f); memset(&Q, 0, sizeof Q); Q.rs = seed ? seed : 1u; Q.T = T; Q.n = T * HOP; Q.out = out; Q.user = user;
+    memset(g_hist, 0, sizeof g_hist); memset(g_ola, 0, sizeof g_ola); memset(f, 0, sizeof f); memset(&Q, 0, sizeof Q); Q.rs = seed ? seed : 1u; Q.T = T; Q.n = T * HOP; Q.rest = mark(ids[L - 2]) ? KT_REST * HOP : 0; Q.out = out; Q.user = user;
     int tok = 0, r = 0, in2 = 0, a_in = 0, a_out = 0, qn = 0, d_in = 0, d_out = 0, jb = 0; job[0].n = job[1].n = 0; job[0].j = 0;
     while (d_out < J) {
         /* 62.5 fps: up to F2 rows in; every row is its symbol's encoding and the place inside the symbol */
@@ -345,6 +347,7 @@ COLD int kt_text(const char *text, uint8_t *ids, int max) {
     int n = esp_g2p_text_to_ids(text, ids, max, NULL);
     if (n < 3) return -1;
     n--;                                            /* ids[0] and ids[n] are the edge symbols */
+    if (!mark(ids[n - 1])) ids[n++] = ESP_PH_DOT;   /* without a mark the last sound runs into noise, so the line gets a full stop */
 #if KT_CTX
     questions(ids, n);
 #endif

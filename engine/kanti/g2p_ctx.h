@@ -20,30 +20,46 @@ static const int8_t CX_W[4][22] ESP_G2P_PROGMEM = {
     {  4,  4,  1,  0, -6, -5, 0, 3, 0, -5, -4, -1, 0, 4, 0,  0,  1,  1,  1,  1, -1, -1 },
 };
 
-static G2P_NOINLINE int cx_wordch(char c) { return is_alpha(c) || is_digit(c) || c == '\''; }
+static int cx_wordch(char c) { return is_alpha(c) || is_digit(c) || c == '\''; }
+
+typedef struct { const uint8_t *p; uint8_t stk[4]; uint8_t sp; } cx_bpe_t;
+static G2P_NOINLINE uint8_t cx_getc(cx_bpe_t *b) {
+    for (;;) {
+        uint8_t c = b->sp ? b->stk[--b->sp] : ESP_G2P_READ_U8(b->p++);
+        if (c < 128u) return c;
+        b->stk[b->sp++] = ESP_G2P_READ_U8(&CX_BPE[c - 128u][1]);
+        b->stk[b->sp++] = ESP_G2P_READ_U8(&CX_BPE[c - 128u][0]);
+    }
+}
 
 /* Search a list ("Kword word Kword ... .", K = an upper-case mark) for the word at w; returns the mark or 0.
  * mode 0: whole words, 1: an item may be only the start of w, 2: only the end of w. */
 static G2P_NOINLINE int cx_find(const char *p, const char *w, int mode) {
-    int mark = 0, n = 0, i;
-    char c;
+    cx_bpe_t b = { (const uint8_t *)p, {0}, 0 };
+    int mark = 0, n = 0;
+    char tok[20];
     while (cx_wordch(w[n])) n++;
-    for (;; p += i) {
-        c = (char)ESP_G2P_READ_U8(p);
-        if (c == ' ') c = (char)ESP_G2P_READ_U8(++p);
-        if (c == '.') return 0;
-        if (is_upper(c)) { mark = c; p++; }
-        for (i = 0; (c = (char)ESP_G2P_READ_U8(p + i)) >= 'a' || c == '\''; ) i++;
+    for (;;) {
+        char c = (char)cx_getc(&b);
+        if (c == ' ') c = (char)cx_getc(&b);
+        if (c == '.' || !c) return 0;
+        if (is_upper(c)) { mark = c; c = (char)cx_getc(&b); }
+        int i = 0;
+        while (c >= 'a' || c == '\'' || is_digit(c)) {
+            if (i < 19) tok[i++] = c;
+            c = (char)cx_getc(&b);
+        }
         if (mode ? i <= n : i == n) {
             int k = i;
             const char *t = mode == 2 ? w + n - i : w;
-            while (k && to_lower(t[k - 1]) == (char)ESP_G2P_READ_U8(p + k - 1)) k--;
+            while (k && to_lower(t[k - 1]) == tok[k - 1]) k--;
             if (!k) return mark;
         }
+        if (c == '.' || !c) return 0;
     }
 }
 static int cx_finite(int k) { return k == K_IS || k == K_WILL || k == K_HAVE || k == K_PAST; }
-static int cx_score(int row, int cls) { return (int8_t)ESP_G2P_READ_U8(&CX_W[row][cls - 'A']); }
+static int cx_score(int row, int cls) { return (int)(int8_t)ESP_G2P_READ_U8(&CX_W[row][cls - 'A']); }
 
 /* Which sense? 0 = A, 1 = B. text = whole input, at = the word, s = 1 for an -s form, cue = its cue lists or 0. */
 #define CX_WIN 48
@@ -56,8 +72,18 @@ static int cx_sense(int kind, int bias, int s, const char *cue, const char *text
     while (*p) {
         const char *t = p;
         if (!cx_wordch(*p) || *p == '\'') {
-            i = *p == ',' ? K_COMMA : *p == '.' || *p == '!' || *p == '?' || *p == ':' || *p == ';' ? K_MARK : 0;
-            p++;
+#ifndef KT_CHIP
+            uint8_t b0 = (uint8_t)p[0], b1 = (uint8_t)p[1];
+            if (b0 == 0xC2u && b1 >= 0xBCu && b1 <= 0xBEu) {
+                i = K_THE; p += 2;                                       /* ¼ ½ ¾ act like a number ("Use ¾ of") */
+            } else if (b0 == 0xE2u && b1 == 0x85u && (uint8_t)p[2] >= 0x93u && (uint8_t)p[2] <= 0x9Eu) {
+                i = K_THE; p += 3;                                       /* ⅓..⅞ */
+            } else
+#endif
+            {
+                i = *p == ',' ? K_COMMA : *p == '.' || *p == '!' || *p == '?' || *p == ':' || *p == ';' ? K_MARK : 0;
+                p++;
+            }
         } else {
             while (cx_wordch(*p)) p++;
             if (at >= t && at < p) { me = n; t = at; }
@@ -93,7 +119,7 @@ static int cx_sense(int kind, int bias, int s, const char *cue, const char *text
         if (i == 'M') bias -= 40;
     }
     p = w[a]; i = a < me - 1;                                            /* a, b: class before, after */
-    a = c[a] == K_TO && cx_find("Adue according thanks prior access comes.", w[a - 1], 0) ? K_IN : c[a];     /* "due to import laws" */
+    a = c[a] == K_TO && cx_find("A\xb5\x80" "acc\x92" "d\xd9\x8b\xabk\x82p\xbe\x92\x8f" "cc\xb1\x82\xe7m\xb1.", w[a - 1], 0) ? K_IN : c[a];     /* "due to import laws" */
     if (kind == CX_NV) {
         if (cue && a < K_MARK && cx_find(cue, p, 1) == 'P') bias -= 40;
         if (s && bias < 0 && !cue) bias = 0;                             /* that bias is for the adjective */
@@ -103,7 +129,7 @@ static int cx_sense(int kind, int bias, int s, const char *cue, const char *text
         else if (s && (a == K_X || a == K_NOUNS) && is_upper(*p) && v != K_MARK) n += a == K_X ? 2 : 5;   /* a name */
         if (s && a == K_X && fin && !(rel && is_upper(*p))) n -= 3;      /* "the tax increases hurt us", not "where Ann lives in Rome is" */
         else if (s && a == K_X && lead < 6 && !subj && c[me - lead] != K_IN && b != K_WE && b != K_COMMA && (b != K_MARK || v <= K_THIS) &&
-                 cx_find("Aincrease decrease conduct convert produce extract contrast conflict alternate separate live.", at, 1)) n += 3;
+                 cx_find("A\x90" "c\x91\xae\x80\xb8" "c\x91\xae\x80\x94\xb5\xc8\x94\xaa\x81\xb6\xb5\xcc" "ex\xc1\xc8\x94\xc1\xd8\x94" "f\x97\xc8" "a\xe8\x83n\xad\x80\x88\xed\xad\x80\x97\xdf.", at, 1)) n += 3;
                                                                          /* "demand increases in winter" */
         if (!s && a == K_THIS && v == K_NOUNS) n += 8;                   /* "rules that permit" */
         if (is_upper(*at) && a < K_MARK && is_upper(*p) && (b >= K_MARK || !is_upper(*w[me + 1]))) n -= 4;         /* "Delphian Records" */
@@ -116,15 +142,19 @@ static int cx_sense(int kind, int bias, int s, const char *cue, const char *text
         return b == K_TO && (a != K_IS || (b = c[me + 2]) <= K_THIS || b == K_YOU || b == K_ME || cx_find("Aing.", w[me + 2], 2));
     if (kind == CX_DOES) return a == K_THE;                              /* "the does", "two does" */
     if (kind == CX_CAPS) return is_upper(*at) && (at != text || cx_score(2, b) < 3);
-    if (kind == CX_READ) {              /* past tense: "she read", "has read", "I read it yesterday" */
-        if (a == K_HAVE || a == K_IS) return 1;
-        if (a == K_X && b >= K_MARK && v <= K_THESE) return 0;   /* "a good read." */
+    if (kind == CX_READ) {              /* past tense: "she read", "has read", "Have you read it?", "I read it yesterday" */
+        if ((a == K_X || a == K_ADJ) && v <= K_THESE) return 0;          /* "a good read", "a quick read for kids" */
+        if (a == K_HAVE || a == K_IS || (!aux && (v == K_HAVE || (v == K_IS && (a == K_YOU || a == K_WE || a == K_HE))))) return 1;
         if (a == K_HE || a == K_X || a == K_THIS) return !aux;
         if (aux || a <= K_TO || a == K_WILL || a >= K_MARK) return 0;
     }
     if (kind == CX_LEAD && (a == K_IN || a == K_OF || (a == K_AND && p[1] == 's')) && b != K_X) return 1;   /* made of lead */
-    if (kind == CX_ADJ && (a == K_IS || a == K_VERY) && b != K_X && b != K_NOUNS) return 1;
-    if (kind == CX_CUE && cue && a < K_MARK && cx_find(cue, p, 1) == 'P') return 0;
+    if (kind == CX_ADJ && (a == K_IS || a == K_VERY) && (b >= K_MARK || b == K_AND || b == K_IN)) return 1;
+    if (kind == CX_CUE && cue && a < K_MARK) {
+        int pm = cx_find(cue, p, 1);
+        if (pm == 'P') return 0;
+        if (pm == 'Q') return 1;
+    }
     return bias > 0;
 }
 
@@ -132,18 +162,20 @@ static int cx_sense(int kind, int bias, int s, const char *cue, const char *text
 static int cx_lookup(const char *low, const char *text, const char *at, uint8_t *out, int cap) {
     const uint8_t *e = CX_TAB, *q, *b; int n;
     for (; (n = ESP_G2P_READ_U8(e)) != 0; e += n + 1) {
-        const char *r = low; int u, last, hd, kind, k = 0, s;
-        for (q = e + 1; ; r++) {
-            u = ESP_G2P_READ_U8(q++); last = u & 0x7F;
-            if (*r != last || (u & 0x80)) break;
-        }
-        if (*r == last) r++;
-        else if (u != ('e' | 0x80) || *r != 'i') continue;               /* no match; but us-ing, separat-ing */
+        const char *r; int u, last, hd, kind, k = 0, s, hl = 0, m = 0;
+        char hw[16];
+        cx_bpe_t wb = { e + 1, {0}, 0 };
+        while ((u = cx_getc(&wb)) != 0) if (hl < 15) hw[hl++] = (char)u;
+        q = wb.p; last = hw[hl - 1];
+        while (m < hl && low[m] == hw[m]) m++;
+        if (m == hl) r = low + m;
+        else if (m == hl - 1 && last == 'e' && low[m] == 'i') r = low + m;
+        else continue;                                                   /* no match; but us-ing, separat-ing */
         hd = ESP_G2P_READ_U8(q++); kind = hd & 7;
         if (*r == last && kind == CX_NV) r++;                            /* permit-t-ed, rebel-l-ing */
         if (*r) {
             if (last == 'e' && (*r == 'd' || *r == 'r')) r--;            /* use-d -> ed */
-            k = cx_find("Ss A's Ded Rer Iing Lly.", r, 0);
+            k = cx_find("S\x82" "A'\x82" "D\xbcR\x93I\xd9Lly.", r, 0);
             if (!k || (kind != CX_NV && k > 'D' && k != 'S') || (kind != CX_NV && k == 'D') || (k == 'R' && low[2] == 'v')) continue;   /* Dover */
         }
         for (b = q; !(ESP_G2P_READ_U8(b++) & 0x80); ) {}                 /* q = sense A, b = sense B, then cues */

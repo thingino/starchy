@@ -1,5 +1,5 @@
 /*
- * English text to phonemes for the Kanti voices (52 KB flash with all tables, about 1.7 KB of stack, no static RAM)
+ * English text to phonemes for the Kanti voices (no static working RAM)
  *
  * Pure C99, zero heap allocation, zero mutable static globals, PROGMEM-ready.
  * Pipeline:
@@ -16,8 +16,16 @@
 #include <string.h>
 #include "g2p_ctx_data.h"
 
+/* Keep local calls within reach of Xtensa's direct call instruction even
+ * when IDF uses -mlongcalls -ffunction-sections. Leave debug APIs separate
+ * so the linker can still discard them and the IPA display vocabulary. */
+#if defined(KT_CHIP) && defined(__XTENSA__) && defined(__GNUC__)
+  #define G2P_TEXT __attribute__((section(".text.kt_g2p")))
+#else
+  #define G2P_TEXT
+#endif
 #if defined(__GNUC__) || defined(__clang__)
-  #define G2P_NOINLINE __attribute__((noinline))
+  #define G2P_NOINLINE G2P_TEXT __attribute__((noinline))
 #else
   #define G2P_NOINLINE
 #endif
@@ -26,108 +34,106 @@
  * Compact PROGMEM Helper Tables (UTF-8 vocab, letter names, number words)
  * ------------------------------------------------------------------------- */
 
-/* Compact packed UTF-8 representation for debugging (3 bytes max per symbol + NUL) */
-static const char G2P_VOCAB_UTF8[ESP_PH_VOCAB_SIZE][4] ESP_G2P_PROGMEM = {
-    "",    " ",   "!",   "\"",  ",",   ".",   ":",   ";",   "?",
-    "a",   "b",   "d",   "e",   "f",   "h",   "i",   "j",   "k",
-    "l",   "m",   "n",   "o",   "p",   "s",   "t",   "u",   "v",
-    "w",   "z",
-    "\xC3\xA6",       /* 29: æ */
-    "\xC3\xB0",       /* 30: ð */
-    "\xC5\x8B",       /* 31: ŋ */
-    "\xC9\x90",       /* 32: ɐ */
-    "\xC9\x91",       /* 33: ɑ */
-    "\xC9\x94",       /* 34: ɔ */
-    "\xC9\x99",       /* 35: ə */
-    "\xC9\x9A",       /* 36: ɚ */
-    "\xC9\x9B",       /* 37: ɛ */
-    "\xC9\x9C",       /* 38: ɜ */
-    "\xC9\xA1",       /* 39: ɡ */
-    "\xC9\xAA",       /* 40: ɪ */
-    "\xC9\xB9",       /* 41: ɹ */
-    "\xC9\xBE",       /* 42: ɾ */
-    "\xCA\x83",       /* 43: ʃ */
-    "\xCA\x8A",       /* 44: ʊ */
-    "\xCA\x8C",       /* 45: ʌ */
-    "\xCA\x92",       /* 46: ʒ */
-    "\xCA\x94",       /* 47: ʔ */
-    "\xCB\x88",       /* 48: ˈ */
-    "\xCB\x8C",       /* 49: ˌ */
-    "\xCB\x90",       /* 50: ː */
-    "\xCE\xB8",       /* 51: θ */
-    "\xE1\xB5\xBB"    /* 52: ᵻ */
+/* Compact packed UTF-8 representation for debugging (NUL-separated) */
+static const char G2P_VOCAB_UTF8[] ESP_G2P_PROGMEM =
+    "\0 \0!\0\"\0,\0.\0:\0;\0?\0"
+    "a\0b\0d\0e\0f\0h\0i\0j\0k\0l\0m\0n\0o\0p\0s\0t\0u\0v\0w\0z\0"
+    "\xC3\xA6\0\xC3\xB0\0\xC5\x8B\0\xC9\x90\0\xC9\x91\0\xC9\x94\0\xC9\x99\0\xC9\x9A\0"
+    "\xC9\x9B\0\xC9\x9C\0\xC9\xA1\0\xC9\xAA\0\xC9\xB9\0\xC9\xBE\0\xCA\x83\0\xCA\x8A\0"
+    "\xCA\x8C\0\xCA\x92\0\xCA\x94\0\xCB\x88\0\xCB\x8C\0\xCB\x90\0\xCE\xB8\0\xE1\xB5\xBB";
+
+/* Spoken names of letters A-Z (packed stream; bit 0x80 marks the last phoneme of each letter). */
+static const uint8_t G2P_LETTER_IPA[79] ESP_G2P_PROGMEM = {
+    ESP_PH_E, ESP_PH_IH|128,                                                                        /* A */
+    ESP_PH_B, ESP_PH_I, ESP_PH_LONG|128,                                                            /* B */
+    ESP_PH_S, ESP_PH_I, ESP_PH_LONG|128,                                                            /* C */
+    ESP_PH_D, ESP_PH_I, ESP_PH_LONG|128,                                                            /* D */
+    ESP_PH_I, ESP_PH_LONG|128,                                                                      /* E */
+    ESP_PH_EH, ESP_PH_F|128,                                                                        /* F */
+    ESP_PH_D, ESP_PH_ZH, ESP_PH_I, ESP_PH_LONG|128,                                                 /* G */
+    ESP_PH_E, ESP_PH_IH, ESP_PH_T, ESP_PH_SH|128,                                                   /* H */
+    ESP_PH_A, ESP_PH_IH|128,                                                                        /* I */
+    ESP_PH_D, ESP_PH_ZH, ESP_PH_E, ESP_PH_IH|128,                                                   /* J */
+    ESP_PH_K, ESP_PH_E, ESP_PH_IH|128,                                                              /* K */
+    ESP_PH_EH, ESP_PH_L|128,                                                                        /* L */
+    ESP_PH_EH, ESP_PH_M|128,                                                                        /* M */
+    ESP_PH_EH, ESP_PH_N|128,                                                                        /* N */
+    ESP_PH_O, ESP_PH_UH|128,                                                                        /* O */
+    ESP_PH_P, ESP_PH_I, ESP_PH_LONG|128,                                                            /* P */
+    ESP_PH_K, ESP_PH_J, ESP_PH_U, ESP_PH_LONG|128,                                                  /* Q */
+    ESP_PH_AA, ESP_PH_LONG, ESP_PH_R|128,                                                           /* R */
+    ESP_PH_EH, ESP_PH_S|128,                                                                        /* S */
+    ESP_PH_T, ESP_PH_I, ESP_PH_LONG|128,                                                            /* T */
+    ESP_PH_J, ESP_PH_U, ESP_PH_LONG|128,                                                            /* U */
+    ESP_PH_V, ESP_PH_I, ESP_PH_LONG|128,                                                            /* V */
+    ESP_PH_D, ESP_PH_AH, ESP_PH_B, ESP_PH_SCHWA, ESP_PH_L, ESP_PH_J, ESP_PH_U, ESP_PH_LONG|128,     /* W */
+    ESP_PH_EH, ESP_PH_K, ESP_PH_S|128,                                                              /* X */
+    ESP_PH_W, ESP_PH_A, ESP_PH_IH|128,                                                              /* Y */
+    ESP_PH_Z, ESP_PH_I, ESP_PH_LONG|128                                                             /* Z */
 };
 
-/* Spoken names of letters A-Z (used for acronyms like ESP, USB, CPU, LED, API, AI).
- * Format: length (0..6) followed by raw phoneme IDs (no stress; caller adds stress). */
-static const uint8_t G2P_LETTER_IPA[26][7] ESP_G2P_PROGMEM = {
-    {2, ESP_PH_E, ESP_PH_IH, 0, 0, 0, 0},                         /* A: eɪ */
-    {3, ESP_PH_B, ESP_PH_I, ESP_PH_LONG, 0, 0, 0},                /* B: biː */
-    {3, ESP_PH_S, ESP_PH_I, ESP_PH_LONG, 0, 0, 0},                /* C: siː */
-    {3, ESP_PH_D, ESP_PH_I, ESP_PH_LONG, 0, 0, 0},                /* D: diː */
-    {2, ESP_PH_I, ESP_PH_LONG, 0, 0, 0, 0},                       /* E: iː */
-    {2, ESP_PH_EH, ESP_PH_F, 0, 0, 0, 0},                         /* F: ɛf */
-    {4, ESP_PH_D, ESP_PH_ZH, ESP_PH_I, ESP_PH_LONG, 0, 0},        /* G: dʒiː */
-    {4, ESP_PH_E, ESP_PH_IH, ESP_PH_T, ESP_PH_SH, 0, 0},          /* H: eɪtʃ */
-    {2, ESP_PH_A, ESP_PH_IH, 0, 0, 0, 0},                         /* I: aɪ */
-    {4, ESP_PH_D, ESP_PH_ZH, ESP_PH_E, ESP_PH_IH, 0, 0},          /* J: dʒeɪ */
-    {3, ESP_PH_K, ESP_PH_E, ESP_PH_IH, 0, 0, 0},                  /* K: keɪ */
-    {2, ESP_PH_EH, ESP_PH_L, 0, 0, 0, 0},                         /* L: ɛl */
-    {2, ESP_PH_EH, ESP_PH_M, 0, 0, 0, 0},                         /* M: ɛm */
-    {2, ESP_PH_EH, ESP_PH_N, 0, 0, 0, 0},                         /* N: ɛn */
-    {2, ESP_PH_O, ESP_PH_UH, 0, 0, 0, 0},                         /* O: oʊ */
-    {3, ESP_PH_P, ESP_PH_I, ESP_PH_LONG, 0, 0, 0},                /* P: piː */
-    {4, ESP_PH_K, ESP_PH_J, ESP_PH_U, ESP_PH_LONG, 0, 0},         /* Q: kjuː */
-    {3, ESP_PH_AA, ESP_PH_LONG, ESP_PH_R, 0, 0, 0},               /* R: ɑːɹ */
-    {2, ESP_PH_EH, ESP_PH_S, 0, 0, 0, 0},                         /* S: ɛs */
-    {3, ESP_PH_T, ESP_PH_I, ESP_PH_LONG, 0, 0, 0},                /* T: tiː */
-    {3, ESP_PH_J, ESP_PH_U, ESP_PH_LONG, 0, 0, 0},                /* U: juː */
-    {3, ESP_PH_V, ESP_PH_I, ESP_PH_LONG, 0, 0, 0},                /* V: viː */
-    {6, ESP_PH_D, ESP_PH_AH, ESP_PH_B, ESP_PH_SCHWA, ESP_PH_L, ESP_PH_J}, /* W: dʌbəljuː (handled) */
-    {3, ESP_PH_EH, ESP_PH_K, ESP_PH_S, 0, 0, 0},                  /* X: ɛks */
-    {3, ESP_PH_W, ESP_PH_A, ESP_PH_IH, 0, 0, 0},                  /* Y: waɪ */
-    {3, ESP_PH_Z, ESP_PH_I, ESP_PH_LONG, 0, 0, 0}                 /* Z: ziː */
-};
-
-/* Number words (short ASCII keys fed directly through our dictionary/G2P!) */
-static const char G2P_NUM_ONES[20][10] ESP_G2P_PROGMEM = {
-    "zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine",
-    "ten", "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen",
-    "seventeen", "eighteen", "nineteen"
-};
-
-static const char G2P_NUM_TENS[10][8] ESP_G2P_PROGMEM = {
-    "", "", "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety"
-};
-
-static const char G2P_ORD_ONES[20][12] ESP_G2P_PROGMEM = {
-    "zeroth", "first", "second", "third", "fourth", "fifth", "sixth", "seventh", "eighth", "ninth",
-    "tenth", "eleventh", "twelfth", "thirteenth", "fourteenth", "fifteenth", "sixteenth",
-    "seventeenth", "eighteenth", "nineteenth"
-};
-
-static const char G2P_ORD_TENS[10][11] ESP_G2P_PROGMEM = {
-    "", "", "twentieth", "thirtieth", "fortieth", "fiftieth", "sixtieth", "seventieth", "eightieth", "ninetieth"
-};
+/* Packed number words: 0..19, tens 20..90 (20..27), irregular ordinals (28..32). */
+static const char G2P_NUMS[] ESP_G2P_PROGMEM = "z\x83\x8c\x8a\x80tw\x8c\x8b\x91\x80" "f\xdc\xbdv\xbbi\xf8\x88v\x9f\xe9\xean\x90\x80\x89\x84" "e\x98v\x9ftwel\xeb\xe4r\xdd" "f\x87r\xdd\xbd" "f\xdd\xfdx\xdd\x88v\x99\xdd\xe9\xac\xddn\x90" "e\xddtw\x99\xde\xe4r\xde" "f\x92\xde\xbd" "f\xde\xfdx\xde\x88v\x99\xde\xe9\xac\xden\x90\xa3\x86\xbdr\xd8\xce\x85\xe4r\x85\xbd" "f\xectwelf\xec";
 
 /* -------------------------------------------------------------------------
  * Small Pure-C Character Helpers (no <ctype.h> locale overhead)
  * ------------------------------------------------------------------------- */
-static int is_alpha(char c) {
+static G2P_TEXT int is_alpha(char c) {
     return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
 }
-/* U+00C0..U+00FF in UTF-8. Only fold letters with an ASCII base and an
- * accent. Dots leave symbols and letters such as AE ligatures alone. */
-static const char G2P_LATIN1[64] ESP_G2P_PROGMEM =
-    "AAAAAA.CEEEEIIII" ".NOOOOO..UUUUY.."
-    "aaaaaa.ceeeeiiii" ".nooooo..uuuuy.y";
+/* RLE-packed Latin-1 + Extended-A (192 chars, 75 B) and (full build) Latin Extended Additional (256 chars, 67 B). */
+static const uint8_t G2P_LATIN[] ESP_G2P_PROGMEM = {
+    165,65,67,162,69,162,73,68,78,163,79,46,79,162,85,89,84,115,165,97,99,162,101,162,105,
+    100,110,163,111,46,111,162,117,121,116,121,161,128,162,130,160,131,163,132,162,134,160,135,164,136,
+    137,138,107,163,139,161,141,110,141,162,142,161,145,162,146,161,147,164,148,150,152,89,161,153,115
+#ifndef KT_CHIP
+    ,128,161,129,130,163,131,163,132,133,134,163,135,160,136,161,138,162,139,161,140,162,141,162,142,160,
+    143,162,145,163,146,162,147,163,148,160,149,163,150,160,151,152,161,153,104,116,119,121,97,161,115,
+    83,100,170,128,166,132,160,136,170,142,165,148,162,152,139,149,152
+#endif
+};
 
-static char word_letter(const char *p) {
-    if (is_alpha(*p)) return *p;
-    if ((uint8_t)p[0] != 0xc3 || ((uint8_t)p[1] & 0xc0) != 0x80) return 0;
-    char c = (char)ESP_G2P_READ_U8(&G2P_LATIN1[(uint8_t)p[1] & 63]);
-    return c == '.' ? 0 : c;
+static G2P_NOINLINE char word_letter(const char *p) {
+    uint8_t b0 = (uint8_t)p[0];
+    if (b0 < 0x80u) return is_alpha((char)b0) ? (char)b0 : 0;
+    uint8_t b1 = (uint8_t)p[1];
+    int idx = -1;
+    if (b0 >= 0xC3u && b0 <= 0xC5u && ((b1 & 0xC0u) == 0x80u)) idx = (int)(((unsigned)(b0 - 0xC3u) << 6) | (b1 & 63u));
+#ifndef KT_CHIP
+    else if (b0 == 0xE1u && b1 >= 0xB8u && b1 <= 0xBBu && (((uint8_t)p[2] & 0xC0u) == 0x80u)) idx = 192 + (int)(((unsigned)(b1 - 0xB8u) << 6) | ((uint8_t)p[2] & 63u));
+#endif
+    if (idx >= 0) {
+        const uint8_t *t = G2P_LATIN;
+        for (;;) {
+            uint8_t b = ESP_G2P_READ_U8(t++);
+            int k = b >= 0xA0u ? (b & 31) + 2 : 1;
+            if (b >= 0xA0u) b = ESP_G2P_READ_U8(t++);
+            int span = (b & 0x80u) ? 2 * k : k;
+            if (idx < span) return (b & 0x80u) ? (char)('A' + (b & 31) + ((idx & 1) ? 32 : 0)) : b == '.' ? 0 : (char)b;
+            idx -= span;
+        }
+    }
+#ifndef KT_CHIP
+    if (b0 == 0xC6u) return b1 == 0xA0u ? 'O' : b1 == 0xA1u ? 'o' : b1 == 0xAFu ? 'U' : b1 == 0xB0u ? 'u' : 0;
+    if (b0 == 0xC8u && (unsigned)(b1 - 0x98u) < 4u) return (char)(((b1 & 2u) ? 'T' : 'S') + ((b1 & 1u) ? 32 : 0));
+#endif
+    return 0;
 }
+#ifndef KT_CHIP
+/* Optional second ASCII letter for Latin digraphs (AE, OE, sharp s, thorn, IJ). */
+static G2P_NOINLINE char word_letter2(const char *p) {
+    static const uint8_t DG[5][4] ESP_G2P_PROGMEM = {
+        {0xC3,0x86,0xDF,'e'}, {0xC3,0x9F,0xFF,'s'}, {0xC3,0x9E,0xDF,'h'},
+        {0xC5,0x92,0xFE,'e'}, {0xC4,0xB2,0xFE,'j'}
+    };
+    uint8_t b0 = (uint8_t)p[0], b1 = (uint8_t)p[1];
+    for (int i = 0; i < 5; i++)
+        if (b0 == ESP_G2P_READ_U8(&DG[i][0]) && (b1 & ESP_G2P_READ_U8(&DG[i][2])) == ESP_G2P_READ_U8(&DG[i][1]))
+            return (char)ESP_G2P_READ_U8(&DG[i][3]);
+    if (b0 == 0xE1u && b1 == 0xBAu && (uint8_t)p[2] == 0x9Eu) return 's';
+    return 0;
+}
+#endif
 static int combining_mark(const char *p) {
     /* U+0300..U+036F, as in i followed by a combining diaeresis. */
     uint8_t c = (uint8_t)*p;
@@ -135,25 +141,28 @@ static int combining_mark(const char *p) {
     uint8_t b = (uint8_t)p[1];
     return b >= 0x80 && b <= (c == 0xcc ? 0xbf : 0xaf);
 }
-static const char *after_letter(const char *p) {
-    p += (uint8_t)*p < 128 ? 1 : 2;
+static G2P_TEXT const char *after_letter(const char *p) {
+    uint8_t c = (uint8_t)*p;
+    if (c < 0x80u) p += 1;
+    else if (c < 0xE0u) p += p[1] ? 2 : 1;
+    else p += (p[1] && p[2]) ? 3 : 1;
     while (combining_mark(p)) p += 2;
     return p;
 }
 static int is_upper(char c) {
     return (c >= 'A' && c <= 'Z');
 }
-static int is_digit(char c) {
+static G2P_TEXT int is_digit(char c) {
     return (c >= '0' && c <= '9');
 }
-static char to_lower(char c) {
+static G2P_TEXT char to_lower(char c) {
     return (c >= 'A' && c <= 'Z') ? (char)(c + ('a' - 'A')) : c;
 }
-static int is_vowel_ch(char c) {
+static G2P_TEXT int is_vowel_ch(char c) {
     c = to_lower(c);
     return (c == 'a' || c == 'e' || c == 'i' || c == 'o' || c == 'u');
 }
-static int is_space_ch(char c) {
+static G2P_TEXT int is_space_ch(char c) {
     return (c == ' ' || c == '\t' || c == '\r' || c == '\n');
 }
 static int is_punct_id(uint8_t id) {
@@ -169,20 +178,20 @@ typedef struct {
     uint8_t  need_space;
 } g2p_out_t;
 
-static void out_push(g2p_out_t *o, uint8_t id) {
+static G2P_TEXT void out_push(g2p_out_t *o, uint8_t id) {
     if (o->len < o->cap) {
         o->buf[o->len++] = id;
     }
 }
 
-static void out_begin_word(g2p_out_t *o) {
+static G2P_NOINLINE void out_begin_word(g2p_out_t *o) {
     if (o->need_space && o->len > 1 && o->buf[o->len - 1] != ESP_PH_SPACE) {
         out_push(o, ESP_PH_SPACE);
     }
     o->need_space = 1;
 }
 
-static void out_punct(g2p_out_t *o, uint8_t punct_id) {
+static G2P_NOINLINE void out_punct(g2p_out_t *o, uint8_t punct_id) {
     /* Attach punctuation directly to preceding token (no leading space) */
     if (o->len > 1 && o->buf[o->len - 1] == ESP_PH_SPACE) {
         o->len--;
@@ -196,16 +205,17 @@ static void out_punct(g2p_out_t *o, uint8_t punct_id) {
     o->need_space = 1;
 }
 
-/* Copy a PROGMEM C-string into a tiny stack buffer */
-static void read_progmem_str(const char *src, char *dst, size_t max_len) {
+/* Copy a PROGMEM C-string into a tiny stack buffer; return its length. */
+static G2P_NOINLINE int read_progmem_str(const char *src, char *dst, size_t max_len) {
     size_t i = 0;
     while (i + 1 < max_len) {
         char c = (char)ESP_G2P_READ_U8(src + i);
         dst[i] = c;
-        if (c == '\0') return;
+        if (c == '\0') return (int)i;
         i++;
     }
     dst[i] = '\0';
+    return (int)i;
 }
 
 /* -------------------------------------------------------------------------
@@ -213,7 +223,7 @@ static void read_progmem_str(const char *src, char *dst, size_t max_len) {
  * ------------------------------------------------------------------------- */
 
 /* Append symbol sym to dst, with an explicit stack (no recursion). */
-static int cx_expand(uint8_t sym, uint8_t *dst, int dst_len, int cap) {
+static G2P_TEXT int cx_expand(uint8_t sym, uint8_t *dst, int dst_len, int cap) {
     uint8_t stk[16];
     int sp = 0;
     stk[sp++] = sym;
@@ -240,11 +250,11 @@ static int cx_expand(uint8_t sym, uint8_t *dst, int dst_len, int cap) {
 static int is_sibilant_ph(uint8_t p) {
     return (p == ESP_PH_S || p == ESP_PH_Z || p == ESP_PH_SH || p == ESP_PH_ZH);
 }
-static int is_voiceless_ph(uint8_t p) {
+static G2P_NOINLINE int is_voiceless_ph(uint8_t p) {
     return (p == ESP_PH_P || p == ESP_PH_T || p == ESP_PH_K || p == ESP_PH_F ||
             p == ESP_PH_TH || p == ESP_PH_S || p == ESP_PH_SH);
 }
-static int is_vowel_ph(uint8_t p) {
+static G2P_NOINLINE int is_vowel_ph(uint8_t p) {
     return (p == ESP_PH_A || p == ESP_PH_E || p == ESP_PH_I || p == ESP_PH_O ||
             p == ESP_PH_U || p == ESP_PH_AE || p == ESP_PH_TURN_A || p == ESP_PH_AA ||
             p == ESP_PH_AO || p == ESP_PH_SCHWA || p == ESP_PH_ER || p == ESP_PH_EH ||
@@ -293,13 +303,7 @@ static G2P_NOINLINE int append_past_ed(uint8_t *buf, int len, int cap) {
   #pragma GCC push_options
   #pragma GCC optimize ("Os")
 #endif
-static int ends_with(const char *w, int len, const char *suf) {
-    int slen = (int)strlen(suf);
-    if (len < slen) return 0;
-    return memcmp(w + len - slen, suf, (size_t)slen) == 0;
-}
-
-static void lts_push(uint8_t *out, int *olen, int cap, uint8_t p) {
+static G2P_TEXT void lts_push(uint8_t *out, int *olen, int cap, uint8_t p) {
     if (*olen < cap) out[(*olen)++] = p;
 }
 
@@ -310,7 +314,7 @@ int esp_g2p_word_rules_only(const char *word, uint8_t *out_ids, int max_ids) {
     return n ? wx_rules(word, n, 0, 0, out_ids, max_ids) : 0;
 }
 
-static void emit_acronym(g2p_out_t *o, const char *s, int len);
+static G2P_NOINLINE void emit_acronym(g2p_out_t *o, const char *s, int len);
 /* Emit a single lowercase ASCII word into the output stream */
 static G2P_NOINLINE void emit_word(g2p_out_t *o, const char *word) {
     uint8_t tmp[48];
@@ -332,35 +336,24 @@ static G2P_NOINLINE void emit_word(g2p_out_t *o, const char *word) {
 
   #include "g2p_ctx.h"
 
-/* Emit a PROGMEM ASCII word (from number/abbreviation tables) */
-static void emit_progmem_word(g2p_out_t *o, const char *pm_word) {
-    char buf[16];
-    read_progmem_str(pm_word, buf, sizeof(buf));
-    if (buf[0] != '\0') emit_word(o, buf);
-}
-
 /* Spell out an uppercase acronym letter-by-letter (e.g. ESP, USB, CPU, LED, API, AI) */
-static void emit_acronym(g2p_out_t *o, const char *s, int len) {
+static G2P_NOINLINE void emit_acronym(g2p_out_t *o, const char *s, int len) {
     out_begin_word(o);
     for (int i = 0; i < len; i++) {
         char c = to_lower(s[i]);
         if (c < 'a' || c > 'z') continue;
-        int idx = c - 'a';
-        uint8_t plen = ESP_G2P_READ_U8(&G2P_LETTER_IPA[idx][0]);
+        const uint8_t *lp = G2P_LETTER_IPA;
+        for (int skip = c - 'a'; skip > 0; ) if (ESP_G2P_READ_U8(lp++) & 0x80u) skip--;
         uint8_t stress = (i == len - 1) ? ESP_PH_STRESS1 : ESP_PH_STRESS2;
         int placed = 0;
-        for (uint8_t k = 0; k < plen; k++) {
-            uint8_t ph = ESP_G2P_READ_U8(&G2P_LETTER_IPA[idx][1 + k]);
+        for (;;) {
+            uint8_t b = ESP_G2P_READ_U8(lp++), ph = b & 0x7Fu;
             if (!placed && is_vowel_ph(ph)) {
                 out_push(o, stress);
                 placed = 1;
             }
             out_push(o, ph);
-        }
-        if (c == 'w') {
-            /* Complete 'w': dʌbəljuː */
-            out_push(o, ESP_PH_U);
-            out_push(o, ESP_PH_LONG);
+            if (b & 0x80u) break;
         }
     }
 }
@@ -369,29 +362,52 @@ static void emit_acronym(g2p_out_t *o, const char *s, int len) {
  * 5. Streaming Text Normalizer (Numbers, Years, Times, Currency, %, Abbrev)
  * ------------------------------------------------------------------------- */
 
-static void emit_number_0_99(g2p_out_t *o, int val, int ordinal) {
+static G2P_NOINLINE void emit_num_word(g2p_out_t *o, int idx, int ordinal) {
+    if (ordinal) {
+        if (idx == 1) { idx = 28; ordinal = 0; }
+        else if (idx == 2) { idx = 29; ordinal = 0; }
+        else if (idx == 3) { idx = 30; ordinal = 0; }
+        else if (idx == 5) { idx = 31; ordinal = 0; }
+        else if (idx == 12) { idx = 32; ordinal = 0; }
+    }
+    cx_bpe_t b = { (const uint8_t *)G2P_NUMS, {0}, 0 };
+    char buf[16], c; int i = 0;
+    while (idx > 0) if (cx_getc(&b) == ' ') idx--;
+    while ((c = (char)cx_getc(&b)) > ' ') if (i < 11) buf[i++] = c;
+    buf[i] = '\0';
+    if (ordinal) {
+        int n = (int)strlen(buf);
+        if (buf[n - 1] == 'y') { buf[n - 1] = 'i'; buf[n++] = 'e'; }
+        else if (buf[n - 1] == 'e') n--;
+        if (buf[n - 1] != 't') buf[n++] = 't';
+        buf[n++] = 'h'; buf[n] = '\0';
+    }
+    emit_word(o, buf);
+}
+
+static G2P_NOINLINE void emit_number_0_99(g2p_out_t *o, int val, int ordinal) {
     if (val < 0 || val > 99) return;
     if (val < 20) {
-        emit_progmem_word(o, ordinal ? G2P_ORD_ONES[val] : G2P_NUM_ONES[val]);
+        emit_num_word(o, val, ordinal);
     } else {
         int tens = val / 10;
         int ones = val % 10;
         if (ones == 0) {
-            emit_progmem_word(o, ordinal ? G2P_ORD_TENS[tens] : G2P_NUM_TENS[tens]);
+            emit_num_word(o, 18 + tens, ordinal);
         } else {
-            emit_progmem_word(o, G2P_NUM_TENS[tens]);
-            emit_progmem_word(o, ordinal ? G2P_ORD_ONES[ones] : G2P_NUM_ONES[ones]);
+            emit_num_word(o, 18 + tens, 0);
+            emit_num_word(o, ones, ordinal);
         }
     }
 }
 
-static void emit_number_0_9999(g2p_out_t *o, int val, int ordinal) {
+static G2P_NOINLINE void emit_number_0_9999(g2p_out_t *o, int val, int ordinal) {
     if (val < 0) {
         emit_word(o, "minus");
         val = -val;
     }
     if (val == 0) {
-        emit_progmem_word(o, ordinal ? G2P_ORD_ONES[0] : G2P_NUM_ONES[0]);
+        emit_num_word(o, 0, ordinal);
         return;
     }
     int thou = val / 1000;
@@ -413,11 +429,9 @@ static void emit_number_0_9999(g2p_out_t *o, int val, int ordinal) {
 
 /* Speak 4-digit year naturally: 1998 -> nineteen ninety eight, 2005 -> two thousand five,
  * 2025 -> twenty twenty five, 2000 -> two thousand */
-static void emit_year(g2p_out_t *o, int year) {
+static G2P_NOINLINE void emit_year(g2p_out_t *o, int year) {
     if (year >= 2000 && year <= 2009) {
-        emit_word(o, "two");
-        emit_word(o, "thousand");
-        if (year % 100 != 0) emit_number_0_99(o, year % 100, 0);
+        emit_number_0_9999(o, year, 0);
         return;
     }
     int hi = year / 100;
@@ -433,16 +447,16 @@ static void emit_year(g2p_out_t *o, int year) {
     }
 }
 
-static void emit_digits_individually(g2p_out_t *o, const char *s, int len) {
+static G2P_NOINLINE void emit_digits_individually(g2p_out_t *o, const char *s, int len) {
     for (int i = 0; i < len; i++) {
         if (is_digit(s[i])) {
-            emit_progmem_word(o, G2P_NUM_ONES[s[i] - '0']);
+            emit_num_word(o, s[i] - '0', 0);
         }
     }
 }
 
 /* Parse unsigned integer from s[0..len-1] */
-static int parse_uint(const char *s, int len) {
+static G2P_NOINLINE int parse_uint(const char *s, int len) {
     int v = 0;
     for (int i = 0; i < len; i++) {
         v = v * 10 + (s[i] - '0');
@@ -468,15 +482,21 @@ static int next_word_starts_vowel(const char *p) {
         if ((n1 == 's' && n2 == 'e') || (n1 == 'n' && n2 == 'i')) return 0;
         return 1;
     }
-    if (c == 'h' && to_lower(p[1]) == 'o' && to_lower(p[2]) == 'u' && to_lower(p[3]) == 'r') return 1;
-    if (c == 'h' && to_lower(p[1]) == 'o' && to_lower(p[2]) == 'n' && to_lower(p[3]) == 'e') return 1;
+    if (c == 'h' && cx_find("Ahour hone.", p, 1)) return 1;
     return 0;
 }
 
 #include "g2p_norm.h"
 
+static const char CX_ACRO[] ESP_G2P_PROGMEM = "Ai\x85\xb1\xa8\xa7" "b cpu \x98\x85" "api\x8f\xb2gpi\x8cu\x8e\x81sp\xb2i\xa8\xee\x9eu\xb2o\x82" "a\x9bu\xd0u\x82\xa7\x9a" "eu u\x84" "fb\xb2\xd1\x9a" "ce\x8c" "dn\x9arn\x9a\xc3\xef\xa7\x85nb\x9amb\x9avi\xa8uf\xc0\xb5\xb2ib\x9b\xa7\xc0pt\x9aiee\x80\xb1p\x84ir\x82n\xa0\x9ago\xa8" "fd\x9a\xf0\x9aoe\x9but\xc0nih\x8fo\x9e" "fa\xd2\xc4u oec\x85nys\x80\xe3\x81ng\x8cuv\x8f\xef" "cf\x8c\x9d\x8c\xe7\x8cts\x9aua\x80" "faq ev\x8f" "dh\x85\xcd\xefmr\xb2r\xbd\x85" "aw\x82om\xb4so\x82mm\x9au\xc4\xd2m\x85p\xa1\x8ft\x9b" "bm\xb2\xb9\x86\xdb\xa8up\x82hva\xc0\x88\x8c\xcb\xc0l\x9a\xa7sr\x8fmc\x8fsa\xa8gp\x9a\xa3\x9a\xdb" "b\x84" "ec\xb4" "ee\xb4iv\xd3im\xd3\xb3\xefoc\x85ip\x8c\x95\xb2\xf0\x82\xa7p\x82ns\x9a\xb8\x9a\xb1\xd2" "a\xd2\xc0iq\x8fm\x9ai\x96 nd\x9a\xa7" "d\x9auc\x9eu\xd1\x8fk\xd2\xa8hb\x8cuf\x8c\xd1\x8c\xa7\x82" "em\x82\xadp\x8f" "f\x9ei\xefi\xa4pi\xa4s\xfd\x85ot\x9ahdm\xb2uef\xb2uui\x85ut\xd3http\x82" "c\x97 gu\xb2id\x80" "dac\x8f" "d\xc0" "bl\x80\xe8\x80gpu npu \xdb\x8c" "b\xcc\xcc\xd4.";
+#ifdef KT_CHIP
+static const char CX_DOT_ABBR[] ESP_G2P_PROGMEM = "Ad\xa4m\xa4mr\x82m\x82\xb6\xd3v\x82sg\x81" "Bj\xa4s\xa4" "blv\x85" "C\xa3\xc0hr\x82lb lb\x82\xe8" "d.";
+#else
+static const char CX_DOT_ABBR[] ESP_G2P_PROGMEM = "Ad\xa4m\xa4mr\x82m\x82\xb6\xd3v\x82sg\x81" "Bj\xa4s\xa4" "blv\x85" "a\xebr\x85l\x84" "ap\xb6\xf8\xb8p\x81\xbd\xb4vo\x9ema\xf8\xb1\x81\x91\xd3" "f\x9e" "C\xa3\xc0hr\x82lb lb\x82\xe8" "d.";
+#endif
+
 /* Handle common abbreviations & maker acronyms. Returns 1 if handled. */
-static int handle_abbreviation(g2p_out_t *o, const char *raw, int raw_len,
+static G2P_NOINLINE int handle_abbreviation(g2p_out_t *o, const char *raw, int raw_len,
                                int had_dot, const char *after_ptr) {
     char low[16];
     if (raw_len <= 0 || raw_len >= (int)sizeof(low)) return 0;
@@ -492,41 +512,31 @@ static int handle_abbreviation(g2p_out_t *o, const char *raw, int raw_len,
     (void)after_ptr;
     /* Title / Latin abbreviations (with or without dot, or specific dotted forms) */
     if (cx_say(o, CX_TITLES, low, raw_len, 0)) return 1;
-    if (strcmp(low, "ms") == 0 && (had_dot || is_upper(raw[0]))) {
+#ifndef KT_CHIP
+    if (had_dot && !(all_upper && (low[0] == 'e' || low[0] == 'f')) && cx_say(o, CX_DOT_TITLES, low, raw_len, 0)) return 1;
+#endif
+    static const uint8_t PH_MS[4] ESP_G2P_PROGMEM = { ESP_PH_M, ESP_PH_STRESS1, ESP_PH_IH, ESP_PH_Z };
+    static const uint8_t PH_WF[8] ESP_G2P_PROGMEM = { ESP_PH_W, ESP_PH_STRESS1, ESP_PH_A, ESP_PH_IH, ESP_PH_F, ESP_PH_STRESS2, ESP_PH_A, ESP_PH_IH };
+    const uint8_t *sp = (!strcmp(low, "ms") && (had_dot || is_upper(raw[0]))) ? PH_MS : !strcmp(low, "wifi") ? PH_WF : 0;
+    if (sp) {
         out_begin_word(o);
-        out_push(o, ESP_PH_M); out_push(o, ESP_PH_STRESS1);
-        out_push(o, ESP_PH_IH); out_push(o, ESP_PH_Z);
+        for (int i = 0; i < (sp == PH_MS ? 4 : 8); i++) out_push(o, ESP_G2P_READ_U8(sp + i));
         return 1;
     }
-
-    /* Tech / Maker / Common acronyms */
-    if (strcmp(low, "wifi") == 0) {
-        out_begin_word(o);
-        out_push(o, ESP_PH_W); out_push(o, ESP_PH_STRESS1);
-        out_push(o, ESP_PH_A); out_push(o, ESP_PH_IH);
-        out_push(o, ESP_PH_F); out_push(o, ESP_PH_STRESS2);
-        out_push(o, ESP_PH_A); out_push(o, ESP_PH_IH);
-        return 1;
+    if ((all_upper && cx_find(CX_ACRO, raw, 0)) ||
+        (raw_len <= 4 && cx_find("Aio\x81\xe0\xbbo\xc0p\xd1\x80nvme.", raw, 0) && is_upper(raw[0]) && is_upper(raw[raw_len - 1 - (raw_len == 4)]))) {
+        emit_acronym(o, raw, raw_len); return 1;
     }
-    if (strcmp(low, "ram") == 0 && all_upper) { emit_word(o, "ram"); return 1; }
-    if ((all_upper && cx_find("Aid esp usb cpu led api ai gpio pwm uart spi ip url ui os am pm uk us usa eu un fbi cia ceo iot dna rna hiv usd nba mba "
-        "vip ufc dui ibm nyc usc pta ieee espn irs ncaa gop fda epa oem utc nih aol faa aclu oecd nyse mit ngo uv av cfo cto coo tsa uae faq ev "
-        "adhd suv mri rfid aws omg sos mma ucla amd pga atm bmi diy isp ups hvac seo abc bbc ny la ussr amc asap php gpa eta isbn ecg eeg ivf imf "
-        "itv ocd ipo roi eps usps nsa dea esa aaa ac iq ama ira nda usda ucl uci ptsd aka "
-        "ap hbo ufo cio uss ems atp afl ir pir ssid ota iv.", raw, 0)) ||
-        !strcmp(raw, "IoT") || !strcmp(raw, "IPv") || !strcmp(raw, "PoE")) { emit_acronym(o, raw, raw_len); return 1; }
 
     if (raw_len > 4 && raw[raw_len - 2] == '\'' && raw[raw_len - 1] == 's' && is_upper(raw[raw_len - 3])) {     /* the NBA's */
-        low[raw_len - 2] = 0;
-        for (int i = 0; low[i]; i++) low[i] = raw[i];
-        if (!handle_abbreviation(o, low, raw_len - 2, 0, after_ptr)) return 0;
+        if (!handle_abbreviation(o, raw, raw_len - 2, 0, after_ptr)) return 0;
         o->len = append_plural_s(o->buf, o->len, o->cap); return 1;
     }
     if (raw_len > 2 && raw[raw_len - 1] == 's' && is_upper(raw[raw_len - 2])) {       /* CEOs, TVs, IDs */
         int k = 0;
         while (is_upper(raw[k])) k++;
         /* SEALs and PACs are said as words, like SEAL and PAC */
-        if (k == raw_len - 1 && (k < 4 || !has_vowel || !strncmp(raw, "SSID", 4)) && !cx_find("Apacs arms aids mods cons his.", raw, 0)) { emit_acronym(o, raw, k); o->len = append_plural_s(o->buf, o->len, o->cap); return 1; }
+        if (k == raw_len - 1 && (k < 4 || !has_vowel) && !cx_find("Apac\x82\x8em\x82" "aid\x82m\xf7\x82\x94\x82\xc3s.", raw, 0)) { emit_acronym(o, raw, k); o->len = append_plural_s(o->buf, o->len, o->cap); return 1; }
     }
 
     /* Units (case-sensitive where needed to avoid clashing with common words) */
@@ -539,66 +549,6 @@ static int handle_abbreviation(g2p_out_t *o, const char *raw, int raw_len,
     }
 
     return 0;
-}
-
-/* A MAC or IPv6 address, read character by character with a pause between groups. Returns its end, or NULL.
- * Two colons alone are a time (23:59:10) unless there is a hex letter or "::". */
-static G2P_NOINLINE const char *emit_address(g2p_out_t *o, const char *p) {
-    const char *e = p;
-    int colons = 0, hex = 0, run = 0, digits = 0;
-    for (;; e++) {
-        if (*e == ':') {
-            colons++;
-            run = 0;
-            if (e[1] == ':') hex = 1;
-        } else if (is_digit(*e) || (to_lower(*e) >= 'a' && to_lower(*e) <= 'f')) {
-            if (++run > 4) return NULL;
-            if (is_digit(*e)) digits = 1;
-            else hex = 1;
-        } else {
-            break;
-        }
-    }
-    if (is_alpha(*e)) return NULL;
-    if (e > p + 1 && e[-1] == ':' && e[-2] != ':') { e--; colons--; }
-    if (colons < 3 && (colons < 2 || !hex)) return NULL;
-    if (!digits && colons < 5) return NULL;          /* a:b:c, Ada::Bad */
-    for (const char *s = p; s < e; ) {
-        if (*s == ':') {
-            if (s > p && s[-1] != ':') out_punct(o, ESP_PH_COMMA);
-            s++;
-        } else if (is_digit(*s)) {
-            emit_digits_individually(o, s++, 1);
-        } else {
-            const char *a = s;
-            while (s < e && is_alpha(*s)) s++;
-            emit_acronym(o, a, (int)(s - a));
-        }
-    }
-    return e;
-}
-
-/* An IPv4 address, digit by digit with "dot" between the groups, then an optional :port or /length.
- * Returns its end, or NULL when p does not start four groups of 0..255. */
-static G2P_NOINLINE const char *emit_ipv4(g2p_out_t *o, const char *p) {
-    const char *e = p;
-    for (int g = 0; g < 4; g++) {
-        int v = 0, n = 0;
-        if (g && *e++ != '.') return NULL;
-        for (; is_digit(*e) && n < 4; n++) v = v * 10 + (*e++ - '0');
-        if (!n || n > 3 || v > 255) return NULL;
-    }
-    if (is_alpha(*e) || (*e == '.' && is_digit(e[1]))) return NULL;
-    for (; p < e; p++) {
-        if (*p == '.') emit_word(o, "dot");
-        else emit_digits_individually(o, p, 1);
-    }
-    if ((*p == ':' || *p == '/') && is_digit(p[1])) {
-        if (*p == ':') out_punct(o, ESP_PH_COLON);
-        else emit_word(o, "slash");
-        for (p++; is_digit(*p); p++) emit_digits_individually(o, p, 1);
-    }
-    return p;
 }
 
 /* -------------------------------------------------------------------------
@@ -631,7 +581,7 @@ static void fill_prosody_flags(const uint8_t *ids, int n_ids, uint8_t *flags) {
 /* -------------------------------------------------------------------------
  * 7. Main Entrypoint: esp_g2p_text_to_ids
  * ------------------------------------------------------------------------- */
-int esp_g2p_text_to_ids(const char *text,
+G2P_TEXT int esp_g2p_text_to_ids(const char *text,
                         uint8_t *out_ids,
                         int max_ids,
                         uint8_t *out_prosody_flags) {
@@ -654,72 +604,37 @@ int esp_g2p_text_to_ids(const char *text,
             continue;
         }
 
-        if (p == text || !(is_alpha(p[-1]) || is_digit(p[-1]))) {
-            const char *addr = emit_address(&out, p);
-            if (!addr) addr = emit_ipv4(&out, p);
-            if (addr) { p = addr; continue; }
-        }
-
         if (cx_norm(&out, text, &p)) continue;
 
         /* UTF-8 degree sign U+00B0 (0xC2 0xB0) followed by C or F */
         if ((unsigned char)p[0] == 0xC2u && (unsigned char)p[1] == 0xB0u) {
             p += 2;
             emit_word(&out, "degrees");
-            if (*p == 'C' || *p == 'c') { emit_word(&out, "celsius"); p++; }
-            else if (*p == 'F' || *p == 'f') { emit_word(&out, "fahrenheit"); p++; }
+            char dc = to_lower(*p);
+            if (dc == 'c' || dc == 'f') { emit_word(&out, dc == 'c' ? "celsius" : "fahrenheit"); p++; }
             continue;
         }
 
-        /* Currency: $5, $12.50, $100 */
-        if (*p == '$' && is_digit(p[1])) {
-            p++;
-            const char *dstart = p;
-            while (is_digit(*p)) p++;
-            int dlen = (int)(p - dstart);
-            int dollars = (dlen <= 4) ? parse_uint(dstart, dlen) : -1;
-            if (dollars >= 0) emit_number_0_9999(&out, dollars, 0);
-            else emit_digits_individually(&out, dstart, dlen);
-            emit_word(&out, (dollars == 1) ? "dollar" : "dollars");
-            if (*p == '.' && is_digit(p[1])) {
-                p++;
-                const char *cstart = p;
-                while (is_digit(*p)) p++;
-                int clen = (int)(p - cstart);
-                if (clen == 2) {
-                    int cents = parse_uint(cstart, 2);
-                    if (cents > 0) {
-                        emit_word(&out, "and");
-                        emit_number_0_99(&out, cents, 0);
-                        emit_word(&out, (cents == 1) ? "cent" : "cents");
-                    }
-                } else {
-                    emit_word(&out, "point");
-                    emit_digits_individually(&out, cstart, clen);
-                }
+        /* Symbols with spoken words (& + @ %) and clause punctuation (, . ! ? : ;) */
+        if (cx_in("&+@%", *p)) { cx_say(&out, CX_ADDR_SYM, p++, 1, 0); continue; }
+        {
+            static const char PCH[7] ESP_G2P_PROGMEM = ",.!?:;";
+            static const uint8_t PID[6] ESP_G2P_PROGMEM = { ESP_PH_COMMA, ESP_PH_DOT, ESP_PH_EXCL, ESP_PH_QUEST, ESP_PH_COLON, ESP_PH_SEMI };
+            int pi = 0;
+            while (pi < 6 && (char)ESP_G2P_READ_U8(&PCH[pi]) != *p) pi++;
+            if (pi < 6) { out_punct(&out, ESP_G2P_READ_U8(&PID[pi])); p++; continue; }
+        }
+
+        /* A signed reading can also start inside parentheses. Keep ranges and part numbers intact. */
+        if (p == text || is_space_ch(p[-1]) || p[-1] == '(') {
+            int sign = *p == '-' ? 1 : 0;
+            if ((uint8_t)p[0] == 0xe2 && (uint8_t)p[1] == 0x88 && (uint8_t)p[2] == 0x92)
+                sign = 3;  /* U+2212 minus sign */
+            if (sign && is_digit(p[sign])) {
+                emit_word(&out, "minus");
+                p += sign;
+                continue;
             }
-            continue;
-        }
-
-        /* Symbols with spoken words */
-        if (*p == '&') { emit_word(&out, "and"); p++; continue; }
-        if (*p == '+') { emit_word(&out, "plus"); p++; continue; }
-        if (*p == '@') { emit_word(&out, "at"); p++; continue; }
-        if (*p == '%') { emit_word(&out, "percent"); p++; continue; }
-
-        /* Clause punctuation */
-        if (*p == ',') { out_punct(&out, ESP_PH_COMMA); p++; continue; }
-        if (*p == '.') { out_punct(&out, ESP_PH_DOT);   p++; continue; }
-        if (*p == '!') { out_punct(&out, ESP_PH_EXCL);  p++; continue; }
-        if (*p == '?') { out_punct(&out, ESP_PH_QUEST); p++; continue; }
-        if (*p == ':') { out_punct(&out, ESP_PH_COLON); p++; continue; }
-        if (*p == ';') { out_punct(&out, ESP_PH_SEMI);  p++; continue; }
-
-        /* Negative sign directly before a digit (e.g. "-5", "-12.5") */
-        if (*p == '-' && is_digit(p[1]) && (p == text || is_space_ch(p[-1]))) {
-            emit_word(&out, "minus");
-            p++;
-            continue;
         }
 
         /* Numbers, Times (7:30), Decimals (3.14), Percentages (85%), Ordinals (1st..), Years */
@@ -728,31 +643,29 @@ int esp_g2p_text_to_ids(const char *text,
             while (is_digit(*p)) p++;
             int dlen = (int)(p - start);
 
-            /* Time: H:MM or HH:MM (e.g. 7:30, 12:05, 3:00, 7:30am) */
-            if (*p == ':' && is_digit(p[1]) && is_digit(p[2]) && !is_digit(p[3]) && dlen <= 2) {
+            /* Time: H:MM, HH:MM, H:MM:SS, or HH:MM:SS (e.g. 7:30, 12:05, 23:59:10, 10:30:00) */
+            if (*p == ':' && cx_digits(p + 1) == 2 && dlen <= 2) {
                 int hour = parse_uint(start, dlen);
                 int mins = parse_uint(p + 1, 2);
+                int secs = -1;
                 p += 3;
-                emit_number_0_99(&out, hour, 0);
-                /* with seconds, a zero field is "oh oh" and no pause separates the seconds */
-                int sec = p[0] == ':' && is_digit(p[1]) && is_digit(p[2]) && !is_digit(p[3]);
-                if (sec && p[1] == '0' && p[2] == '0') { sec = 0; p += 3; }      /* 10:30:00 is "ten thirty" */
-                for (int field = mins, n = sec; ; n--) {
-                    if (field == 0 && !sec) {
-                        /* Check for trailing am/pm before saying o'clock */
-                        if (!((to_lower(p[0]) == 'a' || to_lower(p[0]) == 'p') && to_lower(p[1]) == 'm')) {
-                            emit_word(&out, "o'clock");
-                        }
-                    } else {
-                        if (field < 10) emit_word(&out, "oh");
-                        if (field) emit_number_0_99(&out, field, 0);
-                        else emit_word(&out, "oh");
-                    }
-                    if (!n) break;
-                    field = parse_uint(p + 1, 2);
-                    p += 3;
+                if (*p == ':' && cx_digits(p + 1) == 2 && p[3] != ':') {
+                    int sv = parse_uint(p + 1, 2);
+                    if (hour <= 23 && mins <= 59 && sv <= 59) { secs = sv; p += 3; }
                 }
-                if ((to_lower(p[0]) == 'a' || to_lower(p[0]) == 'p') && to_lower(p[1]) == 'm' && !is_alpha(p[2])) {
+                int has_ampm = (to_lower(p[0]) == 'a' || to_lower(p[0]) == 'p') && to_lower(p[1]) == 'm' && !is_alpha(p[2]);
+                emit_number_0_99(&out, hour, 0);
+                if (mins == 0 && secs <= 0) {
+                    if (!has_ampm) emit_word(&out, "o'clock");
+                } else {
+                    for (int k = 0; k < 2; k++) {
+                        int pv = k ? secs : mins;
+                        int oh = !k ? (pv == 0 ? 2 : pv < 10) : (pv > 0 && pv < 10);   /* starchy: 10:00:05 is not 10:05 */
+                        while (oh--) emit_word(&out, "oh");
+                        if (pv > 0) emit_number_0_99(&out, pv, 0);
+                    }
+                }
+                if (has_ampm) {
                     emit_acronym(&out, (to_lower(p[0]) == 'a') ? "AM" : "PM", 2);
                     p += 2;
                 }
@@ -771,7 +684,6 @@ int esp_g2p_text_to_ids(const char *text,
                     while (is_digit(*p)) p++;
                     emit_digits_individually(&out, fstart, (int)(p - fstart));
                 } while (*p == '.' && is_digit(p[1]) && out.len < out.cap);
-                if (*p == '%') { emit_word(&out, "percent"); p++; }
                 continue;
             }
 
@@ -800,7 +712,6 @@ int esp_g2p_text_to_ids(const char *text,
             } else {
                 emit_digits_individually(&out, start, dlen);
             }
-            if (*p == '%') { emit_word(&out, "percent"); p++; }
             continue;
         }
 
@@ -825,6 +736,14 @@ int esp_g2p_text_to_ids(const char *text,
                     raw[wlen] = letter;
                     low[wlen] = to_lower(letter);
                     wlen++;
+#ifndef KT_CHIP
+                    char extra = word_letter2(p);
+                    if (extra && wlen < 30) {
+                        raw[wlen] = extra;
+                        low[wlen] = extra;
+                        wlen++;
+                    }
+#endif
                     p = after_letter(p);
                 } else if ((*p == '\'' || ((unsigned char)p[0] == 0xE2u &&
                                            (unsigned char)p[1] == 0x80u &&
@@ -847,23 +766,38 @@ int esp_g2p_text_to_ids(const char *text,
             raw[wlen] = '\0';
             low[wlen] = '\0';
 
-            /* Check for alphanumeric maker part like ESP8266, I2C, I2S */
-            if (is_digit(*p) && wlen == 1 && (raw[0] == 'I' || raw[0] == 'i') &&
-                p[0] == '2' && (p[1] == 'C' || p[1] == 'c' || p[1] == 'S' || p[1] == 's') && !is_alpha(p[2])) {
+            /* Check for alphanumeric maker/protocol part like I2C, I2S, IPv4, IPv6, Ph.D. */
+            if (wlen == 1 && low[0] == 'i' && p[0] == '2' && (to_lower(p[1]) == 'c' || to_lower(p[1]) == 's') && !is_alpha(p[2])) {
                 emit_acronym(&out, "I", 1);
                 emit_word(&out, "squared");
                 emit_acronym(&out, p + 1, 1);
                 p += 2;
                 continue;
             }
+            if (wlen == 3 && raw[0] == 'I' && raw[1] == 'P' && (raw[2] == 'v' || raw[2] == 'V') &&
+                (p[0] == '4' || p[0] == '6') && !is_digit(p[1]) && !is_alpha(p[1])) {
+                emit_acronym(&out, "IPV", 3);
+                emit_num_word(&out, p[0] - '0', 0);
+                p += 1;
+                continue;
+            }
+#ifndef KT_CHIP
+            if (wlen == 2 && raw[0] == 'P' && raw[1] == 'h' &&
+                p[0] == '.' && p[1] == 'D' && !is_alpha(p[2])) {
+                emit_acronym(&out, "PHD", 3);
+                p += 2;
+                if (*p == '.' && cx_inside(p)) p++;
+                continue;
+            }
+#endif
 
-            /* Check trailing dot for abbreviations (Dr., Mr., Mrs., Ms., St., Prof., etc.) */
+            /* Check trailing dot for abbreviations (Dr., Mr., Mrs., Ms., St., Prof., Ave., approx., etc.) */
             int had_dot = 0;
-            if (*p == '.' && wlen <= 4) {
-                int k = cx_find("Adr mr mrs ms prof vs sgt Bjr sr blvd Cetc hrs lb lbs ltd.", low, 0);
-                if (k && (k == 'A' || cx_next(p) < (k == 'B' ? 2 : 1))) {      /* "etc. We": the full stop stays */
+            if (*p == '.' && p[1] != '.' && wlen <= 6) {
+                int k = cx_find(CX_DOT_ABBR, low, 0);
+                if (k) {
                     had_dot = 1;
-                    p++;
+                    if (k == 'A' || cx_next(p) < (k == 'B' ? 2 : 1)) p++;      /* "etc. We" / "Cedar Rd.": the full stop stays */
                 }
             }
 
@@ -912,9 +846,9 @@ int esp_g2p_ids_to_utf8(const uint8_t *ids, int n_ids, char *out_utf8, int max_b
     for (int i = 0; i < n_ids; i++) {
         uint8_t id = ids[i];
         if (id == ESP_PH_PAD || id >= ESP_PH_VOCAB_SIZE) continue;
-        for (int k = 0; k < 4; k++) {
-            char c = (char)ESP_G2P_READ_U8(&G2P_VOCAB_UTF8[id][k]);
-            if (c == '\0') break;
+        const char *vp = G2P_VOCAB_UTF8;
+        while (id-- > 0) { while (ESP_G2P_READ_U8(vp++)) {} }
+        for (char c; (c = (char)ESP_G2P_READ_U8(vp++)) != '\0'; ) {
             if (pos + 1 < max_bytes) out_utf8[pos++] = c;
         }
     }
@@ -925,16 +859,16 @@ int esp_g2p_ids_to_utf8(const uint8_t *ids, int n_ids, char *out_utf8, int max_b
 size_t esp_g2p_flash_bytes(void) {
     return
            sizeof(WX_BOOK_AT) + sizeof(WX_BOOKS) + sizeof(WX_SETS) + sizeof(WX_UNIT_AT) + sizeof(WX_UNITS) + sizeof(WX_TREE_AT) +
-           sizeof(WX_TREES) + sizeof(WX_DICT_AT) + sizeof(WX_DICT) +
-           sizeof(CX_TAB) + sizeof(CX_WORDS) + sizeof(CX_ENDS) + sizeof(CX_W) +
-           sizeof(CX_UNITS) + sizeof(CX_ABBR) + sizeof(CX_TITLES) + sizeof(CX_RATES) + sizeof(CX_DATES) + sizeof(CX_LABEL) + sizeof(CX_ROMAN) +
+           sizeof(WX_TREES) + sizeof(WX_GLEN) + sizeof(WX_DICT) +
+           sizeof(CX_BPE) + sizeof(CX_TAB) + sizeof(CX_WORDS) + sizeof(CX_ENDS) + sizeof(CX_W) +
+           sizeof(CX_UNITS) + sizeof(CX_TITLES) + sizeof(CX_RATES) + sizeof(CX_DATES) + sizeof(CX_LABEL) + sizeof(CX_ROMAN) +
+           sizeof(CX_ADDR_SYM) + sizeof(CX_DPREP) + sizeof(CX_ACRO) + sizeof(CX_DOT_ABBR) +
+#ifndef KT_CHIP
+           sizeof(CX_DOT_TITLES) + sizeof(CX_TLDS) + sizeof(CX_EXTS) + sizeof(CX_ADDR_SPELL) + sizeof(CX_MCUE) +
+#endif
            sizeof(CX_PAIRS) +
-           sizeof(G2P_LATIN1) + sizeof(G2P_VOCAB_UTF8) +
-           sizeof(G2P_LETTER_IPA) +
-           sizeof(G2P_NUM_ONES) +
-           sizeof(G2P_NUM_TENS) +
-           sizeof(G2P_ORD_ONES) +
-           sizeof(G2P_ORD_TENS);
+           sizeof(G2P_LATIN) + sizeof(G2P_VOCAB_UTF8) +
+           sizeof(G2P_LETTER_IPA) + sizeof(G2P_NUMS);
 }
 
 size_t esp_g2p_dict_word_count(void) {

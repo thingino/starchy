@@ -9,16 +9,16 @@ IPv4	eye pee vee four
 SD USB LED	ess dee you ess bee ell ee dee
 aa:bb:cc:dd:ee:ff	ay ay, bee bee, sea sea, dee dee, ee ee, eff eff
 00:1A:22:33:44:55	zero zero, one ay, two two, three three, four four, five five
-2001:db8::1	two zero zero one, dee bee eight, one
-fe80::1a2b:3c4d	eff ee eight zero, one ay two bee, three sea four dee
+2001:db8::1	two zero zero one, dee bee eight, colon colon, one
+fe80::1a2b:3c4d	eff ee eight zero, colon colon, one ay two bee, three sea four dee
 23:59:10	twenty three fifty nine ten
 07:05:09	seven oh five oh nine
 192.168.1.10	one nine two dot one six eight dot one dot one zero
 10.0.0.1	one zero dot zero dot zero dot one
 255.255.255.0	two five five dot two five five dot two five five dot zero
 at 192.168.1.10.	at one nine two dot one six eight dot one dot one zero.
-192.168.1.10:8080	one nine two dot one six eight dot one dot one zero: eight zero eight zero
-10.0.0.0/24	one zero dot zero dot zero dot zero slash two four
+192.168.1.10:8080	one nine two dot one six eight dot one dot one zero colon eight zero eight zero
+10.0.0.0/24	one zero dot zero dot zero dot zero slash twenty four
 1.2.3	one point two point three
 22.5	twenty two point five
 300.1.1.1	three hundred point one point one point one
@@ -28,3 +28,9 @@ at 192.168.1.10.	at one nine two dot one six eight dot one dot one zero.
 10:00:05	ten oh oh oh five
 10:00	ten o'clock
 The café is naïve.	The cafe is naive.
+It is −5°C outside.	It is minus five degrees celsius outside.
+(-12.5°C)	minus twelve point five degrees celsius
+25 Mbps	twenty five megabits per second
+The ratio is 16:9.	The ratio is sixteen to nine.
+Dvořák	Dvorak
+23:00:09	twenty three oh oh oh nine
